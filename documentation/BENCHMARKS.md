@@ -2814,7 +2814,7 @@ Review pack (not committed): `build\aa_final\aa_suite\index.html`; the 45-degree
 
 ## Anti-aliasing after 1.2.0: 70 % default, Directional prototype, icon (2026-11-26)
 
-Unreleased work after MoonSR 1.2.0. Hardware as above (RTX 5060, driver 621.14). The clear-spatial suite's 36
+Unreleased work after MoonSR 1.2.0, commit `fd543c0`. Hardware as above (RTX 5060, driver 621.14). The clear-spatial suite's 36
 candidates ranked 0.60 first (53.0), 0.70 second (52.9, more staircase reduction) and the previous 1.00 default third
 (31.5, -0.227 dB against the area reference). The spatial default is now **Balanced, 70 %**; existing settings files
 keep their saved strength.
@@ -2834,7 +2834,7 @@ Directional prototype, same 1280x720 fast scenes at 0.70: edge_20 0.609, edge_45
 1.000; **all checks passed**. The step ratio is higher than spatial at 45° because only the corner pixel is partial,
 not a two-pixel band; the area reference is closer.
 
-Ground-truth comparison at 0.70 (10 scenes, 4x supersampling, commit in the working tree):
+Ground-truth comparison at 0.70 (10 scenes, 4x supersampling, commit `fd543c0`):
 
 | Metric | Spatial | Directional |
 |---|---:|---:|
