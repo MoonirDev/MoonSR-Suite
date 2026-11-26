@@ -92,6 +92,7 @@ moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_motion_ap
 # T1 spatial tier: edge mask, run-length coverage weights, neighbourhood blend, hard-edge density.
 moonsr_add_shader(aa/aa_edge_ps.hlsl               ps_5_0 g_ps_aa_edge)
 moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights)
+moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights_directional DEFINES AA_DIRECTIONAL=1)
 moonsr_add_shader(aa/aa_blend_ps.hlsl              ps_5_0 g_ps_aa_blend)
 moonsr_add_shader(aa/aa_stats_cs.hlsl              cs_5_0 g_cs_aa_stats)
 

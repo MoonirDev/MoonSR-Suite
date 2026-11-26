@@ -44,9 +44,11 @@ struct Options {
     uint32_t aaW = 1280, aaH = 720;
     int aaSupersample = 4;
     std::vector<int> aaQualities;
+    std::vector<int> aaModes;
     std::vector<float> aaStrengths, aaThresholds, aaFloors;
     int aaQuality = -1;        // history overrides for --aa-image; -1 keeps the defaults
     float aaStrength = -1.0f;
+    int aaMode = 1;
     int aaView = 0;
     bool aaProtect = true;
     std::vector<std::string> aaImages;
@@ -117,10 +119,17 @@ Modes (combine freely):
                          over texture, high-frequency texture, gradient); edge-step reduction, texture energy, stroke
                          contrast, HUD protection, gradient safety, self-checks and GPU time
                          (--aa-image <file> (repeatable; real screenshot)  --aa-no-time  --aa-quality
-                         performance|balanced|quality  --aa-strength 0..1  --save-images writes to <out>/aa)
+                         performance|balanced|quality  --aa-strength 0..1  --aa-mode spatial|directional|temporal
+                         --save-images writes to <out>/aa)
   --aa-suite             Thorough AA benchmark: supersampled ground truth, gate checks, scene table and an HTML
                          visual-review pack (--aa-image adds real captures; --out-dir <dir>)
   --aa-sweep             As --aa-suite, and rank a grid of quality/strength/threshold/floor candidates
+  --aa-modes a,b         AA modes for --aa-sweep: spatial, directional, temporal (default spatial)
+  --aa-qualities a,b     quality presets for --aa-sweep (default 0,1,2)
+  --aa-strengths a,b     strengths for --aa-sweep (default 0.6,0.7,0.85,1.0)
+  --aa-thresholds a,b    relative edge thresholds for --aa-sweep (default 0.08,0.10,0.12)
+  --aa-floors a,b        absolute edge floors for --aa-sweep (default 0.03)
+  --aa-size WxH          suite scene size (default 1280x720)   --aa-supersample N (default 4)
 
 Selection:
   --adapter <substr>     adapter name substring (repeatable); default: first hardware adapter
@@ -179,6 +188,12 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--aa-no-time") o.aaNoTime = true;
         else if (a == "--aa-quality") { if (!(v = need(i))) return false; o.aaQuality = std::strcmp(v, "performance") == 0 ? 0 : std::strcmp(v, "quality") == 0 ? 2 : std::strcmp(v, "balanced") == 0 ? 1 : -1; }
         else if (a == "--aa-strength") { if (!(v = need(i))) return false; o.aaStrength = static_cast<float>(atof(v)); }
+        else if (a == "--aa-mode") {
+            if (!(v = need(i))) return false;
+            const std::string m = Lower(v);
+            o.aaMode = m == "directional" ? 2 : m == "temporal" ? 3 : m == "spatial" ? 1 : 0;
+            if (o.aaMode == 0) return false;
+        }
         else if (a == "--aa-no-protect") o.aaProtect = false;
         else if (a == "--aa-view") { if (!(v = need(i))) return false; o.aaView = std::strcmp(v, "edges") == 0 ? 1 : std::strcmp(v, "weights") == 0 ? 2 : std::strcmp(v, "split") == 0 ? 3 : 0; }
         else if (a == "--aa-image") { if (!(v = need(i))) return false; o.aaImages.push_back(v); o.aa = true; }
@@ -187,6 +202,14 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--aa-size") { if (!(v = need(i))) return false; moonsr::Size s; if (!ParseSize(v, s)) return false; o.aaW = s.width; o.aaH = s.height; }
         else if (a == "--aa-supersample") { if (!(v = need(i))) return false; o.aaSupersample = std::clamp(atoi(v), 2, 8); }
         else if (a == "--aa-qualities") { if (!(v = need(i))) return false; for (auto& s2 : Split(v, ',')) o.aaQualities.push_back(atoi(s2.c_str())); }
+        else if (a == "--aa-modes") {
+            if (!(v = need(i))) return false;
+            for (auto& s2 : Split(v, ',')) {
+                const std::string m = Lower(s2);
+                o.aaModes.push_back(m == "directional" ? 2 : m == "temporal" ? 3 : m == "spatial" ? 1 : 0);
+                if (o.aaModes.back() == 0) return false;
+            }
+        }
         else if (a == "--aa-strengths") { if (!(v = need(i))) return false; for (auto& s2 : Split(v, ',')) o.aaStrengths.push_back(static_cast<float>(atof(s2.c_str()))); }
         else if (a == "--aa-thresholds") { if (!(v = need(i))) return false; for (auto& s2 : Split(v, ',')) o.aaThresholds.push_back(static_cast<float>(atof(s2.c_str()))); }
         else if (a == "--aa-floors") { if (!(v = need(i))) return false; for (auto& s2 : Split(v, ',')) o.aaFloors.push_back(static_cast<float>(atof(s2.c_str()))); }
@@ -703,6 +726,7 @@ int main(int argc, char** argv) {
         aa.outDir = o.outDir / "aa";
         aa.quality = o.aaQuality;
         aa.strength = o.aaStrength;
+        aa.mode = o.aaMode;
         aa.debugView = o.aaView;
         aa.protectText = o.aaProtect;
         for (const auto& im : o.aaImages) aa.images.emplace_back(im);
@@ -718,6 +742,7 @@ int main(int argc, char** argv) {
         suite.timing = true;
         suite.saveImages = true;
         if (!o.aaQualities.empty()) suite.qualities = o.aaQualities;
+        if (!o.aaModes.empty()) suite.modes = o.aaModes;
         if (!o.aaStrengths.empty()) suite.strengths = o.aaStrengths;
         if (!o.aaThresholds.empty()) suite.thresholds = o.aaThresholds;
         if (!o.aaFloors.empty()) suite.floors = o.aaFloors;

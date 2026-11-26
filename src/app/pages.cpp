@@ -417,13 +417,13 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.aa = p->Make<ToggleSwitch>();
         u.aaMode = p->Make<ComboBox>();
         u.aaMode->AddItem(L"Spatial", 0);
-        u.aaMode->AddItem(L"Directional (not built yet)", 1);
+        u.aaMode->AddItem(L"Directional", 1);
         u.aaMode->AddItem(L"Temporal (not built yet)", 2);
         u.aaMode->SetSelected(0);
         u.aaModeNote = p->Make<ui::InfoBar>();
         u.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                          L"Directional and Temporal are not built yet. Selecting them uses the spatial filter and says "
-                          L"so on the Home page.");
+                          L"Directional is a first corner-gated prototype; it is experimental. Temporal is not built "
+                          L"yet: selecting it uses the spatial filter and says so on the Home page.");
         u.aaModeNote->visible = false;
         u.aaQuality = p->Make<ComboBox>();
         u.aaQuality->AddItem(L"Performance", 0);
@@ -432,7 +432,7 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.aaQuality->SetSelected(1);
         u.aaStrength = p->Make<Slider>();
         u.aaStrength->Setup(0, 100, 5, L"%");
-        u.aaStrength->SetValue(100);
+        u.aaStrength->SetValue(70);
         u.aaProtectText = p->Make<ToggleSwitch>();
         u.aaProtectHud = p->Make<ToggleSwitch>();
 

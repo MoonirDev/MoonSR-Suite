@@ -22,6 +22,7 @@
 #include "g_ps_aa_blend.h"
 #include "g_ps_aa_edge.h"
 #include "g_ps_aa_weights.h"
+#include "g_ps_aa_weights_directional.h"
 #include "g_vs_fullscreen.h"
 
 #include <wrl/client.h>
@@ -156,7 +157,7 @@ private:
     GpuDevice& device_;
     AaSettings settings_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psBlend_;
+    ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psWeightsDirectional_, psBlend_;
     ComPtr<ID3D11ComputeShader> csStats_;
     ComPtr<ID3D11Buffer> cbDraw_, cbStats_;
     ComPtr<ID3D11SamplerState> sampler_;
@@ -178,6 +179,9 @@ bool AaPassImpl::Init(std::wstring& error) {
     HRESULT hr = d->CreateVertexShader(g_vs_fullscreen, sizeof(g_vs_fullscreen), nullptr, &vs_);
     if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_edge, sizeof(g_ps_aa_edge), nullptr, &psEdge_);
     if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_weights, sizeof(g_ps_aa_weights), nullptr, &psWeights_);
+    if (SUCCEEDED(hr))
+        hr = d->CreatePixelShader(g_ps_aa_weights_directional, sizeof(g_ps_aa_weights_directional), nullptr,
+                                 &psWeightsDirectional_);
     if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_blend, sizeof(g_ps_aa_blend), nullptr, &psBlend_);
     if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_aa_stats, sizeof(g_cs_aa_stats), nullptr, &csStats_);
     if (FAILED(hr)) {
@@ -374,9 +378,10 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
     ctx->PSSetShaderResources(0, 1, &nullSrv);
 
-    // 2. Coverage weights.
+    // 2. Coverage weights. Directional uses the corner-gated prototype; Temporal falls back to Spatial until the
+    // motion contract is wired.
     ctx->OMSetRenderTargets(1, targets_.weightRtv.GetAddressOf(), nullptr);
-    ctx->PSSetShader(psWeights_.Get(), nullptr, 0);
+    ctx->PSSetShader(settings_.mode == AaMode::Directional ? psWeightsDirectional_.Get() : psWeights_.Get(), nullptr, 0);
     ctx->PSSetShaderResources(0, 1, &src);
     ID3D11ShaderResourceView* edgeSrv = targets_.edgeSrv.Get();
     ctx->PSSetShaderResources(1, 1, &edgeSrv);
@@ -476,12 +481,14 @@ void AaPassImpl::CollectStats() {
 AaStats AaPassImpl::Stats() const {
     AaStats st;
     st.active = settings_.mode != AaMode::Off && appliedFrames_ > 0;
-    st.modeInEffect = settings_.mode == AaMode::Off ? AaMode::Off : AaMode::Spatial;
+    st.modeInEffect = settings_.mode == AaMode::Off ? AaMode::Off
+                    : settings_.mode == AaMode::Directional ? AaMode::Directional
+                                                             : AaMode::Spatial;
     st.edgeCoverage = coverageEma_ < 0.0f ? 0.0f : coverageEma_;
     st.strengthInEffect = settings_.strength;
     st.gpuMs = Median(timing_);
-    if (settings_.mode == AaMode::Directional || settings_.mode == AaMode::Temporal)
-        st.reason = L"The selected anti-aliasing mode is not built yet; the spatial filter is used.";
+    if (settings_.mode == AaMode::Temporal)
+        st.reason = L"Temporal anti-aliasing is not built yet; the spatial filter is used.";
     return st;
 }
 

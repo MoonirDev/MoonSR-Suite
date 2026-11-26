@@ -112,7 +112,7 @@ The default grid is 36 candidates. Each candidate runs the scene set at 1280x720
 1440p on a busy 2-px checker/text scene. The run prints a ranked table and writes `candidates.csv` plus a per-scene
 `scenes.csv`.
 
-The current default (`Balanced`, 1.0, 0.10, 0.03, protections on) is included in every sweep. A no-AA baseline
+The current default (`Balanced`, 0.70, 0.10, 0.03, protections on, Spatial) is included in every sweep. A no-AA baseline
 (strength 0) is measured for reference but fails the edge gate; it shows how much of the score comes from doing
 nothing.
 
@@ -145,7 +145,9 @@ moonsr_bench --aa-sweep --aa-qualities balanced,quality --aa-strengths 0.85,1.0 
 ```
 
 Useful options: `--aa-size WxH` (suite resolution, default 1280x720), `--aa-supersample N` (default 4),
-`--aa-qualities`, `--aa-strengths`, `--aa-thresholds`, `--aa-floors`, `--aa-no-protect` (diagnostic only).
+`--aa-qualities`, `--aa-strengths`, `--aa-thresholds`, `--aa-floors`, `--aa-modes spatial,directional,temporal`,
+`--aa-no-protect` (diagnostic only). The `--aa-modes` grid is how the spatial and Directional prototypes are compared;
+the default grid is spatial only, to keep the routine run short.
 The cost pass always measures 1080p and 1440p; it does not change with `--aa-size`.
 
 ## 9. Limitations
@@ -193,7 +195,7 @@ The 36-candidate sweep at commit `0824187` (RTX 5060, 1280x720/SS=4) ranked:
 |---|---:|---:|---:|---:|---:|
 | Balanced, strength 0.60, threshold 0.10 | 53.0 | +1.992 | 0.329 | 0.151 ms | 0.258 ms |
 | Balanced, strength 0.70, threshold 0.10 | 52.9 | +1.589 | 0.368 | 0.151 ms | 0.258 ms |
-| Balanced, strength 1.00, threshold 0.10 (current) | 31.5 | -0.227 | 0.339 | 0.151 ms | 0.258 ms |
+| Balanced, strength 1.00, threshold 0.10 (previous default) | 31.5 | -0.227 | 0.339 | 0.151 ms | 0.258 ms |
 | No AA | 0.0 | 0.000 | 0.000 | 0.078 ms | 0.126 ms |
 
 All eligible candidates pass the exact, checker, gradient, colour and budget gates. The suite found a real
@@ -204,5 +206,18 @@ straight bars are untouched (step ratio 1.000, diagnostic), the 4.6-degree roofl
 1.5 px text scene changes 6.61 % (10 % gate; the fast one-texel test remains 0 %). Real ATLYSS captures change 3.55 %
 (no-AA input) and 3.39 % (8x MSAA) at 0.60, with a lower mean/max than 1.00.
 
-The suite does **not** change the default. The visual review pack is the next step; the owner chooses between 0.60,
-0.70 and 1.00 after inspecting the crops. Full tables: `documentation/BENCHMARKS.md`.
+The suite does **not** change the default by itself. After this run the product default was set to **Balanced, 70 %,
+spatial** (D19): 0.70 is a statistical tie with the 0.60 ground-truth top and keeps more staircase reduction than
+0.60; 1.00 over-blurs 45 degrees. Existing user settings are preserved. The visual review is still the final step.
+
+### Directional and Temporal after the first run
+
+`--aa-modes spatial,directional` now compares the new Directional corner prototype on the same scenes. At 0.70 it
+improves the area ground truth from +1.59 to **+5.19 dB** and produces one partial pixel at 45 degrees instead of a
+two-pixel band, but it fails the 4.6-degree roofline gate (step ratio 0.974 vs the 0.90 bound), so it is **not
+eligible** and not the default. It is selectable as experimental and passes the fast regression. The next Directional
+step is the SMAA-style Z/U area lookup, not more weight.
+
+Temporal is a design/contract milestone in `aa_temporal.md`: motion-field input, history reprojection, neighbourhood
+clamp, HUD/scene-cut fallbacks, generated-frame policy and moving-sequence tests. The mode still falls back to spatial
+and says so. No temporal code is shipped.

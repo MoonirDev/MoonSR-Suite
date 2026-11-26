@@ -17,6 +17,7 @@ struct AaBenchOptions {
     // Settings override; -1 / empty keeps the defaults (Balanced, strength 1.0).
     int quality = -1;   // 0 Performance, 1 Balanced, 2 Quality
     float strength = -1.0f;
+    int mode = 1;       // moonsr::AaMode: 1 Spatial, 2 Directional, 3 Temporal (spatial fallback)
     int debugView = 0;  // AaDebugView: 0 None, 1 EdgeMask, 2 BlendWeight, 3 Split
     bool protectText = true;
 };

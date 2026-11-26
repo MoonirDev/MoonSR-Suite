@@ -2764,11 +2764,12 @@ Ranking (score = 100 * mean step reduction + 10 * mean dPSNR + 1000 * mean dSSIM
 |---|---|---:|---:|---:|---:|---:|---:|
 | Balanced, strength 0.60, threshold 0.10 | yes | 53.0 | +1.992 | +0.0002 | 0.329 | 0.151 ms | 0.258 ms |
 | Balanced, strength 0.70, threshold 0.10 | yes | 52.9 | +1.589 | +0.0002 | 0.368 | 0.151 ms | 0.258 ms |
-| Balanced, strength 1.00, threshold 0.10 (current default) | yes | 31.5 | -0.227 | -0.0002 | 0.339 | 0.151 ms | 0.258 ms |
+| Balanced, strength 1.00, threshold 0.10 (previous default) | yes | 31.5 | -0.227 | -0.0002 | 0.339 | 0.151 ms | 0.258 ms |
 | No AA | no (edge gates) | 0.0 | 0.000 | 0.0000 | 0.000 | 0.078 ms | 0.126 ms |
 
 The 0.60 and 0.70 differ by 0.1 score point: 0.60 is closer to the area ground truth, 0.70 gives more staircase
-reduction. The 1.00 default is dominated on ground truth and only marginally ahead on some per-scene step metrics.
+reduction. The 1.00 default (at the time of this run) is dominated on ground truth and only marginally ahead on some
+per-scene step metrics. The current default is 0.70; see the post-1.2.0 section below.
 The suite does not change the default; the owner decides after the visual review.
 
 Per-scene, strength 0.60 vs the current 1.00 (dPSNR in dB; lower step ratio = more smoothing):
@@ -2810,3 +2811,53 @@ the owner's visual review is still required.
 
 Review pack (not committed): `build\aa_final\aa_suite\index.html`; the 45-degree five-way comparison is
 `build\aa_45_review.png` (no AA, ground truth, default 100 %, suite top 60 %, close second 70 %).
+
+## Anti-aliasing after 1.2.0: 70 % default, Directional prototype, icon (2026-11-26)
+
+Unreleased work after MoonSR 1.2.0. Hardware as above (RTX 5060, driver 621.14). The clear-spatial suite's 36
+candidates ranked 0.60 first (53.0), 0.70 second (52.9, more staircase reduction) and the previous 1.00 default third
+(31.5, -0.227 dB against the area reference). The spatial default is now **Balanced, 70 %**; existing settings files
+keep their saved strength.
+
+Fast `--aa` regression at 70 % (1280x720 synthetic scenes):
+
+| Check | Result |
+|---|---|
+| edge_20 / edge_45 strongest-step ratio | 0.609 / 0.348 |
+| exact 0/90 | 1.000, max 18/255 |
+| text/HUD over checker | 0.00 % changed, mean 1.000 |
+| 4 px checker | contrast 1.000, high-pass 1.000 |
+| all checks | **passed (0 failures)** |
+| isolated pass | 0.154 ms at 1080p, 0.280 ms at 1440p |
+
+Directional prototype, same 1280x720 fast scenes at 0.70: edge_20 0.609, edge_45 0.652, text 0.00 %, 4 px texture
+1.000; **all checks passed**. The step ratio is higher than spatial at 45° because only the corner pixel is partial,
+not a two-pixel band; the area reference is closer.
+
+Ground-truth comparison at 0.70 (10 scenes, 4x supersampling, commit in the working tree):
+
+| Metric | Spatial | Directional |
+|---|---:|---:|
+| Mean dPSNR vs area GT | +1.589 | **+5.192** |
+| Mean dSSIM | +0.0002 | +0.0003 |
+| Mean step reduction | 0.368 | 0.257 |
+| 1080p / 1440p | 0.153 / 0.259 ms | 0.153 / 0.259 ms |
+| Roofline step ratio (gate 0.90) | 0.876 pass | **0.974 FAIL** |
+| Eligible | yes | no |
+
+The Directional prototype is the correct 45-degree shape (one partial pixel instead of a two-pixel band; the area PSNR
+jump is the measurement) but it does not smooth the 4.6-degree roofline enough. It is selectable as experimental, not
+the default, and not eligible in the automatic ranking. The next step is the SMAA-style Z/U area lookup. A live
+`moonsr_cli --aa directional --aa-strength 0.7` run on the 1280x720 test pattern reported `in effect directional`,
+0.12 ms, 365 frames, no drops, clean Idle.
+
+Icon: the Anti-aliasing nav/page glyph is now a bold **A** with a staircase left leg and a smooth right leg
+(`Canvas::AntiAliasGlyph`). It was rendered through `--test-page aa --test-theme ...` in Windows 11 Light, Windows 11
+Dark, Retro and Retro Amber; the retro theme intentionally uses its text-only nav and row style, so the glyph is not
+drawn there but the layout closes correctly. Screenshots: `build\aa-next\ui_final\aa_{light,dark,retro,retro-amber}.png`.
+
+Temporal is not implemented. Its design/contract milestone is `documentation/research/aa_temporal.md`: motion-field
+input, history reprojection, neighbourhood clamp, HUD/scene-cut fallbacks, generated-frame policy and moving-sequence
+tests. The UI keeps "Temporal (not built yet)" and the pass falls back to spatial with a reason.
+
+Self-tests and build are recorded in the development log for this change; no release or version bump was made.

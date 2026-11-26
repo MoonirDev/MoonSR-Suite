@@ -482,15 +482,16 @@ struct Harness {
 };
 
 struct Candidate {
+    int mode = 1;
     int quality = 1;
-    float strength = 1.0f;
+    float strength = 0.70f;
     float threshold = 0.10f;
     float floor = 0.03f;
     bool protect = true;
 
     AaSettings Settings() const {
         AaSettings s;
-        s.mode = AaMode::Spatial;
+        s.mode = mode == 2 ? AaMode::Directional : mode == 3 ? AaMode::Temporal : AaMode::Spatial;
         s.quality = quality == 0 ? AaQuality::Performance : quality == 2 ? AaQuality::Quality : AaQuality::Balanced;
         s.strength = strength;
         s.edgeThreshold = threshold;
@@ -501,14 +502,15 @@ struct Candidate {
         return s;
     }
     std::string Label() const {
-        char b[96];
-        snprintf(b, sizeof(b), "q%d_s%.2f_t%.2f_f%.2f%s", quality, static_cast<double>(strength),
+        char b[112];
+        const char* prefix = mode == 2 ? "dir_" : mode == 3 ? "tmp_" : "";
+        snprintf(b, sizeof(b), "%sq%d_s%.2f_t%.2f_f%.2f%s", prefix, quality, static_cast<double>(strength),
                  static_cast<double>(threshold), static_cast<double>(floor), protect ? "" : "_noprotect");
         return b;
     }
     bool IsDefault() const {
-        return quality == 1 && std::abs(strength - 1.0f) < 1e-6f && std::abs(threshold - 0.10f) < 1e-6f &&
-               std::abs(floor - 0.03f) < 1e-6f && protect;
+        return mode == 1 && quality == 1 && std::abs(strength - 0.70f) < 1e-6f &&
+               std::abs(threshold - 0.10f) < 1e-6f && std::abs(floor - 0.03f) < 1e-6f && protect;
     }
 };
 
@@ -669,18 +671,20 @@ std::vector<Candidate> BuildCandidates(const AaSuiteOptions& o) {
     baseline.strength = 0.0f;
     list.push_back(baseline);
     if (o.sweep) {
-        for (int q : o.qualities)
-            for (float s : o.strengths)
-                for (float t : o.thresholds)
-                    for (float f : o.floors) {
-                        Candidate c;
-                        c.quality = std::clamp(q, 0, 2);
-                        c.strength = std::clamp(s, 0.0f, 1.0f);
-                        c.threshold = std::clamp(t, 0.02f, 0.5f);
-                        c.floor = std::clamp(f, 0.0f, 0.2f);
-                        c.protect = o.protect;
-                        list.push_back(c);
-                    }
+        for (int m : o.modes)
+            for (int q : o.qualities)
+                for (float s : o.strengths)
+                    for (float t : o.thresholds)
+                        for (float f : o.floors) {
+                            Candidate c;
+                            c.mode = std::clamp(m, 1, 3);
+                            c.quality = std::clamp(q, 0, 2);
+                            c.strength = std::clamp(s, 0.0f, 1.0f);
+                            c.threshold = std::clamp(t, 0.02f, 0.5f);
+                            c.floor = std::clamp(f, 0.0f, 0.2f);
+                            c.protect = o.protect;
+                            list.push_back(c);
+                        }
     }
     std::vector<Candidate> unique;
     for (const Candidate& c : list) {

@@ -3150,8 +3150,19 @@ void MainWindow::UpdateAaUi() {
     ui_.aaProtectText->SetEnabled(on);
     ui_.aaProtectHud->SetEnabled(on);
     const long long mode = ui_.aaMode->Selected() >= 0 ? ui_.aaMode->ItemData(ui_.aaMode->Selected()) : 0;
-    const bool layoutChange = ui_.aaModeNote->visible != (mode != 0);
-    ui_.aaModeNote->SetVisible(mode != 0);
+    const bool showNote = mode == 1 || mode == 2;
+    if (showNote) {
+        if (mode == 1)
+            ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
+                                L"Directional is a 45-degree corner prototype; shallow edges still use the spatial "
+                                L"rule. It is experimental.");
+        else
+            ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
+                                L"Temporal is not built yet. Selecting it uses the spatial filter and says so on the "
+                                L"Home page.");
+    }
+    const bool layoutChange = ui_.aaModeNote->visible != showNote;
+    ui_.aaModeNote->SetVisible(showNote);
     if (layoutChange) view_.RequestLayout();
 }
 

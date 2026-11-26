@@ -351,11 +351,11 @@ struct SceneResult {
 
 AaSettings DefaultSettings(const AaBenchOptions& o) {
     AaSettings s;
-    s.mode = AaMode::Spatial;
+    s.mode = o.mode == 2 ? AaMode::Directional : o.mode == 3 ? AaMode::Temporal : AaMode::Spatial;
     s.quality = o.quality == 0   ? AaQuality::Performance
               : o.quality == 2   ? AaQuality::Quality
                                  : AaQuality::Balanced;
-    s.strength = o.strength >= 0.0f ? o.strength : 1.0f;
+    s.strength = o.strength >= 0.0f ? o.strength : 0.70f;
     s.edgeThreshold = 0.10f;
     s.edgeThresholdMin = 0.03f;
     s.protectText = o.protectText;
@@ -379,7 +379,9 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
     }
     printf("\n-- Adapter: %s (VEN_%04X DEV_%04X)\n", Narrow(adapter.name).c_str(), adapter.vendorId, adapter.deviceId);
     const AaSettings def = DefaultSettings(o);
-    printf("Anti-aliasing: spatial tier, %s, strength %.2f, edge threshold %.2f, floor %.2f, text protection %s.\n",
+    printf("Anti-aliasing: %s, %s, strength %.2f, edge threshold %.2f, floor %.2f, text protection %s.\n",
+           def.mode == AaMode::Directional ? "Directional prototype"
+           : def.mode == AaMode::Temporal ? "Temporal (spatial fallback)" : "Spatial",
            def.quality == AaQuality::Performance ? "Performance"
            : def.quality == AaQuality::Quality   ? "Quality" : "Balanced",
            static_cast<double>(def.strength), static_cast<double>(def.edgeThreshold),

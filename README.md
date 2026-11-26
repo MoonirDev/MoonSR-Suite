@@ -40,9 +40,10 @@ It is an experimental personal project. Quality and speed claims come only from 
   frame-generation motion and uses Parallax when that motion is unavailable. See the
   [Smart parallax design](documentation/research/screen_space_relief.md).
 - **Anti-aliasing (experimental):** a spatial filter that finds the ends of hard edge runs and reconstructs their
-  coverage, leaving straight edges, text, HUD strokes and fine texture alone. Only the spatial tier exists; the other
-  modes fall back to it. It is off by default, sits after upscaling in Load order, and can run on its own GPU. A
-  ground-truth benchmark (`moonsr_bench --aa-suite` / `--aa-sweep`) ranks settings and writes a visual review pack. See the
+  coverage, leaving straight edges, text, HUD strokes and fine texture alone. **Spatial** is the default; **Directional**
+  is a first 45-degree corner prototype; **Temporal** is not built yet and falls back to Spatial. It is off by default,
+  sits after upscaling in Load order, and can run on its own GPU. A ground-truth benchmark (`moonsr_bench --aa-suite` /
+  `--aa-sweep`) ranks settings and writes a visual review pack. See the
   [anti-aliasing design note](documentation/research/anti_aliasing.md).
 - **Themes:** Windows 11 Light, Windows 11 Dark, Retro and Retro Amber, plus your own `.moontheme` files
   ([documentation/THEMES.md](documentation/THEMES.md)). Optional transparency, glow and animations.

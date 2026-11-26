@@ -65,7 +65,7 @@ struct AppSettings {
     bool aaEnabled = false;
     int aaMode = 0;                   // 0 = Spatial, 1 = Directional, 2 = Temporal (moonsr::AaMode - 1)
     int aaQuality = 1;                // 0 = Performance, 1 = Balanced, 2 = Quality
-    int aaStrengthPercent = 100;      // 0..100
+    int aaStrengthPercent = 70;       // 0..100; 70 is the benchmark-selected spatial default
     bool aaProtectText = true;
     bool aaProtectHud = true;
     // Processing order, e.g. "neural,framegen,upscaling,aa,relief"; empty / invalid = default

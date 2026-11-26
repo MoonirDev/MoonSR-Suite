@@ -33,8 +33,8 @@ namespace moonsr {
 enum class AaMode : uint32_t {
     Off = 0,
     Spatial = 1,      // T1: edge-directed luma blend (cheapest)
-    Directional = 2,  // T2: pattern / area reconstruction (better diagonals and text); not built yet
-    Temporal = 3,     // T3: T2 with history from the frame generator's flow (research; not built)
+    Directional = 2,  // T2 prototype: corner-gated staircase coverage; not yet the SMAA area lookup
+    Temporal = 3,     // T3 research: history from MoonSR's motion estimation; design only
 };
 enum class AaQuality : uint32_t { Performance = 0, Balanced = 1, Quality = 2 };
 enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split };
@@ -45,7 +45,7 @@ enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split };
 struct AaSettings {
     AaMode mode = AaMode::Off;
     AaQuality quality = AaQuality::Balanced;
-    float strength = 1.0f;          // master 0..1 blend
+    float strength = 0.70f;         // master 0..1 blend; 70 % is the benchmark-selected default for the spatial tier
     float edgeThreshold = 0.10f;    // relative luma contrast, 0.02..0.5
     float edgeThresholdMin = 0.03f; // absolute floor for dark scenes, 0..0.2
     bool protectText = true;        // thin-stroke / text protection (one-texel strokes and a one-texel dilation)

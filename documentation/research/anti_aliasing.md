@@ -22,7 +22,8 @@ Implementation update (2026-11-26): the spatial tier was rebuilt as a three-pass
 (MLAA family). The FXAA-style build whose measurements appear under "Measured after T1" is superseded; the rebuild and
 its measurements are at the end of this note. The contract, the settings section, the page and the load-order stage are
 unchanged. Automated evaluation and the settings sweep are described in `aa_benchmark.md` and run with
-`moonsr_bench --aa-suite` / `--aa-sweep`.
+`moonsr_bench --aa-suite` / `--aa-sweep`. The Directional tier now has a first 45-degree corner prototype and the
+spatial default is 70 %; Temporal is a design/contract milestone in `aa_temporal.md` and still falls back.
 
 ---
 
@@ -759,13 +760,86 @@ or near-vertical) staircases whose run exceeds 12 texels.
   Static-overlay masking is a T2 item because it needs history; do not claim it works before it exists.
 - **D16: Default position stays after upscaling, before relief.** The owner chose it on 2026-11-25; the stage remains
   orderable and works before upscaling at game resolution.
-- **D17: Defaults stay Balanced, strength 100 %, both protections on.** Quality only lengthens the run search. It does
-  not change the blend weight, so a review that compares presets on a 45-degree edge will see no difference.
+- **D17: Defaults are Balanced, strength 70 %, both protections on.** Quality only lengthens the run search. It does
+  not change the blend weight, so a review that compares presets on a 45-degree edge will see no difference. The bench
+  measures 60 % and 70 % as a statistical tie; 70 % was chosen for more staircase reduction, 60 % remains the
+  ground-truth top.
 - **D18: Temporal remains deferred.** The frame generator's field is 8-pixel cells. A temporal AA tier needs a
   per-pixel refinement, a ghosting bound on thin features, and a static-HUD mask before it can be offered. Shipping a
   temporal mode on the block field alone would ghost exactly the text and railings this tier protects.
 
 ---
+
+## Directional prototype and the 70 % default (2026-11-26)
+
+### Default strength
+
+The 36-candidate ground-truth sweep (see `aa_benchmark.md` and BENCHMARKS.md) ranked:
+
+| Setting | Score | Mean dPSNR | Mean step reduction | 1080p | 1440p |
+|---|---:|---:|---:|---:|---:|
+| Balanced, strength 0.60 | 53.0 | +1.992 | 0.329 | 0.151 ms | 0.258 ms |
+| Balanced, strength 0.70 | 52.9 | +1.589 | 0.368 | 0.151 ms | 0.258 ms |
+| Balanced, strength 1.00 (previous) | 31.5 | -0.227 | 0.339 | 0.151 ms | 0.258 ms |
+
+The 0.60/0.70 difference is a statistical tie. 0.70 was chosen as the default: it improves the ground truth over
+1.00, keeps more staircase reduction than 0.60, and the fast regression at 70 % passes every gate (45-degree strongest
+step 0.348 of input, exact 1.000, text 0.00 % changed, 4 px texture 1.000, gradient 0). The 45-degree area reference
+has one half-covered pixel; 70 % still produces a two-pixel band (the spatial rule is symmetric), but its values are
+closer to the reference than 100 %. The structural fix is the Directional tier.
+
+### Directional: 45-degree corner prototype
+
+`AaMode::Directional` now selects a separate weights shader (`aa_weights_ps.hlsl` compiled with
+`AA_DIRECTIONAL=1`). The edge pass stores one extra bit in the edge texture's A channel: the local step is diagonal
+(the central difference has comparable x and y components). The weights pass then applies a **corner gate only to
+one-texel diagonal runs**:
+
+- At a true 45-degree corner, only the corner pixel that touches both a horizontal and a vertical edge gets coverage;
+  the pixel on the straight side is full. The symmetric spatial rule blended both sides and produced the two-pixel
+  band.
+- One-texel runs that are near-horizontal/near-vertical, and all longer runs, keep the full spatial rule. This is what
+  protects the 20-degree edges and the 4.6-degree roofline from the corner gate.
+- The text/HUD thin-stroke mask is unchanged and runs before the gate.
+
+The first version gated every one-texel run, which fixed 45 degrees but broke the 20-degree and roofline edges. The
+diagonal flag is the correction.
+
+Measured with the ground-truth suite (Balanced, strength 0.70, threshold 0.10):
+
+| Metric | Spatial | Directional |
+|---|---:|---:|
+| Mean dPSNR vs area GT | +1.589 | **+5.192** |
+| Mean dSSIM vs area GT | +0.0002 | +0.0003 |
+| Mean step reduction | 0.368 | 0.257 |
+| 1080p / 1440p | 0.153 / 0.259 ms | 0.153 / 0.259 ms |
+| Roofline step ratio (gate <= 0.90) | 0.876 | **0.974 (FAIL)** |
+| Fast `--aa` checks | all pass | all pass |
+
+The directional mode is visually the correct shape at 45 degrees (one partial pixel instead of a two-pixel band) and
+improves the area PSNR substantially, but it does not smooth the 4.6-degree roofline enough to pass the gate. It is
+therefore **experimental and not eligible** in the automated ranking yet; the current default remains Spatial at
+70 %. Live `moonsr_cli --aa directional --aa-strength 0.7` reports `in effect directional`, 0.12 ms, no drops.
+
+Next Directional step: replace the corner gate with the SMAA-style Z/U area lookup, which should recover the shallow
+roofline while keeping the 45-degree result. The current corner gate is a prototype, not SMAA.
+
+### Temporal
+
+Temporal remains a design/contract milestone. `aa_temporal.md` defines the motion input (the frame generator's cell
+field), history reprojection, neighbourhood clamp, confidence/HUD/scene-cut rules, the generated-frame policy, cost
+budget and the moving-sequence test plan. The mode is still "not built yet" and falls back to spatial with a reason.
+No temporal code is shipped.
+
+### Decisions added
+
+- **D19: Adopt 70 % as the spatial default.** 60 % is the ground-truth top, 70 % is the product tie-break for stronger
+  staircase reduction; both beat 100 % on the area reference. Existing user settings are preserved.
+- **D20: Directional is a 45-degree corner prototype, not SMAA.** It is selectable as experimental, passes the fast
+  regression, and improves the area GT at 45 degrees, but fails the 4.6-degree roofline gate. Do not default to it
+  until the area lookup lands.
+- **D21: Temporal starts with the design/contract in `aa_temporal.md`.** Do not wire a history blend without motion;
+  the generated-frame phase and cross-GPU cases need explicit fallbacks first.
 
 ## Appendix: spatial options compared for the capture-only path (2026-11-26)
 
@@ -856,7 +930,7 @@ enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split };
 struct AaSettings {
     AaMode mode = AaMode::Off;          // enable + tier
     AaQuality quality = AaQuality::Balanced;
-    float strength = 1.0f;              // 0..1
+    float strength = 0.70f;             // 0..1 (spatial default; 60-70 % is the benchmark range)
     float edgeThreshold = 0.10f;        // relative luma contrast, 0.02..0.5
     float edgeThresholdMin = 0.03f;     // absolute floor for dark scenes, 0..0.2
     bool protectText = true;
@@ -870,7 +944,7 @@ struct AaSettings {
   aaStrength, aaNote, aaGpuMs}`; `PipelineStage::AntiAliasing`; `StageAdapters::antiAliasing`; token `aa` in
   `pipelineOrder`.
 - **Persistence:** `[AntiAliasing]` `Enabled`, `Mode`, `Quality`, `StrengthPercent`, `ProtectText`, `ProtectHud`.
-  Files without the section load off / Balanced / 100 % / protection on. Old 3- and 4-stage orders load and gain the
+  Files without the section load off / Balanced / 70 % / protection on. Old 3- and 4-stage orders load and gain the
   missing stage before relief; `NormalizeOrder` appends, never resets.
 - **Placement:** default after upscaling, before relief; user-orderable; per-stage GPU.
 - **UI:** enable, method, quality, strength, protect text, protect HUD. The threshold and floor are internal constants
@@ -889,11 +963,11 @@ struct AaSettings {
 | D2 | Default position after upscaling, before relief; orderable | Shipped (owner's 2026-11-25 choice) |
 | D3 | Load-order migration appends missing stages; explicit `StageAdapters` entry; `aa` token | Shipped |
 | D4 | Off by default; opt-in like Smart parallax | Shipped |
-| D5 | Spatial, Balanced, strength 1.0, threshold 0.10, floor 0.03 | Shipped; thresholds internal in UI |
+| D5 | Spatial, Balanced, strength 70 %, threshold 0.10, floor 0.03 | Shipped; thresholds internal in UI |
 | D6 | Measure sharpening interaction; do not silently change sharpness | Open (default order gives AA the scaler's sharpened output) |
 | D7 | Text protection on by default, toggle exposed | Shipped |
 | D8 | AA together with MoonSR temporal upscaling allowed and noted; no auto-off | Shipped; auto-reduce removed |
-| D9 | Temporal tier deferred | Deferred |
+| D9 | Temporal tier deferred | Deferred; design started in `aa_temporal.md` |
 | D10 | `src/aa/` owned by upscaling-engineer (algorithms) + shader-engineer (HLSL) | Shipped |
 | D11 | Page named "Anti-aliasing"; modes labelled experimental | Shipped |
 | D12 | No automatic quality drop; show the measured time | Shipped |
@@ -901,8 +975,8 @@ struct AaSettings {
 | D14 | Endpoint falloff `0.5 / sqrt(L)` (exact area is `1/(2L)`) | Shipped; revisit on owner A/B |
 | D15 | Text/HUD protection is a sign-based 1-texel stroke mask, dilated 1 texel | Shipped; static HUD mask deferred |
 | D16 | Default position stays after upscaling | Shipped |
-| D17 | Defaults Balanced, 100 %, protections on; Quality only lengthens the run search | Shipped |
-| D18 | Temporal remains deferred until per-pixel motion refinement, a ghosting bound and a static-HUD mask exist | Deferred |
+| D17 | Defaults Balanced, 70 %, protections on; Quality only lengthens the run search | Shipped |
+| D18 | Temporal remains deferred until per-pixel motion refinement, a ghosting bound and a static-HUD mask exist | Deferred; contract/design started |
 
 The open decisions are the owner's: D6 (sharpening interaction), D14 (shallow-edge falloff), D18 (temporal), and the
 release version bump.

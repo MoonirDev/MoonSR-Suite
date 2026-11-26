@@ -12,6 +12,10 @@
 // third-party shader code was copied.
 #include "aa/aa_common.hlsli"
 
+#ifndef AA_DIRECTIONAL
+#define AA_DIRECTIONAL 0
+#endif
+
 float EdgeH(int2 p)
 {
     return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).g;
@@ -25,6 +29,16 @@ float EdgeV(int2 p)
 float ThinFlag(int2 p)
 {
     return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).b;
+}
+
+float DiagonalFlag(int2 p)
+{
+    return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).a;
+}
+
+bool IsDiagonalCorner(int2 p)
+{
+    return EdgeH(p) > 0.5 && EdgeV(p) > 0.5 && DiagonalFlag(p) > 0.5;
 }
 
 // Distance, in edge pixels, from the pixel that OWNS the edge to the end of the horizontal run in `dir`
@@ -89,6 +103,9 @@ float HorizontalWeight(int2 p, bool north, int maxSteps)
     const int dR = HorizontalRun(anchor,  1, maxSteps);
     if (dL > 0 && dR > 0) return 0.0;                    // interior of the run
     const int len = dL + dR + 1;
+#if AA_DIRECTIONAL
+    if (len == 1 && DiagonalFlag(p) > 0.5 && !IsDiagonalCorner(p)) return 0.0;
+#endif
     float w = 0.5 / sqrt(float(len));
     if (aaProtectText != 0 || aaProtectHud != 0)
     {
@@ -108,6 +125,9 @@ float VerticalWeight(int2 p, bool west, int maxSteps)
     const int dB = VerticalRun(anchor,  1, maxSteps);
     if (dT > 0 && dB > 0) return 0.0;
     const int len = dT + dB + 1;
+#if AA_DIRECTIONAL
+    if (len == 1 && DiagonalFlag(p) > 0.5 && !IsDiagonalCorner(p)) return 0.0;
+#endif
     float w = 0.5 / sqrt(float(len));
     if (aaProtectText != 0 || aaProtectHud != 0)
     {
@@ -140,6 +160,10 @@ float4 main(AaVsOut i) : SV_Target
         }
         if (thin) return float4(0.0, 0.0, 0.0, 0.0);
     }
+
+#if AA_DIRECTIONAL
+    // The diagonal-corner gate is applied inside HorizontalWeight/VerticalWeight for one-texel runs only.
+#endif
 
     const int steps = AaSearchSteps();
     const float wN = HorizontalWeight(p, true, steps);

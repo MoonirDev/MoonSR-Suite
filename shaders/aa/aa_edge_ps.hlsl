@@ -4,7 +4,7 @@
 //   R = a vertical edge between this pixel and the one to its west,
 //   G = a horizontal edge between this pixel and the one above it,
 //   B = this pixel is a one-texel-wide stroke (text, railing, fine line),
-//   A = unused (1).
+//   A = this pixel's local step is diagonal (roughly 45 degrees).
 //
 // Only visible luminance steps become edges: the relative threshold plus an absolute floor for dark scenes, then a
 // local-contrast adaptation (an edge must carry at least half the strongest delta in its 3x3 neighbourhood). The
@@ -50,11 +50,17 @@ float4 main(AaVsOut i) : SV_Target
     edges *= step(maxDelta.xx, 2.0 * d0);
 
     // One-texel stroke, in either axis. A 2 px feature does not match because its far neighbour is still the feature.
-    const float dW = lW - lM, dE = lE - lM, dN = lN - lM, dS = lS - lM;
-    const bool hThin = dW * dE > 0.0f && min(abs(dW), abs(dE)) > 0.25f * max(abs(dW), abs(dE)) &&
-                       max(abs(dW), abs(dE)) > 0.02f;
-    const bool vThin = dN * dS > 0.0f && min(abs(dN), abs(dS)) > 0.25f * max(abs(dN), abs(dS)) &&
-                       max(abs(dN), abs(dS)) > 0.02f;
+    const float cW = lW - lM, cE = lE - lM, cN = lN - lM, cS = lS - lM;
+    const bool hThin = cW * cE > 0.0f && min(abs(cW), abs(cE)) > 0.25f * max(abs(cW), abs(cE)) &&
+                       max(abs(cW), abs(cE)) > 0.02f;
+    const bool vThin = cN * cS > 0.0f && min(abs(cN), abs(cS)) > 0.25f * max(abs(cN), abs(cS)) &&
+                       max(abs(cN), abs(cS)) > 0.02f;
 
-    return float4(edges.x, edges.y, (hThin || vThin) ? 1.0 : 0.0, 1.0);
+    // A channel: the local step is roughly diagonal (45 degrees), not near-horizontal/vertical. The directional tier
+    // uses it to keep its corner gate away from shallow edges and rooflines. A central difference is enough.
+    const float gx = lE - lW, gy = lS - lN;
+    const float axis = max(abs(gx), abs(gy)) / (abs(gx) + abs(gy) + 1e-4f);
+    const bool diagonal = axis < 0.80f;
+
+    return float4(edges.x, edges.y, (hThin || vThin) ? 1.0 : 0.0, diagonal ? 1.0 : 0.0);
 }

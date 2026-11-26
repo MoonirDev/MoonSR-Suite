@@ -238,10 +238,11 @@ Still open:
 - The flat-paint protection removes relief from smooth textures (wood coverage about 0.55); HUD protection also
   removes relief from about 4-5 game pixels of surface around static overlays.
 
-## Anti-aliasing, spatial tier T1 (unreleased, 2026-11-26)
+## Anti-aliasing, spatial + Directional prototype (unreleased, 2026-11-26)
 
-- Experimental. Only the spatial tier is built: choosing Directional or Temporal runs the spatial filter and the status
-  reason says so. There is no temporal history, no motion input, no depth and no MSAA sample reconstruction.
+- Experimental. Spatial is built and is the default; Directional is a first 45-degree corner prototype; Temporal is not
+  built and still falls back to spatial with a reason. There is no temporal history, no motion input, no depth and no
+  MSAA sample reconstruction.
 - The spatial tier is a three-pass pattern-based morphological filter (MLAA family): edge mask, run-length coverage
   weights, neighbourhood blend. Straight runs are not touched; only the ends of a staircase receive a weighted blend.
   It is original HLSL written from the published descriptions; no third-party shader code or lookup texture is bundled.
@@ -250,9 +251,17 @@ Still open:
   per-image edge metrics are comparable. The game's 8x MSAA is smoother on geometry in the 4x crop, as expected; the
   capture is not a like-for-like score. See BENCHMARKS.md.
 - The ground-truth suite (`--aa-sweep`, 36 candidates) ranks strength 0.60 first (score 53.0, +1.99 dB GT PSNR),
-  0.70 a close second (52.9, +1.59 dB, more step reduction) and the 1.00 default third (31.5, -0.23 dB). The default is
-  unchanged until the owner reviews the crops. The suite also shows subpixel straight bars untouched, the 4.6-degree
-  roofline at 0.876, and the 1.5 px text scene at 6.61 % changed (the fast 1 px test is 0 %). See BENCHMARKS.md.
+  0.70 a close second (52.9, +1.59 dB, more step reduction) and the previous 1.00 default third (31.5, -0.23 dB). The
+  spatial default is now 0.70; existing settings files keep their saved strength. The suite also shows subpixel straight
+  bars untouched, the 4.6-degree roofline at 0.876, and the 1.5 px text scene at 6.61 % changed (the fast 1 px test is
+  0 %). See BENCHMARKS.md.
+- Directional is a 45-degree corner prototype: it gates coverage to the single corner pixel of a one-texel diagonal run.
+  It improves the area ground truth from +1.59 to +5.19 dB at 45 degrees and passes the fast regression, but its
+  4.6-degree roofline step is 0.974 (gate 0.90), so it is experimental, not the default and not eligible in the
+  automatic ranking. The next step is the SMAA-style Z/U area lookup, not more weight.
+- Temporal has a design and contract milestone (`documentation/research/aa_temporal.md`): motion-field input, history
+  reprojection, clamp, HUD/scene-cut fallbacks, generated-frame policy and moving-sequence tests. No temporal pass is
+  shipped; the mode falls back and says so.
 - Real-game material exists: 120-frame recordings of Helldivers 2 (game AA off, TAA, DLAA, two MoonSR AA runs) and
   Black Mesa (game AA off, two MoonSR AA runs), measured in BENCHMARKS.md. Two games, no ground truth, and the runs are
   not the same camera pose, so there is no objective quality score and no head-to-head against the game's TAA.

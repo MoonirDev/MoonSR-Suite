@@ -4,6 +4,32 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-26 - Spatial default 70, Directional prototype, temporal design, AA icon
+
+- Spatial finishing: the ground-truth sweep ranked 60 % first (53.0), 70 % a tie (52.9, more staircase reduction) and
+  the previous 100 % third (31.5, -0.23 dB). The default is now Balanced/70 % (contract, settings default, page, fast
+  bench, suite). Existing settings files keep their saved strength. Fast `--aa` at 70 %: edge_20 0.609, edge_45 0.348,
+  exact 1.000, text 0.00 %, 4 px texture 1.000, 0.154/0.280 ms, all checks pass.
+- Directional tier: a second weights shader (`AA_DIRECTIONAL=1`) gates coverage to the single corner pixel of a
+  one-texel diagonal run. The edge pass stores a diagonal flag in the edge texture's A channel. Longer and near-axis
+  runs keep the spatial rule. The suite measures +5.19 dB mean dPSNR vs +1.59 spatial at 45 degrees, but the
+  4.6-degree roofline step is 0.974 (gate 0.90), so it is experimental, selectable, not default and not eligible. Fast
+  `--aa --aa-mode directional` passes all checks; live `moonsr_cli --aa directional --aa-strength 0.7` reports
+  `in effect directional`, 0.12 ms, 365 frames, no drops, clean Idle. The mode note on the page says it is a 45-degree
+  corner prototype; shallow edges still use the spatial rule.
+- Temporal: added `documentation/research/aa_temporal.md`, a design/contract milestone (motion-field input, history
+  reprojection, neighbourhood clamp, HUD/scene-cut fallbacks, generated-frame policy, moving-sequence tests, T3a-T3d).
+  No temporal pass is shipped; the UI keeps "Temporal (not built yet)" and the reason.
+- Icon: `Canvas::AntiAliasGlyph` is now a bold A with a stepped left leg and a smooth right leg, replacing the two thin
+  parallel strokes. It was captured in Windows 11 Light/Dark, Retro and Retro Amber (`build\aa-next\ui_final\aa_*.png`);
+  Retro intentionally uses the text-only nav/row style, so the glyph is not drawn there but the layout closes.
+- Verified: full `build\aa-next` build /W4 clean; fast `--aa` spatial and directional pass; `moonsr_bench --selftest`
+  and `moonsr_fgbench --selftest`; UI four-theme captures; suite directional comparison. No version bump or release.
+- Next: Directional needs the SMAA-style Z/U area lookup to recover the roofline; Temporal starts with T3a (optional
+  motion input + history reprojection) and moving-sequence tests before any UI mode.
+
+---
+
 ## 2026-11-26 - Anti-aliasing: ground-truth benchmark suite and first sweep
 
 - Added `moonsr_bench --aa-suite` / `--aa-sweep` and its design note `documentation/research/aa_benchmark.md`: ten

@@ -30,7 +30,7 @@ enum class HAlign { Left, Center, Right };
 // they never collide with a font glyph).
 constexpr wchar_t kGlyphNeuralNet = 0x0001;  // small neural network: 2-3-2 nodes joined by thin lines
 constexpr wchar_t kGlyphReliefLayers = 0x0002;  // Smart parallax: three flat layers stacked with a sideways offset
-constexpr wchar_t kGlyphAntiAlias = 0x0003;  // Anti-aliasing: a stepped edge beside a smooth diagonal
+constexpr wchar_t kGlyphAntiAlias = 0x0003;  // Anti-aliasing: an A with a stepped left leg and a smooth right leg
 
 class Gfx {
 public:

@@ -182,7 +182,7 @@ AppSettings LoadSettings() {
     s.aaEnabled = ReadSignedInt(path, L"AntiAliasing", L"Enabled", 0) != 0;
     s.aaMode = std::clamp(ReadSignedInt(path, L"AntiAliasing", L"Mode", 0), 0, 2);
     s.aaQuality = std::clamp(ReadSignedInt(path, L"AntiAliasing", L"Quality", 1), 0, 2);
-    s.aaStrengthPercent = std::clamp(ReadSignedInt(path, L"AntiAliasing", L"StrengthPercent", 100), 0, 100);
+    s.aaStrengthPercent = std::clamp(ReadSignedInt(path, L"AntiAliasing", L"StrengthPercent", 70), 0, 100);
     s.aaProtectText = ReadSignedInt(path, L"AntiAliasing", L"ProtectText", 1) != 0;
     s.aaProtectHud = ReadSignedInt(path, L"AntiAliasing", L"ProtectHud", 1) != 0;
     s.pipelineOrder = ReadString(path, L"Pipeline", L"Order");

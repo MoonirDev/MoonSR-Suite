@@ -668,30 +668,39 @@ void Canvas::ReliefLayersGlyph(const Rect& r, float em, const D2D1_COLOR_F& c) {
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0, top), 1.1f * u, 1.1f * u), brush_.Get());  // surface point
 }
 
-// Anti-aliasing: a hard stepped edge on the left and the same edge smoothed on the right. Two short diagonals of equal
-// height and width, the left one drawn as three right-angled steps, the right one as a single straight line, so the
-// difference reads at 18 DIP.
+// Anti-aliasing: a bold A whose left leg is a staircase and whose right leg is smooth, tied by the crossbar. The
+// letter reads at 18 DIP; the two legs carry the before/after edge metaphor without relying on thin parallel strokes.
 void Canvas::AntiAliasGlyph(const Rect& r, float em, const D2D1_COLOR_F& c) {
     if (!rt_) return;
     const float u = em / 18.0f;  // the nav icons are 18 DIP glyphs
     const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
-    const float w = 5.2f * u, h = 4.6f * u, gap = 1.6f * u, line = std::max(0.8f, 0.9f * u);
-    const float jagX = cx - gap * 0.5f - w, smoothX = cx + gap * 0.5f;
+    const float line = std::max(1.05f, 1.80f * u);
+
     brush_->SetColor(c);
-    // Stepped edge: bottom to top in three hard steps.
-    D2D1_POINT_2F prev{jagX, cy + h};
-    constexpr int kSteps = 3;
-    for (int i = 1; i <= kSteps; ++i) {
-        const float x = jagX + w * static_cast<float>(i) / kSteps;
-        const float yStep = cy + h - 2.0f * h * static_cast<float>(i - 1) / kSteps;
-        const float yUp = cy + h - 2.0f * h * static_cast<float>(i) / kSteps;
-        rt_->DrawLine(prev, D2D1::Point2F(x, yStep), brush_.Get(), line, gfx_.roundStroke());
-        rt_->DrawLine(D2D1::Point2F(x, yStep), D2D1::Point2F(x, yUp), brush_.Get(), line, gfx_.roundStroke());
-        prev = D2D1::Point2F(x, yUp);
-    }
-    // Smoothed edge: the same slope as one straight diagonal.
-    rt_->DrawLine(D2D1::Point2F(smoothX, cy + h), D2D1::Point2F(smoothX + w, cy - h), brush_.Get(), line,
-                  gfx_.roundStroke());
+    const D2D1_POINT_2F apex{cx, cy - 6.0f * u};
+    const D2D1_POINT_2F lf{cx - 5.5f * u, cy + 6.0f * u};
+    const D2D1_POINT_2F rf{cx + 5.5f * u, cy + 6.0f * u};
+
+    // Stepped left leg: three hard steps from the left foot to the apex.
+    const D2D1_POINT_2F p1{cx - 3.5f * u, cy + 6.0f * u};
+    const D2D1_POINT_2F p2{cx - 3.5f * u, cy + 2.0f * u};
+    const D2D1_POINT_2F p3{cx - 1.5f * u, cy + 2.0f * u};
+    const D2D1_POINT_2F p4{cx - 1.5f * u, cy - 2.0f * u};
+    const D2D1_POINT_2F p5{cx - 0.5f * u, cy - 2.0f * u};
+    const D2D1_POINT_2F p6{cx - 0.5f * u, cy - 6.0f * u};
+    rt_->DrawLine(lf, p1, brush_.Get(), line, gfx_.roundStroke());
+    rt_->DrawLine(p1, p2, brush_.Get(), line, gfx_.roundStroke());
+    rt_->DrawLine(p2, p3, brush_.Get(), line, gfx_.roundStroke());
+    rt_->DrawLine(p3, p4, brush_.Get(), line, gfx_.roundStroke());
+    rt_->DrawLine(p4, p5, brush_.Get(), line, gfx_.roundStroke());
+    rt_->DrawLine(p5, p6, brush_.Get(), line, gfx_.roundStroke());
+    rt_->DrawLine(p6, apex, brush_.Get(), line, gfx_.roundStroke());
+
+    // Smooth right leg and crossbar.
+    rt_->DrawLine(apex, rf, brush_.Get(), line, gfx_.roundStroke());
+    const D2D1_POINT_2F cb0{cx - 1.5f * u, cy + 2.0f * u};
+    const D2D1_POINT_2F cb1{cx + 3.0f * u, cy + 2.0f * u};
+    rt_->DrawLine(cb0, cb1, brush_.Get(), std::max(0.9f, 1.35f * u), gfx_.roundStroke());
 }
 
 void Canvas::PushClip(const Rect& r) {

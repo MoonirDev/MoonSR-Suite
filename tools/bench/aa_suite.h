@@ -18,8 +18,9 @@ struct AaSuiteOptions {
     uint32_t width = 1280, height = 720;
     int supersample = 4;
 
-    // Candidate grid. The current default (Balanced, 1.0, 0.10, 0.03, protection on) is always added.
+    // Candidate grid. The current default (Balanced, 0.70, 0.10, 0.03, protection on, Spatial) is always added.
     bool sweep = false;
+    std::vector<int> modes{1}; // AaMode: 1 Spatial, 2 Directional, 3 Temporal (current fallback)
     std::vector<int> qualities{0, 1, 2};
     std::vector<float> strengths{0.60f, 0.70f, 0.85f, 1.0f};
     std::vector<float> thresholds{0.08f, 0.10f, 0.12f};

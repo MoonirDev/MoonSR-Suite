@@ -61,7 +61,7 @@ Status: Phase 2 (functional foundation). Sections marked *planned* describe agre
 | app | `src/app` | — | ui-engineer | Phase 2 |
 | framegen | `src/framegen` | `frame_generator.h` | frame-generation-engineer | iteration 1 |
 | relief | `src/relief` | `relief_pass.h` | upscaling-engineer | experimental |
-| aa | `src/aa` | `aa_pass.h` | upscaling-engineer (algorithms), shader-engineer (HLSL) | experimental (spatial tier T1) |
+| aa | `src/aa` | `aa_pass.h` | upscaling-engineer (algorithms), shader-engineer (HLSL) | experimental (spatial + Directional prototype; Temporal design) |
 | pacing | `src/pacing` | *planned* | gpu-rendering-engineer | Phase 4-5 |
 | addon | `src/addon`, `sdk/` | *planned* C ABI | addon-developer | Phase 6 |
 | profiles / config | `src/config` | *planned* | ui-engineer | Phase 2-3 |
@@ -201,25 +201,31 @@ the default, so a settings file written by 1.1.x (three stages) still loads and 
 
 Anti-aliasing is a three-pass pattern-based morphological filter (MLAA family), written clean-room from the published
 descriptions (no third-party shader code). It works at the resolution it receives; the default position is output
-resolution.
+resolution. **Spatial** is the default; **Directional** is a first 45-degree corner prototype; **Temporal** is a
+design/contract milestone in `aa_temporal.md` and still falls back to Spatial.
 
 1. **Edge mask** (`aa_edge_ps.hlsl`, RGBA8): a relative luma threshold (10 % of the local maximum) with an absolute
    floor (3 %) for dark scenes, then local-contrast adaptation (the step must be at least half the strongest delta in
-   its 3x3 neighbourhood). R = vertical edge to the west, G = horizontal edge to the north, B = one-texel stroke flag.
+   its 3x3 neighbourhood). R = vertical edge to the west, G = horizontal edge to the north, B = one-texel stroke flag,
+   A = the local step is diagonal (roughly 45 degrees).
 2. **Coverage weights** (`aa_weights_ps.hlsl`, RGBA8: north, south, west, east): for each edge, walk the run along it
    up to 8 / 12 / 16 texels (Performance / Balanced / Quality) or until a crossing edge turns the staircase. Interior
    pixels get nothing; an end pixel gets `0.5 / sqrt(runLength)`. The exact triangle area is `1/(2L)`; the sqrt falloff
    is a measured perceptual tuning for shallow staircases. A one-texel stroke mask, dilated by one texel, plus two
-   far-side stroke tests drop the weights on text, thin lines and HUD strokes while protection is on.
+   far-side stroke tests drop the weights on text, thin lines and HUD strokes while protection is on. The Directional
+   compile (`AA_DIRECTIONAL=1`) applies a corner gate only to one-texel diagonal runs: at a true 45-degree corner only
+   the pixel that touches both edges gets coverage; the straight-side pixel stays full. Longer and near-axis runs keep
+   the spatial rule.
 3. **Blend** (`aa_blend_ps.hlsl`): pick the strongest weight and blend towards that neighbour. It is not a 3x3 average,
    so the texture on both sides of an edge is never mixed in. Letterbox pixels are copied bit for bit.
 
-Measured on the RTX 5060: slanted edges lose 42-56 % of their strongest scanline step, exactly vertical and horizontal
-edges keep their step (ratio 1.000), one-pixel lines and the synthetic text/HUD stress scene are unchanged, and a 4 px
-checker keeps 100 % of its luma contrast and high-pass energy. The isolated pass costs 0.152 ms at 1080p and 0.280 ms
-at 1440p (budget 0.3 / 0.6 ms); a real HD2 frame measures 0.19 ms. The pass is skipped entirely when disabled, so the
-off cost is zero and no resources are allocated. Full measurements and known limits: `BENCHMARKS.md` and
-`KNOWN_ISSUES.md`.
+Measured on the RTX 5060 at the 70 % default: slanted edges lose 35-56 % of their strongest scanline step, exactly
+vertical and horizontal edges keep their step (ratio 1.000), one-pixel lines and the synthetic text/HUD stress scene
+are unchanged, and a 4 px checker keeps 100 % of its luma contrast and high-pass energy. The isolated pass costs
+0.153 ms at 1080p and 0.258 ms at 1440p (budget 0.3 / 0.6 ms). The Directional prototype at the same settings moves
+the 45-degree area error from +1.59 to +5.19 dB but fails the 4.6-degree roofline gate, so it is experimental and not
+the default. The pass is skipped entirely when disabled, so the off cost is zero and no resources are allocated. Full
+measurements and known limits: `BENCHMARKS.md`, `KNOWN_ISSUES.md` and `aa_benchmark.md`.
 
 Settings live in the `[AntiAliasing]` section (mode, quality, strength, text/HUD protection) and are applied live through
 `Engine::SetAaSettings`; the AA page is "Anti-aliasing". The threshold and floor are internal constants with no UI. The
