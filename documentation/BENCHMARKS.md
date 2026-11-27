@@ -2864,7 +2864,7 @@ Self-tests and build are recorded in the development log for this change; no rel
 
 ## Temporal anti-aliasing T3a (2026-11-27)
 
-Unreleased work after MoonSR 1.2.0, commit in the working tree. Hardware as above (RTX 5060, driver 621.14).
+Unreleased work after MoonSR 1.2.0, commit `5215011`. Hardware as above (RTX 5060, driver 621.14).
 Experimental, not the default. The pass was rebuilt with `AaMotionInput`, a destination-format history and the
 `aa_temporal_ps.hlsl` resolve, then measured with the new moving checks.
 
