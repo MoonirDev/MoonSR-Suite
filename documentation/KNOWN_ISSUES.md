@@ -238,11 +238,11 @@ Still open:
 - The flat-paint protection removes relief from smooth textures (wood coverage about 0.55); HUD protection also
   removes relief from about 4-5 game pixels of surface around static overlays.
 
-## Anti-aliasing, spatial + Directional prototype (unreleased, 2026-11-26)
+## Anti-aliasing, spatial + Directional + Temporal T3a (unreleased, 2026-11-27)
 
-- Experimental. Spatial is built and is the default; Directional is a first 45-degree corner prototype; Temporal is not
-  built and still falls back to spatial with a reason. There is no temporal history, no motion input, no depth and no
-  MSAA sample reconstruction.
+- Experimental. Spatial is the default, Directional is a 45-degree corner prototype, and Temporal is a T3a
+  motion-compensated history scaffold. There is still no depth, no MSAA sample reconstruction and no per-pixel motion
+  refinement.
 - The spatial tier is a three-pass pattern-based morphological filter (MLAA family): edge mask, run-length coverage
   weights, neighbourhood blend. Straight runs are not touched; only the ends of a staircase receive a weighted blend.
   It is original HLSL written from the published descriptions; no third-party shader code or lookup texture is bundled.
@@ -259,9 +259,18 @@ Still open:
   It improves the area ground truth from +1.59 to +5.19 dB at 45 degrees and passes the fast regression, but its
   4.6-degree roofline step is 0.974 (gate 0.90), so it is experimental, not the default and not eligible in the
   automatic ranking. The next step is the SMAA-style Z/U area lookup, not more weight.
-- Temporal has a design and contract milestone (`documentation/research/aa_temporal.md`): motion-field input, history
-  reprojection, clamp, HUD/scene-cut fallbacks, generated-frame policy and moving-sequence tests. No temporal pass is
-  shipped; the mode falls back and says so.
+- Temporal T3a is implemented as an experimental mode: `AaMotionInput`, destination-format history, slice-1
+  reprojection, 3x3 clamp plus centre-mismatch guard, confidence/residual, HUD mask and scene-cut reset. It runs on real
+  frames only and keeps the history across generated frames, which are spatial-only. The moving gates pass: exact 4 px
+  pan mean 0.000, zero-vector mismatch mean 0.013 / max 7 / changed 0.25 %, scene cut and generated frame max 0,
+  no-motion fallback exact. Cost is 0.228 ms at 1080p and 0.440 ms at 1440p for the whole stage; live 1280x720
+  reported 0.20 ms with no drops. See BENCHMARKS.md and `documentation/research/aa_temporal.md`.
+- Temporal limits: the frame generator's field is 8 px cells, so a one-pixel railing or glyph stem cannot be followed;
+  the guard rejects the history there instead of ghosting, which means those pixels gain no temporal benefit. A local
+  generator on the AA GPU is required: a remote generator, frame generation on another GPU, or AA on another GPU falls
+  back to Spatial with a reason. There are no moving rotation/zoom, stop/start, thin-feature or HUD sequences yet; the
+  T3a gates use a synthetic 4 px pan and a deliberate zero-vector mismatch. The static suite marks Temporal
+  ineligible because it has no motion field. T3a is not the default and is not a DLAA-class claim.
 - Real-game material exists: 120-frame recordings of Helldivers 2 (game AA off, TAA, DLAA, two MoonSR AA runs) and
   Black Mesa (game AA off, two MoonSR AA runs), measured in BENCHMARKS.md. Two games, no ground truth, and the runs are
   not the same camera pose, so there is no objective quality score and no head-to-head against the game's TAA.

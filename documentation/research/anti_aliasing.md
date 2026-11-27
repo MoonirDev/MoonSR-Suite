@@ -23,7 +23,8 @@ Implementation update (2026-11-26): the spatial tier was rebuilt as a three-pass
 its measurements are at the end of this note. The contract, the settings section, the page and the load-order stage are
 unchanged. Automated evaluation and the settings sweep are described in `aa_benchmark.md` and run with
 `moonsr_bench --aa-suite` / `--aa-sweep`. The Directional tier now has a first 45-degree corner prototype and the
-spatial default is 70 %; Temporal is a design/contract milestone in `aa_temporal.md` and still falls back.
+spatial default is 70 %; Temporal is an experimental T3a scaffold in `aa_temporal.md` (motion-compensated history on
+real frames, spatial fallback elsewhere).
 
 ---
 
@@ -468,7 +469,7 @@ enum class AaMode : uint32_t {
     Off = 0,
     Spatial = 1,      // T1: edge-directed luma blend (cheapest)
     Directional = 2,  // T2: pattern / area reconstruction (better diagonals and text)
-    Temporal = 3,     // T3: experimental, needs the frame generator's flow (deferred)
+    Temporal = 3,     // T3a: motion-compensated history, experimental (see aa_temporal.md)
 };
 enum class AaQuality : uint32_t { Performance = 0, Balanced = 1, Quality = 2 };
 enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split };
@@ -764,9 +765,10 @@ or near-vertical) staircases whose run exceeds 12 texels.
   not change the blend weight, so a review that compares presets on a 45-degree edge will see no difference. The bench
   measures 60 % and 70 % as a statistical tie; 70 % was chosen for more staircase reduction, 60 % remains the
   ground-truth top.
-- **D18: Temporal remains deferred.** The frame generator's field is 8-pixel cells. A temporal AA tier needs a
-  per-pixel refinement, a ghosting bound on thin features, and a static-HUD mask before it can be offered. Shipping a
-  temporal mode on the block field alone would ghost exactly the text and railings this tier protects.
+- **D18: Temporal starts as an experimental T3a scaffold; it is not the default.** The frame generator's field is
+  8-pixel cells, so the first tier uses a conservative 3x3 clamp plus a centre-mismatch guard, runs real frames only,
+  and falls back to Spatial on generated frames, missing fields and other GPUs. A per-pixel refinement and moving
+  thin-feature/HUD sequences are still required before any default or DLAA claim.
 
 ---
 
@@ -826,10 +828,13 @@ roofline while keeping the 45-degree result. The current corner gate is a protot
 
 ### Temporal
 
-Temporal remains a design/contract milestone. `aa_temporal.md` defines the motion input (the frame generator's cell
-field), history reprojection, neighbourhood clamp, confidence/HUD/scene-cut rules, the generated-frame policy, cost
-budget and the moving-sequence test plan. The mode is still "not built yet" and falls back to spatial with a reason.
-No temporal code is shipped.
+Temporal is now a working **T3a scaffold**, selectable as experimental. `aa_temporal.md` defines the motion contract
+(the frame generator's cell field), history reprojection, 3x3 clamp plus centre guard, confidence/HUD/scene-cut rules,
+the generated-frame policy, cost budget and the moving-sequence gates. On the RTX 5060 it measures 0.228 ms at 1080p
+and 0.440 ms at 1440p for the whole stage; the moving gates pass (exact 4 px pan 0.000 mean, zero-vector mismatch
+0.013 mean / 7 max / 0.25 % changed, scene cut and generated frame max 0, no-motion fallback exact). It is **not the
+default**: the 8 px cell field still cannot follow a 1 px stem, so the guard rejects the history there, and the
+per-pixel refinement plus moving text/HUD/rotation sequences are T3b-T3c.
 
 ### Decisions added
 
@@ -838,8 +843,9 @@ No temporal code is shipped.
 - **D20: Directional is a 45-degree corner prototype, not SMAA.** It is selectable as experimental, passes the fast
   regression, and improves the area GT at 45 degrees, but fails the 4.6-degree roofline gate. Do not default to it
   until the area lookup lands.
-- **D21: Temporal starts with the design/contract in `aa_temporal.md`.** Do not wire a history blend without motion;
-  the generated-frame phase and cross-GPU cases need explicit fallbacks first.
+- **D21: T3a is the motion-input scaffold, not a quality claim.** It wires `AaMotionInput`, history, same-GPU
+  `MotionField()`, generated/cross-GPU fallbacks and the moving ghosting/flicker gates. It stays experimental and not
+  the default until T3b-T3c cover thin features and moving text.
 
 ## Appendix: spatial options compared for the capture-only path (2026-11-26)
 
@@ -967,7 +973,7 @@ struct AaSettings {
 | D6 | Measure sharpening interaction; do not silently change sharpness | Open (default order gives AA the scaler's sharpened output) |
 | D7 | Text protection on by default, toggle exposed | Shipped |
 | D8 | AA together with MoonSR temporal upscaling allowed and noted; no auto-off | Shipped; auto-reduce removed |
-| D9 | Temporal tier deferred | Deferred; design started in `aa_temporal.md` |
+| D9 | Temporal tier experimental | T3a scaffold; moving gates pass, not default |
 | D10 | `src/aa/` owned by upscaling-engineer (algorithms) + shader-engineer (HLSL) | Shipped |
 | D11 | Page named "Anti-aliasing"; modes labelled experimental | Shipped |
 | D12 | No automatic quality drop; show the measured time | Shipped |
@@ -976,7 +982,7 @@ struct AaSettings {
 | D15 | Text/HUD protection is a sign-based 1-texel stroke mask, dilated 1 texel | Shipped; static HUD mask deferred |
 | D16 | Default position stays after upscaling | Shipped |
 | D17 | Defaults Balanced, 70 %, protections on; Quality only lengthens the run search | Shipped |
-| D18 | Temporal remains deferred until per-pixel motion refinement, a ghosting bound and a static-HUD mask exist | Deferred; contract/design started |
+| D18 | Temporal T3a is experimental; per-pixel refinement, moving thin-feature/HUD tests and owner review remain | T3a implemented; T3b-T3d open |
 
-The open decisions are the owner's: D6 (sharpening interaction), D14 (shallow-edge falloff), D18 (temporal), and the
-release version bump.
+The open decisions are the owner's: D6 (sharpening interaction), D14 (shallow-edge falloff), D18 (Temporal default),
+and the release version bump.

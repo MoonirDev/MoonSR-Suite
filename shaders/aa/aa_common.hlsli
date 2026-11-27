@@ -25,6 +25,14 @@ cbuffer AaConstants : register(b0)
     uint   aaProtectText;      // 1: thin-stroke / text protection on
     uint   aaDebug;            // AaDebugView: 0 None, 1 EdgeMask, 2 BlendWeight, 3 Split
     uint   aaProtectHud;       // 1: HUD protection on (shares the thin-ridge guard in T1)
+    // Temporal tier (aa_temporal_ps.hlsl). The spatial passes ignore these fields.
+    float2 aaMotionCells;      // motion grid resolution (cells)
+    float  aaMotionScale;      // stage pixels per frame pixel for the reprojection vector
+    float  aaHistoryWeight;    // base history weight on a static, confident pixel
+    uint   aaSceneCutIndex;    // element of motionStats that is non-zero on a scene cut
+    uint   aaTemporalFlags;    // bit 0: history is usable; bit 1: CPU scene-cut fallback
+    uint   aaReserved0;
+    uint   aaReserved1;
 };
 
 Texture2D<float4> srcTex : register(t0);

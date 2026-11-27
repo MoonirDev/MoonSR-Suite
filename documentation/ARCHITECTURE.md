@@ -61,7 +61,7 @@ Status: Phase 2 (functional foundation). Sections marked *planned* describe agre
 | app | `src/app` | — | ui-engineer | Phase 2 |
 | framegen | `src/framegen` | `frame_generator.h` | frame-generation-engineer | iteration 1 |
 | relief | `src/relief` | `relief_pass.h` | upscaling-engineer | experimental |
-| aa | `src/aa` | `aa_pass.h` | upscaling-engineer (algorithms), shader-engineer (HLSL) | experimental (spatial + Directional prototype; Temporal design) |
+| aa | `src/aa` | `aa_pass.h` | upscaling-engineer (algorithms), shader-engineer (HLSL) | experimental (spatial, Directional prototype, Temporal T3a) |
 | pacing | `src/pacing` | *planned* | gpu-rendering-engineer | Phase 4-5 |
 | addon | `src/addon`, `sdk/` | *planned* C ABI | addon-developer | Phase 6 |
 | profiles / config | `src/config` | *planned* | ui-engineer | Phase 2-3 |
@@ -201,8 +201,9 @@ the default, so a settings file written by 1.1.x (three stages) still loads and 
 
 Anti-aliasing is a three-pass pattern-based morphological filter (MLAA family), written clean-room from the published
 descriptions (no third-party shader code). It works at the resolution it receives; the default position is output
-resolution. **Spatial** is the default; **Directional** is a first 45-degree corner prototype; **Temporal** is a
-design/contract milestone in `aa_temporal.md` and still falls back to Spatial.
+resolution. **Spatial** is the default; **Directional** is a first 45-degree corner prototype; **Temporal** is an
+experimental T3a scaffold that accumulates motion-compensated history on real frames and falls back to Spatial on
+generated frames or when no local field exists (`aa_temporal.md`).
 
 1. **Edge mask** (`aa_edge_ps.hlsl`, RGBA8): a relative luma threshold (10 % of the local maximum) with an absolute
    floor (3 %) for dark scenes, then local-contrast adaptation (the step must be at least half the strongest delta in

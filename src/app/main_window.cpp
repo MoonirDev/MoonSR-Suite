@@ -3158,8 +3158,9 @@ void MainWindow::UpdateAaUi() {
                                 L"rule. It is experimental.");
         else
             ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                                L"Temporal is not built yet. Selecting it uses the spatial filter and says so on the "
-                                L"Home page.");
+                                L"Temporal accumulates motion-compensated history on real frames. It needs the motion "
+                                L"estimator on the anti-aliasing GPU and falls back to Spatial on generated frames or "
+                                L"when no field is available. It is experimental.");
     }
     const bool layoutChange = ui_.aaModeNote->visible != showNote;
     ui_.aaModeNote->SetVisible(showNote);
@@ -3169,8 +3170,10 @@ void MainWindow::UpdateAaUi() {
 std::wstring MainWindow::AaSummary(const EngineStats* st) const {
     if (!ui_.aa->checked()) return L"Off";
     if (st && st->aaActive) {
+        const bool temporalRequested = CurrentAa().mode == AaMode::Temporal;
         std::wstring text = st->aaMode == AaMode::Directional ? L"Directional"
-                          : st->aaMode == AaMode::Temporal    ? L"Temporal" : L"Spatial";
+                          : st->aaMode == AaMode::Temporal    ? L"Temporal"
+                          : temporalRequested                 ? L"Temporal (spatial fallback)" : L"Spatial";
         if (st->aaEdgeCoverage > 0.0f) text += std::format(L" · {:.1f}% edges", st->aaEdgeCoverage * 100.0f);
         if (st->aaStrength > 0.0f && st->aaStrength < 0.95f)
             text += std::format(L" · {:.0f}% strength", st->aaStrength * 100.0f);

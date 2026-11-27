@@ -337,6 +337,11 @@ struct Engine::Impl {
     bool pendingAaDone = false;
     AaSettings appliedAa;
     ScaleSettings aaScaleSettings;
+    // Motion for the frame currently being presented. Built once per pending frame from the local frame generator;
+    // only Temporal consumes it. false means "do not pass motion" (non-temporal, or AA runs before the generator has
+    // analysed this frame).
+    AaMotionInput aaFrameMotion;
+    bool aaFrameMotionReady = false;
 
     // Scene routing: the software cursor and relief both need the finished image in `scene`.
     bool WantScene() const { return cursor != nullptr || reliefInScene || aaInScene; }
@@ -576,6 +581,8 @@ struct Engine::Impl {
         aaCopyFailed = aaCopyProblem = false;
         aaInScene = false;
         pendingAaDone = false;
+        aaFrameMotion = AaMotionInput{};
+        aaFrameMotionReady = false;
         appliedAa = AaSettings{};
         if (!cursor && !reliefInScene) {
             sceneSrv.Reset();
@@ -704,7 +711,21 @@ struct Engine::Impl {
         const D3D11_BOX crop{static_cast<UINT>(sourceRect.left), static_cast<UINT>(sourceRect.top), 0,
                              static_cast<UINT>(sourceRect.right), static_cast<UINT>(sourceRect.bottom), 1};
         aaDevice->Context()->CopySubresourceRegion(aaInput.Get(), 0, 0, 0, 0, source, 0, &crop);
-        if (!aa->Apply(aaInputSrv.Get(), size, aaOutputRtv.Get(), size, contentInRect, outputPixelScale))
+        AaMotionInput motion;
+        const AaMotionInput* motionPtr = nullptr;
+        if (aaFrameMotionReady) {
+            motion = aaFrameMotion;
+            if (motion.flow && motion.frameSize.width && motion.frameSize.height) {
+                const float sx = static_cast<float>(contentInRect.Width()) /
+                                 static_cast<float>(motion.frameSize.width);
+                const float sy = static_cast<float>(contentInRect.Height()) /
+                                 static_cast<float>(motion.frameSize.height);
+                motion.stageScale = std::clamp(0.5f * (sx + sy), 0.05f, 16.0f);
+            }
+            motionPtr = &motion;
+        }
+        if (!aa->Apply(aaInputSrv.Get(), size, aaOutputRtv.Get(), size, contentInRect, outputPixelScale,
+                       motionPtr))
             return nullptr;
         aaCopyProblem = false;
         if (!aaDownload) return aaOutput.Get();
@@ -1737,18 +1758,21 @@ struct Engine::Impl {
             }
             // Moon ALSR selected? It needs the generator as its motion estimator even with frame generation off.
             const bool wantAlsr = settings.enabled && settings.scaler == ScalerKind::MoonALSR && !alsrFailed;
+            // Temporal AA also borrows the generator as its motion estimator. It is intentionally local unless frame
+            // generation is on: a field measured on another GPU cannot be bound to the AA pass (T3a fallback).
+            const bool wantAaTemporal = aaSettings.mode == AaMode::Temporal;
             alsrSettings.sharpness = settings.sharpness;
             // Frame generation on another GPU: the generator moves when it starts or stops generating frames (see
             // CreateGenerator), once the presents still owed have been shown.
             if (fg && fgDevice && fgIsRemote != (fgWanted) && pendingIndex >= pendingCount) ResetFrameGen();
-            if ((fgWanted || wantAlsr) && !fg && !fgCreateFailed) {
+            if ((fgWanted || wantAlsr || wantAaTemporal) && !fg && !fgCreateFailed) {
                 std::wstring fgError;
                 fg = CreateGenerator(fgWanted, fgError);
                 if (!fg) {
                     fgCreateFailed = true;
                     MSR_LOG_ERROR(L"Frame generation unavailable: {}", fgError);
                 }
-            } else if (!fgWanted && !wantAlsr && fg && pendingIndex >= pendingCount) {
+            } else if (!fgWanted && !wantAlsr && !wantAaTemporal && fg && pendingIndex >= pendingCount) {
                 // Only once the presents still owed have been shown, so the last real frame is not lost.
                 ResetFrameGen();
             }
@@ -1889,6 +1913,28 @@ struct Engine::Impl {
                 // instead of starting to render at its due time.
                 const int64_t t0 = QpcNow();
                 const Size fs = fg->FrameSize();
+                // Temporal AA gets the generator's field only for real frames that have already been analysed, and
+                // only when the generator and the AA pass share a device. Generated frames are presented spatial-only
+                // but leave the history from the last real frame intact.
+                aaFrameMotionReady = false;
+                if (aa && aaSettings.mode == AaMode::Temporal && !pendingAaDone) {
+                    aaFrameMotion = AaMotionInput{};
+                    aaFrameMotion.realFrame = p.real;
+                    aaFrameMotion.frameSize = fs;
+                    if (p.real && !fgIsRemote && aaDevice == device.get()) {
+                        const MotionFieldView field = fg->MotionField();
+                        if (field.valid) {
+                            aaFrameMotion.flow = field.flow;
+                            aaFrameMotion.cells = field.cells;
+                            aaFrameMotion.cellSizePx = field.cellSizePx;
+                            aaFrameMotion.staticMask = field.staticMask;
+                            aaFrameMotion.stats = field.stats;
+                            aaFrameMotion.sceneCutIndex = field.sceneCutIndex;
+                            aaFrameMotion.sceneCut = fg->PairInfo().sceneCut;
+                        }
+                    }
+                    aaFrameMotionReady = true;
+                }
                 ID3D11Texture2D* tex = fg->RealFrame(0);
                 Size texSize = fs;
                 const float phase = p.real ? 1.0f : p.t;
@@ -2075,6 +2121,9 @@ struct Engine::Impl {
                                   : ScalePass::ScalerName(settings.scaler);
             } else {
             {
+                // The capture path runs before the generator analyses this frame. Never reuse the previous frame's
+                // motion here; Temporal falls back to spatial until the new field exists.
+                aaFrameMotionReady = false;
                 uint32_t wantFrames = 0;
                 std::wstring wantDir;
                 {
@@ -2216,9 +2265,10 @@ struct Engine::Impl {
                     }
                 }
 
-                if (fg && (effective > 1 || useAlsr)) {
+                if (fg && (effective > 1 || useAlsr || wantAaTemporal)) {
                     // Frame generation path: hand the frame to the generator (it keeps its own copy), then
-                    // schedule the presents owed for it. Nothing is presented in this iteration.
+                    // schedule the presents owed for it. Nothing is presented in this iteration. Temporal AA uses
+                    // the same push for motion when frame generation itself is off.
                     // Load order: with upscaling placed before frame generation, upscale the real frame now and
                     // hand the UPSCALED image to the generator.
                     bool preScaledNow = capturePreScaled;
@@ -2400,9 +2450,10 @@ struct Engine::Impl {
                 } else if (fg) {
                     windowReal++;
                 }
-                if (fg && effective <= 1 && !useAlsr && fgHasHistory) {
-                    // Effective multiplier dropped to 1 (refresh cap): stop paying for motion
-                    // estimation. Frames go straight through; the history restarts when generation resumes.
+                if (fg && effective <= 1 && !useAlsr && !wantAaTemporal && fgHasHistory) {
+                    // Effective multiplier dropped to 1 (refresh cap): stop paying for motion estimation. Frames go
+                    // straight through; the history restarts when generation resumes. Temporal AA keeps the
+                    // generator alive: it is the motion source, not frame generation.
                     fg->Reset();
                     fgHasHistory = false;
                     scheduledMultiplier = 1;

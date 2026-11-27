@@ -4,6 +4,35 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-27 - Temporal AA T3a: motion input, history, engine wiring, moving gates
+
+- Contract: added `AaMotionInput` (flow, cells, cellSizePx, frameSize, stageScale, staticMask, scene-cut stats/index,
+  CPU cut fallback, realFrame) and extended `AaPass::Apply` with an optional motion pointer. Spatial and Directional
+  never bind it.
+- Pass: destination-format spatial-result and history textures; `aa_temporal_ps.hlsl` samples slice 1 (curr -> prev),
+  adds the scaled vector (the temporal-upscaler sign), clamps to the current 3x3 result, applies a centre-mismatch
+  guard, confidence x (1 - residual), the generator's static mask and the same-pair scene-cut buffer. History resets on
+  settings/size/scene-cut/missing motion; generated frames keep it. Stats report `modeInEffect`, fallback reason and
+  `historyFrames`. `AaConstants` is now 96 bytes.
+- Engine: Temporal AA keeps the local frame generator alive as a motion source even with frame generation off, pushes
+  every real frame, and passes `fg->MotionField()` only for real frames when the generator and AA share the main device.
+  Generated frames are presented spatial-only; remote generators, cross-GPU AA and missing fields fall back. The
+  refresh-cap generator reset excludes Temporal.
+- UI: Temporal is "Temporal (experimental)", the note explains real-frame/local-field fallbacks, the Home summary says
+  "Temporal (spatial fallback)" when it is not accumulating, and the static-HUD row explains the two mechanisms.
+- Tests: `moonsr_bench --aa --aa-mode temporal` adds 640x360 moving gates: static flicker mean 0.000/max 0; exact 4 px
+  pan mean 0.000/max 0/changed 0.00 %; zero-vector mismatch mean 0.013/max 7/changed 0.25 %; scene cut, generated and
+  no-motion max 0. The static suite marks Temporal ineligible. Cost 0.228 ms at 1080p and 0.440 ms at 1440p; live
+  `moonsr_cli --aa temporal --aa-strength 0.7` reported in effect temporal, 0.20 ms, 364 captured / 363 presented,
+  0 dropped, clean Idle.
+- Verified: full `build\aa-next` build; spatial and directional fast `--aa` still pass (edge_45 0.348 / 0.652, text 0,
+  texture 1.000); both self-tests 0 failures. Docs updated: aa_temporal, anti_aliasing, BENCHMARKS, KNOWN_ISSUES,
+  ARCHITECTURE, README, shader README.
+- Next: T3b moving rotation/zoom, stop/start, thin-feature and HUD sequences plus owner crops; T3c edge-only motion
+  refinement. T3a remains experimental, not the default. No version bump or release.
+
+---
+
 ## 2026-11-26 - Spatial default 70, Directional prototype, temporal design, AA icon
 
 - Spatial finishing: the ground-truth sweep ranked 60 % first (53.0), 70 % a tie (52.9, more staircase reduction) and

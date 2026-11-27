@@ -94,6 +94,7 @@ moonsr_add_shader(aa/aa_edge_ps.hlsl               ps_5_0 g_ps_aa_edge)
 moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights)
 moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights_directional DEFINES AA_DIRECTIONAL=1)
 moonsr_add_shader(aa/aa_blend_ps.hlsl              ps_5_0 g_ps_aa_blend)
+moonsr_add_shader(aa/aa_temporal_ps.hlsl           ps_5_0 g_ps_aa_temporal)
 moonsr_add_shader(aa/aa_stats_cs.hlsl              cs_5_0 g_cs_aa_stats)
 
 # --- gpu-rendering-engineer: cursor overlay ---

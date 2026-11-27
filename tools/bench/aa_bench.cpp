@@ -266,17 +266,21 @@ struct PixelChangeStats {
     int maxDiff = 0;
 };
 
-PixelChangeStats PixelChange(const Image& a, const Image& b) {
+PixelChangeStats PixelChange(const Image& a, const Image& b, uint32_t border = 0) {
     PixelChangeStats s;
-    size_t changed = 0;
+    size_t changed = 0, n = 0;
     double sum = 0.0;
-    const size_t n = a.px.size() / 4;
-    for (size_t i = 0; i < a.px.size(); i += 4) {
-        int d = 0;
-        for (int c = 0; c < 3; ++c) d = std::max(d, std::abs(static_cast<int>(a.px[i + c]) - static_cast<int>(b.px[i + c])));
-        if (d > 0) ++changed;
-        s.maxDiff = std::max(s.maxDiff, d);
-        sum += static_cast<double>(d);
+    for (uint32_t y = border; y + border < a.h; ++y) {
+        for (uint32_t x = border; x + border < a.w; ++x) {
+            const size_t i = (static_cast<size_t>(y) * a.w + x) * 4;
+            int d = 0;
+            for (int c = 0; c < 3; ++c)
+                d = std::max(d, std::abs(static_cast<int>(a.px[i + c]) - static_cast<int>(b.px[i + c])));
+            if (d > 0) ++changed;
+            s.maxDiff = std::max(s.maxDiff, d);
+            sum += static_cast<double>(d);
+            ++n;
+        }
     }
     s.changedPct = n ? 100.0 * static_cast<double>(changed) / static_cast<double>(n) : 0.0;
     s.meanAbs = n ? sum / static_cast<double>(n) : 0.0;
@@ -290,6 +294,12 @@ struct Harness {
     ComPtr<ID3D11Texture2D> inTex, outTex, staging;
     ComPtr<ID3D11ShaderResourceView> inSrv;
     ComPtr<ID3D11RenderTargetView> outRtv;
+    ComPtr<ID3D11Texture2D> motionTex, maskTex;
+    ComPtr<ID3D11ShaderResourceView> motionSrv, maskSrv;
+    ComPtr<ID3D11Buffer> statsBuf;
+    ComPtr<ID3D11ShaderResourceView> statsSrv;
+    Size motionCells{};
+    uint32_t cellPx = 8;
     uint32_t w = 0, h = 0;
 
     bool Init(GpuDevice& d, uint32_t W, uint32_t H, const AaSettings& s, std::string& err) {
@@ -308,13 +318,76 @@ struct Harness {
         if (SUCCEEDED(hr)) hr = d.Device()->CreateRenderTargetView(outTex.Get(), nullptr, &outRtv);
         td.BindFlags = 0; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (SUCCEEDED(hr)) hr = d.Device()->CreateTexture2D(&td, nullptr, &staging);
+
+        // Synthetic motion field and scene-cut buffer for the temporal checks (same layouts as FrameGenerator).
+        motionCells = {(W + cellPx - 1) / cellPx, (H + cellPx - 1) / cellPx};
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = motionCells.width; md.Height = motionCells.height; md.MipLevels = 1; md.ArraySize = 2;
+        md.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; md.SampleDesc.Count = 1; md.Usage = D3D11_USAGE_DEFAULT;
+        md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (SUCCEEDED(hr)) hr = d.Device()->CreateTexture2D(&md, nullptr, &motionTex);
+        if (SUCCEEDED(hr)) hr = d.Device()->CreateShaderResourceView(motionTex.Get(), nullptr, &motionSrv);
+
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16 * sizeof(uint32_t);
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const uint32_t zeros[16]{};
+        D3D11_SUBRESOURCE_DATA bd0{zeros, 0, 0};
+        if (SUCCEEDED(hr)) hr = d.Device()->CreateBuffer(&bd, &bd0, &statsBuf);
+        if (SUCCEEDED(hr)) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+            sv.Format = DXGI_FORMAT_R32_UINT;
+            sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            sv.Buffer.NumElements = 16;
+            hr = d.Device()->CreateShaderResourceView(statsBuf.Get(), &sv, &statsSrv);
+        }
+
+        td.Format = DXGI_FORMAT_R8_UNORM; td.Width = td.Height = 1; td.MipLevels = td.ArraySize = 1;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.CPUAccessFlags = 0;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (SUCCEEDED(hr)) hr = d.Device()->CreateTexture2D(&td, nullptr, &maskTex);
+        if (SUCCEEDED(hr)) hr = d.Device()->CreateShaderResourceView(maskTex.Get(), nullptr, &maskSrv);
         if (FAILED(hr)) { err = "texture creation failed"; return false; }
         return true;
     }
     void Upload(const Image& im) { dev->Context()->UpdateSubresource(inTex.Get(), 0, nullptr, im.px.data(), im.w * 4, 0); }
-    bool Apply() {
+
+    // Motion is in FRAME pixels, slice 1 = newest -> previous, exactly like MotionFieldView.
+    void UploadMotion(float dx, float dy, bool cut = false) {
+        std::vector<float> slice(static_cast<size_t>(motionCells.width) * motionCells.height * 4, 0.0f);
+        for (uint32_t y = 0; y < motionCells.height; ++y)
+            for (uint32_t x = 0; x < motionCells.width; ++x) {
+                float* v = slice.data() + (static_cast<size_t>(y) * motionCells.width + x) * 4;
+                v[0] = dx; v[1] = dy; v[2] = 1.0f; v[3] = 0.0f;
+            }
+        const D3D11_BOX box{0, 0, 0, motionCells.width, motionCells.height, 1};
+        for (uint32_t sliceIndex = 0; sliceIndex < 2; ++sliceIndex)
+            dev->Context()->UpdateSubresource(motionTex.Get(), D3D11CalcSubresource(0, sliceIndex, 1), &box,
+                                              slice.data(), motionCells.width * 4 * sizeof(float),
+                                              motionCells.width * motionCells.height * 4 * sizeof(float));
+        uint32_t stats[16]{};
+        stats[5] = cut ? 1u : 0u;
+        dev->Context()->UpdateSubresource(statsBuf.Get(), 0, nullptr, stats, 0, 0);
+    }
+
+    AaMotionInput MotionInput(bool realFrame, bool sceneCut) const {
+        AaMotionInput m;
+        m.flow = motionSrv.Get();
+        m.cells = motionCells;
+        m.cellSizePx = static_cast<float>(cellPx);
+        m.frameSize = {w, h};
+        m.stageScale = 1.0f;
+        m.stats = statsSrv.Get();
+        m.sceneCutIndex = 5;
+        m.sceneCut = sceneCut;
+        m.realFrame = realFrame;
+        return m;
+    }
+
+    bool Apply(const AaMotionInput* motion = nullptr) {
         return pass->Apply(inSrv.Get(), Size{w, h}, outRtv.Get(), Size{w, h},
-                           RectI{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)}, 1.0f);
+                           RectI{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)}, 1.0f, motion);
     }
     bool Read(Image& out) {
         ID3D11DeviceContext1* ctx = dev->Context();
@@ -329,11 +402,11 @@ struct Harness {
     }
     // Runs `frames` passes and drains the queue with a blocking readback, so the pass's own non-blocking timestamp
     // queries are complete when Stats() is read next.
-    void Run(int frames) {
-        for (int i = 0; i < frames; ++i) Apply();
+    void Run(int frames, const AaMotionInput* motion = nullptr) {
+        for (int i = 0; i < frames; ++i) Apply(motion);
         Image sink;
         Read(sink);
-        Apply();
+        Apply(motion);
         Read(sink);
     }
 };
@@ -367,6 +440,191 @@ AaSettings DefaultSettings(const AaBenchOptions& o) {
     return s;
 }
 
+// A hard-edged picture that is wider than the test window, so a pan can crop different phases of the same content.
+// The slanted band, the 1-px rule inside a bright bar and the small glyph strokes are the features a temporal filter
+// must reproject without leaving a trail.
+void GenPanBase(uint32_t W, uint32_t H, Image& im) {
+    im.Alloc(W, H);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const float band = static_cast<float>(x) + 0.55f * static_cast<float>(y);
+            int v = 26 + static_cast<int>(18.0f * static_cast<float>(y) / std::max(1u, H - 1));
+            if (band > 150.0f && band < 194.0f) v = 208;
+            if (x > 300 && x < 314) v = 232;
+            if (x == 307) v = 18;
+            if (x > 430 && x < 526 && y > 70 && y < 138)
+                v = (((x / 4) + (y / 4)) & 1u) ? 190 : 44;
+            if ((x > 60 && x < 63 && y > 250 && y < 306) ||
+                (x > 60 && x < 76 && (y == 250 || y == 266 || y == 282 || y == 305)))
+                v = 246;
+            if ((x > 120 && x < 123 && y > 190 && y < 230) ||
+                (x > 120 && x < 138 && y == 190))
+                v = 240;
+            SetPx(im, static_cast<int>(x), static_cast<int>(y),
+                  static_cast<uint8_t>(std::clamp(v, 0, 255)), static_cast<uint8_t>(std::clamp(v, 0, 255)),
+                  static_cast<uint8_t>(std::clamp(v, 0, 255)));
+        }
+    }
+}
+
+Image CropPan(const Image& base, uint32_t offset, uint32_t W, uint32_t H) {
+    Image out;
+    out.Alloc(W, H);
+    for (uint32_t y = 0; y < H; ++y)
+        std::memcpy(out.Row(y), base.Row(y) + static_cast<size_t>(offset) * 4, static_cast<size_t>(W) * 4);
+    return out;
+}
+
+// Temporal T3a gates. These are deliberately about ghosting and stability, not about beating the spatial result: the
+// first tier has no jitter, so it can stabilise motion but cannot supersample a still camera.
+int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err) {
+    const uint32_t W = 640, H = 360, margin = 64;
+    AaSettings temporal = DefaultSettings(o);
+    temporal.mode = AaMode::Temporal;
+    AaSettings spatial = temporal;
+    spatial.mode = AaMode::Spatial;
+
+    Harness ht, hs;
+    if (!ht.Init(dev, W, H, temporal, err) || !hs.Init(dev, W, H, spatial, err)) {
+        printf("error: temporal harness: %s\n", err.c_str());
+        return 1;
+    }
+
+    Image base;
+    GenPanBase(W + margin, H, base);
+    int failures = 0;
+    auto print = [](const char* name, double mean, int max, double changed, bool ok) {
+        printf("  %-24s mean %6.3f  max %3d/255  changed %5.2f %%  %s\n", name, mean, max, changed,
+               ok ? "pass" : "FAIL");
+    };
+
+    // 1. Static flicker: with zero motion the history must settle to the spatial result and stop changing.
+    ht.pass->Reset();
+    Image cur, prev, spatialOut;
+    double flickerMean = 0.0;
+    int flickerMax = 0, flickerFrames = 0;
+    ht.Upload(CropPan(base, 16, W, H));
+    ht.UploadMotion(0, 0, false);
+    AaMotionInput still = ht.MotionInput(true, false);
+    for (int i = 0; i < 6; ++i) {
+        if (!ht.Apply(&still) || !ht.Read(cur)) { printf("error: temporal static Apply/read failed\n"); return 1; }
+        if (i >= 2) {
+            const PixelChangeStats d = PixelChange(prev, cur, 8);
+            flickerMean += d.meanAbs;
+            flickerMax = std::max(flickerMax, d.maxDiff);
+            ++flickerFrames;
+        }
+        prev = cur;
+    }
+    flickerMean /= std::max(1, flickerFrames);
+    print("static flicker", flickerMean, flickerMax, 0.0, flickerMean <= 0.05 && flickerMax <= 1);
+    if (!(flickerMean <= 0.05 && flickerMax <= 1)) ++failures;
+
+    // 2. Exact pan: the window advances 4 px per frame, so content moves left by 4. The current -> previous vector is
+    // therefore +4. Reprojection is exact, so temporal output must match the spatial result without a trail.
+    ht.pass->Reset();
+    double exactMean = 0.0, exactChanged = 0.0;
+    int exactMax = 0, exactFrames = 0;
+    for (int i = 0; i < 6; ++i) {
+        const Image frame = CropPan(base, 16 + static_cast<uint32_t>(4 * i), W, H);
+        ht.Upload(frame);
+        hs.Upload(frame);
+        ht.UploadMotion(4.0f, 0.0f, false);
+        AaMotionInput m = ht.MotionInput(true, false);
+        if (!ht.Apply(&m) || !ht.Read(cur) || !hs.Apply() || !hs.Read(spatialOut)) {
+            printf("error: exact-pan Apply/read failed\n"); return 1;
+        }
+        if (i >= 1) {
+            const PixelChangeStats d = PixelChange(spatialOut, cur, 8);
+            exactMean += d.meanAbs;
+            exactMax = std::max(exactMax, d.maxDiff);
+            exactChanged += d.changedPct;
+            ++exactFrames;
+        }
+    }
+    exactMean /= std::max(1, exactFrames);
+    exactChanged /= std::max(1, exactFrames);
+    const AaStats afterExact = ht.pass->Stats();
+    const bool exactOk = exactMean <= 1.5 && exactMax <= 24 && exactChanged <= 5.0 && afterExact.historyFrames >= 2;
+    print("exact pan (4 px)", exactMean, exactMax, exactChanged, exactOk);
+    if (!exactOk) ++failures;
+
+    // 3. Mismatch guard: the same motion, but deliberately zero vectors. The clamp and centre test must reject the
+    // stale history so the temporal output stays on the spatial result instead of dragging a 4 px trail.
+    ht.pass->Reset();
+    double mismatchMean = 0.0, mismatchChanged = 0.0;
+    int mismatchMax = 0, mismatchFrames = 0;
+    for (int i = 0; i < 6; ++i) {
+        const Image frame = CropPan(base, 16 + static_cast<uint32_t>(4 * i), W, H);
+        ht.Upload(frame);
+        hs.Upload(frame);
+        ht.UploadMotion(0, 0, false);
+        AaMotionInput m = ht.MotionInput(true, false);
+        if (!ht.Apply(&m) || !ht.Read(cur) || !hs.Apply() || !hs.Read(spatialOut)) {
+            printf("error: mismatch Apply/read failed\n"); return 1;
+        }
+        if (i >= 1) {
+            const PixelChangeStats d = PixelChange(spatialOut, cur, 8);
+            mismatchMean += d.meanAbs;
+            mismatchMax = std::max(mismatchMax, d.maxDiff);
+            mismatchChanged += d.changedPct;
+            ++mismatchFrames;
+        }
+        if (o.saveImages && !o.outDir.empty() && i == 5) {
+            std::error_code ec;
+            fs::create_directories(o.outDir, ec);
+            WritePng((o.outDir / "temporal_mismatch.png").wstring(), cur, err);
+            WritePng((o.outDir / "spatial_mismatch.png").wstring(), spatialOut, err);
+        }
+    }
+    mismatchMean /= std::max(1, mismatchFrames);
+    mismatchChanged /= std::max(1, mismatchFrames);
+    const bool mismatchOk = mismatchMean <= 0.5 && mismatchMax <= 8 && mismatchChanged <= 1.0;
+    print("mismatch guard (0 px)", mismatchMean, mismatchMax, mismatchChanged, mismatchOk);
+    if (!mismatchOk) ++failures;
+
+    // 4. Scene cut: no blend across an unrelated frame; the spatial result is shown and history restarts.
+    Image cutFrame = CropPan(base, 16, W, H);
+    for (size_t i = 0; i < cutFrame.px.size(); i += 4) {
+        cutFrame.px[i + 0] = static_cast<uint8_t>(255 - cutFrame.px[i + 0]);
+        cutFrame.px[i + 1] = static_cast<uint8_t>(255 - cutFrame.px[i + 1]);
+        cutFrame.px[i + 2] = static_cast<uint8_t>(255 - cutFrame.px[i + 2]);
+    }
+    ht.Upload(cutFrame);
+    hs.Upload(cutFrame);
+    ht.UploadMotion(0, 0, true);
+    AaMotionInput cut = ht.MotionInput(true, true);
+    const bool cutApply = ht.Apply(&cut) && ht.Read(cur) && hs.Apply() && hs.Read(spatialOut);
+    const PixelChangeStats cutDiff = cutApply ? PixelChange(spatialOut, cur, 8) : PixelChangeStats{};
+    const bool cutOk = cutApply && cutDiff.maxDiff <= 1;
+    print("scene cut", cutDiff.meanAbs, cutDiff.maxDiff, cutDiff.changedPct, cutOk);
+    if (!cutOk) ++failures;
+
+    // 5. Generated frame: spatial only and the history from the last real frame is left alone.
+    ht.Upload(CropPan(base, 16 + 4, W, H));
+    hs.Upload(CropPan(base, 16 + 4, W, H));
+    ht.UploadMotion(4, 0, false);
+    AaMotionInput generated = ht.MotionInput(false, false);
+    const bool genApply = ht.Apply(&generated) && ht.Read(cur) && hs.Apply() && hs.Read(spatialOut);
+    const PixelChangeStats genDiff = genApply ? PixelChange(spatialOut, cur, 8) : PixelChangeStats{};
+    const bool genOk = genApply && genDiff.maxDiff <= 1;
+    print("generated frame (spatial)", genDiff.meanAbs, genDiff.maxDiff, genDiff.changedPct, genOk);
+    if (!genOk) ++failures;
+
+    // 6. No motion at all: the spatial result is shown and the pass says why; history is not left stale.
+    const bool fallbackApply = ht.Apply(nullptr) && ht.Read(cur) && hs.Apply() && hs.Read(spatialOut);
+    const PixelChangeStats fallbackDiff = fallbackApply ? PixelChange(spatialOut, cur, 8) : PixelChangeStats{};
+    const AaStats fallbackStats = ht.pass->Stats();
+    const bool fallbackOk = fallbackApply && fallbackDiff.maxDiff <= 1 && fallbackStats.modeInEffect == AaMode::Spatial &&
+                             !fallbackStats.reason.empty() && fallbackStats.historyFrames == 0;
+    print("no motion fallback", fallbackDiff.meanAbs, fallbackDiff.maxDiff, fallbackDiff.changedPct, fallbackOk);
+    if (!fallbackOk) ++failures;
+
+    printf("  temporal history: %u real frame(s) after the exact pan; mode in effect now: %s\n",
+           afterExact.historyFrames, fallbackStats.modeInEffect == AaMode::Spatial ? "Spatial (fallback)" : "Temporal");
+    return failures;
+}
+
 } // namespace
 
 int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
@@ -381,7 +639,7 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
     const AaSettings def = DefaultSettings(o);
     printf("Anti-aliasing: %s, %s, strength %.2f, edge threshold %.2f, floor %.2f, text protection %s.\n",
            def.mode == AaMode::Directional ? "Directional prototype"
-           : def.mode == AaMode::Temporal ? "Temporal (spatial fallback)" : "Spatial",
+           : def.mode == AaMode::Temporal ? "Temporal T3a (static scenes use spatial)" : "Spatial",
            def.quality == AaQuality::Performance ? "Performance"
            : def.quality == AaQuality::Quality   ? "Quality" : "Balanced",
            static_cast<double>(def.strength), static_cast<double>(def.edgeThreshold),
@@ -514,6 +772,11 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
         results.push_back(std::move(r));
     }
 
+    if (o.mode == 3) {
+        printf("\nTemporal T3a checks (640x360, synthetic cell field, ghosting/flicker gates):\n");
+        failures += RunTemporalChecks(o, *dev, err);
+    }
+
     // GPU time on a busy, texture-like picture at the two target resolutions (median of the pass's own timestamps).
     struct TimingRow { std::string size; double gpuMs = 0; float coverage = 0; };
     std::vector<TimingRow> timing;
@@ -524,7 +787,14 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
             Scene busy;
             GenTextHud(tw, th, busy);
             th2.Upload(busy.img);
-            th2.Run(150);
+            AaMotionInput still;
+            const AaMotionInput* motion = nullptr;
+            if (def.mode == AaMode::Temporal) {
+                th2.UploadMotion(0, 0, false);
+                still = th2.MotionInput(true, false);
+                motion = &still;
+            }
+            th2.Run(150, motion);
             const AaStats st = th2.pass->Stats();
             TimingRow row;
             row.size = std::to_string(tw) + "x" + std::to_string(th);
@@ -546,7 +816,8 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
            "one-pixel lines keep >= 90 %% of their luma; text/HUD strokes keep >= 99 %% of their mean luma, change in\n"
            "<= 1 %% of their pixels and never move by > 64/255; gradient max change <= 4/255.\n");
     if (!timing.empty()) {
-        printf("\nGPU time (spatial pass + statistics dispatch, timestamp median, otherwise idle GPU):\n");
+        printf("\nGPU time (%s + statistics dispatch, timestamp median, otherwise idle GPU):\n",
+               def.mode == AaMode::Temporal ? "spatial, temporal resolve" : "spatial pass");
         for (const TimingRow& t : timing)
             printf("  %-10s %7.3f ms   (edge coverage %.1f %%)\n", t.size.c_str(), t.gpuMs,
                    static_cast<double>(t.coverage) * 100.0);

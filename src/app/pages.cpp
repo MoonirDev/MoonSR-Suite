@@ -405,8 +405,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Page* p = view.AddPage(L"Anti-aliasing (experimental)", kIconAaNav, L"Anti-aliasing");
         u.aaDev = p->Make<ui::InfoBar>();
         u.aaDev->Set(ui::InfoBar::Severity::Info,
-                     L"Smooths jagged edges in the captured picture. It is a spatial filter: MoonSR receives a finished "
-                     L"image without depth, motion vectors or MSAA samples.");
+                     L"Smooths jagged edges in the captured picture. Spatial and Directional work inside one frame; "
+                     L"Temporal adds motion-compensated history from MoonSR's own motion estimation.");
         ui::InfoBar* about = p->Make<ui::InfoBar>();
         about->Set(ui::InfoBar::Severity::Info,
                    L"Experimental. Anti-aliasing estimates edge coverage from the picture and blends across edges. It "
@@ -418,12 +418,13 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.aaMode = p->Make<ComboBox>();
         u.aaMode->AddItem(L"Spatial", 0);
         u.aaMode->AddItem(L"Directional", 1);
-        u.aaMode->AddItem(L"Temporal (not built yet)", 2);
+        u.aaMode->AddItem(L"Temporal (experimental)", 2);
         u.aaMode->SetSelected(0);
         u.aaModeNote = p->Make<ui::InfoBar>();
         u.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                          L"Directional is a first corner-gated prototype; it is experimental. Temporal is not built "
-                          L"yet: selecting it uses the spatial filter and says so on the Home page.");
+                          L"Directional is a first corner-gated prototype. Temporal accumulates history from the same "
+                          L"motion field as frame generation; it needs a local field, runs on real frames only, and "
+                          L"falls back to Spatial when no field is available. Both are experimental.");
         u.aaModeNote->visible = false;
         u.aaQuality = p->Make<ComboBox>();
         u.aaQuality->AddItem(L"Performance", 0);
@@ -451,7 +452,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Card& protect = p->AddCard();
         p->AddRow(protect, kIconShield, L"Protect text and thin lines", L"Keeps one-pixel strokes and fine text sharp",
                   {{u.aaProtectText, kToggleW}});
-        p->AddRow(protect, kIconShield, L"Protect static HUD", L"Uses the thin-stroke guard in this tier; static-overlay masking needs history",
+        p->AddRow(protect, kIconShield, L"Protect static HUD",
+                  L"Temporal uses the motion estimator's static mask; Spatial and Directional use the thin-stroke guard",
                   {{u.aaProtectHud, kToggleW}});
     }
 

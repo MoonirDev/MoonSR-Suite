@@ -990,6 +990,12 @@ int RunAaSuite(const AaSuiteOptions& o, const moonsr::AdapterInfo& adapter) {
     for (const Candidate& c : candidates) {
         CandidateResult r;
         r.candidate = c;
+        if (c.mode == 3) {
+            // The static suite has no motion field, so Temporal would silently measure the spatial fallback. Keep it
+            // out of the ranking; `moonsr_bench --aa --aa-mode temporal` runs the moving ghosting/flicker gates.
+            r.pass = false;
+            r.fail = "temporal needs the moving-sequence checks";
+        }
         for (const Scene& s : scenes) {
             qh.Upload(s.in);
             Image out;

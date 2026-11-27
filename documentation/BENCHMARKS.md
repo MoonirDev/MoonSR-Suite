@@ -2861,3 +2861,37 @@ input, history reprojection, neighbourhood clamp, HUD/scene-cut fallbacks, gener
 tests. The UI keeps "Temporal (not built yet)" and the pass falls back to spatial with a reason.
 
 Self-tests and build are recorded in the development log for this change; no release or version bump was made.
+
+## Temporal anti-aliasing T3a (2026-11-27)
+
+Unreleased work after MoonSR 1.2.0, commit in the working tree. Hardware as above (RTX 5060, driver 621.14).
+Experimental, not the default. The pass was rebuilt with `AaMotionInput`, a destination-format history and the
+`aa_temporal_ps.hlsl` resolve, then measured with the new moving checks.
+
+| Check (640x360, synthetic global pan) | Result | Gate |
+|---|---|---|
+| Static sequence frame-to-frame change after settling | mean 0.000, max 0 | mean <= 0.05, max <= 1 |
+| Exact 4 px pan, temporal vs spatial | mean 0.000, max 0, changed 0.00 % | mean <= 1.5, max <= 24, changed <= 5 % |
+| 4 px motion with zero vectors (ghost guard) | mean 0.013, max 7, changed 0.25 % | mean <= 0.5, max <= 8, changed <= 1 % |
+| Scene cut | max 0, spatial result | max <= 1 |
+| Generated frame | max 0, spatial result | max <= 1 |
+| No motion | max 0, `modeInEffect = Spatial`, reason set, history 0 | exact spatial + reason |
+
+The comparisons exclude an 8 px border where reprojection clamps at the image edge. The zero-vector case is the
+anti-ghosting gate: the content moved 4 px but the field said zero, and the 3x3 clamp plus centre test kept the output
+on the spatial result instead of dragging a trail.
+
+Cost on the busy synthetic frame with the temporal pass active (timestamp median, otherwise idle GPU):
+
+| Resolution | Whole AA stage |
+|---|---:|
+| 1920x1080 | 0.228 ms |
+| 2560x1440 | 0.440 ms |
+
+Live check, 1280x720 test pattern, Balanced, 0.70: `moonsr_cli --aa temporal --aa-strength 0.7` reported
+`in effect temporal`, 0.2019-0.2390 ms, 364 captured / 363 presented, 0 dropped, 0 skipped, 0 recoveries, clean Idle.
+The generator is kept alive as the motion source even with frame generation off.
+
+The static suite marks Temporal candidates ineligible: it has no motion field, so a Temporal candidate would silently
+measure the spatial fallback. The moving gates above are the T3a acceptance test. The spatial, Directional and 70 %
+default measurements are unchanged.

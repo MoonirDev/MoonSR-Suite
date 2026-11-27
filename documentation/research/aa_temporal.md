@@ -1,9 +1,10 @@
 # Temporal anti-aliasing: motion, history and resolve
 
-Status: design and contract milestone (2026-11-26). The Temporal mode is **not shipped**: the app still falls back to
-the spatial filter and says so. This note defines the inputs, the first implementation steps and the measurements
-required before it can be offered. It complements `anti_aliasing.md` (spatial/Directional) and
-`aa_benchmark.md` (automated evaluation).
+Status: **T3a implementation scaffold** (2026-11-27). Temporal is selectable as an experimental mode. It accumulates
+motion-compensated history on real frames, keeps the spatial result on generated frames, and falls back to Spatial with
+a reason when no local motion field is available. It is **not** the default and is not claimed to be DLAA-class. This
+note defines the contract, the pipeline, the T3a measurements and the remaining T3b-T3d work. It complements
+`anti_aliasing.md` (spatial/Directional) and `aa_benchmark.md` (automated evaluation).
 
 Author role: graphics engineer. Repository state: unreleased work after MoonSR 1.2.0.
 
@@ -44,19 +45,22 @@ Missing:
 1. **Spatial resolve.** Run the existing spatial or Directional pass to produce the current-frame resolved image. The
    temporal stage does not replace the spatial edge model; it accumulates its output.
 2. **Reprojection.** For each output pixel `p`, sample the cell field at `p / (cellSizePx * sourceScale)`, take the
-   curr -> prev vector `v`, and fetch history at `p - v * sourceScale`. `sourceScale` maps frame pixels to the stage's
-   input pixels (1 before upscaling, the upscale factor after it).
-3. **Neighbourhood clamp.** Clamp the history colour to the min/max of the current spatial output's 3x3 (or 5x5)
-   neighbourhood in a luma/chroma space. This is the single most important anti-ghosting guard.
-4. **Confidence.** History weight starts at about 0.85 on a static, confident pixel. Multiply by the cell confidence
-   and (1 - residual), reduce on low confidence, on a scene cut, inside the static HUD mask, and on a large clamp
-   difference. If the pixel is moving or the confidence is low, fall back to the spatial output.
+   curr -> prev vector `v` from slice 1, and fetch history at `p + v * sourceScale`. The sign is the one the temporal
+   upscaler uses: slice 1 points from the newest pixel to its previous position, so add it. `sourceScale` maps frame
+   pixels to the stage's input pixels (1 before upscaling, the upscale factor after it).
+3. **Neighbourhood clamp.** Clamp the history colour to the min/max of the current spatial output's 3x3 neighbourhood.
+   This is the first anti-ghosting guard. A second guard compares the raw history with the centre pixel and drops the
+   weight when they differ by a large amount; a one-texel stem carries little of its colour in a 3x3 box, so the box
+   clamp alone can accept a background history value.
+4. **Confidence.** History weight starts at 0.85 on a static, confident pixel. Multiply by the cell confidence and
+   (1 - residual), reduce on a large clamp or centre difference, and set to zero inside the static HUD mask or on a
+   scene cut. If the field is missing or the frame is generated, the spatial result is shown.
 5. **History.** Write the resolved colour as the next history. On `Reset` (scene cut, resize, device recovery) clear
    the history and start from the spatial output.
-6. **No recursive generated frames.** For a first tier, temporal accumulation applies only to real frames. A
-   generated frame at phase t has no true previous displayed frame; using the real-pair field would ghost. The
-   engine can skip temporal on generated frames and run only the spatial pass there, or extend the contract to a
-   per-phase field later. This must be explicit in the statistics.
+6. **No recursive generated frames.** Temporal accumulation applies only to real frames. A generated frame at phase t
+   has no true previous displayed frame; using the real-pair field would ghost. Generated frames run the spatial pass
+   only and leave the history from the last real frame untouched, which is exactly what the next real frame's pair
+   motion expects. The status text says when this happens.
 
 ### 3.1 Per-pixel refinement (next step, not first tier)
 
@@ -66,43 +70,50 @@ active. This is the "own motion estimation to aid temporal AA" step. It costs ro
 to edge pixels; a full-frame search is too expensive. The frame generator's `preciseMotion` refinement and the
 temporal upscaler's reprojection are the reference implementations to reuse.
 
-## 4. Contract proposal
+## 4. Contract
 
-The AA contract is `src/aa/aa_pass.h` (lead-owned). The temporal tier needs an optional motion input; it must not
-change the off/spatial path.
+The AA contract is `src/aa/aa_pass.h` (lead-owned). The temporal tier has an optional motion input; it does not change
+the off/spatial path.
 
 ```cpp
 struct AaMotionInput {
     ID3D11ShaderResourceView* flow = nullptr; // Texture2DArray RGBA32F, slice 1 = curr -> prev, frame pixels
     Size cells{};                             // motion grid
     float cellSizePx = 0.0f;                  // frame pixels per cell
-    float sourceScale = 1.0f;                 // stage input pixels per frame pixel
+    Size frameSize{};                         // frame resolution the field was measured at
+    float stageScale = 1.0f;                  // stage pixels per frame pixel (applied to the vector)
     ID3D11ShaderResourceView* staticMask = nullptr; // R8 full-resolution HUD mask (optional)
-    ID3D11ShaderResourceView* sceneCut = nullptr;   // Buffer<uint>, element sceneCutIndex (optional)
+    ID3D11ShaderResourceView* stats = nullptr;      // Buffer<uint>, element sceneCutIndex is non-zero on a cut
     uint32_t sceneCutIndex = 0;
+    bool sceneCut = false;                    // CPU fallback when the GPU stats buffer is unavailable
+    bool realFrame = true;                    // generated frames must not update history in T3a
 };
 ```
 
-`AaPass::Apply` would take a `const AaMotionInput*` (default nullptr). The engine passes it only when:
+`AaPass::Apply` takes a `const AaMotionInput*` (default nullptr). The engine builds it once per pending frame when the
+mode is Temporal. The field is passed only when:
 
-- the AA device is the device that owns the motion field (cross-GPU fields cannot be bound);
-- the frame is a real frame, or a generated frame has a well-defined per-phase vector (not in the first tier);
-- the mode is Temporal.
+- the AA device is the main device, which owns the local frame generator (cross-GPU fields cannot be bound);
+- the frame is real and has already been pushed/analysed; generated frames get `realFrame = false`;
+- the generator reports `MotionFieldView::valid`.
 
-If the input is null, Temporal falls back to spatial and the reason says why. The spatial and Directional modes must
-not bind or sample the field.
+If the input is null or `flow` is null on a real frame, Temporal falls back to Spatial and invalidates history. A
+generated frame keeps the history. The spatial and Directional modes never bind or sample the field. The engine uses
+the generator as a motion estimator when neither frame generation nor Moon ALSR already created it; a remote
+generator is a deliberate fallback case, not copied.
 
 ## 5. Placement
 
-Temporal accumulation should run where the history is displayed, i.e. after upscaling and after frame generation, at
-output resolution, before Smart parallax and presentation overlays. The UI already places AA after upscaling by
-default. If the user moves AA before upscaling, the history is at game resolution and the vectors are not scaled;
-this is allowed but must be documented. The temporal stage changes the A/B compare: the left side remains the raw
-capture, the right side is the accumulated output.
+Temporal accumulation runs where the history is displayed, normally after upscaling and after frame generation, at
+output resolution, before Smart parallax and presentation overlays. The UI still places AA after upscaling by default.
+If the user moves AA before upscaling, the history is at game resolution and the vector is not scaled; the engine
+derives `stageScale` from the content rectangle and the generator's frame size, so this works but has not been
+reviewed visually. The temporal stage changes the A/B compare: the left side remains the raw capture, the right side
+is the accumulated output.
 
 Generated frames are the difficult case. The frame generator's field describes the real pair, not the displayed
-generated phases. A first tier should run temporal only on real frames; generated frames use the spatial output and
-the history is not updated from them. The status text must say so. A later tier can carry a per-phase field.
+generated phases. T3a runs temporal only on real frames; generated frames use the spatial output and the history is
+not updated from them. A later tier can carry a per-phase field.
 
 ## 6. Cost budget
 
@@ -117,40 +128,47 @@ Target on the RTX 5060 at 1080p output:
 | **Total first tier (no refinement)** | **<= 0.15 ms** |
 | **With refinement** | **<= 0.45 ms** |
 
-The budget is <= 0.3 ms at 1080p and <= 0.6 ms at 1440p for the whole AA stage. The first tier has room; the
-refinement must be measured before it is enabled.
+Measured T3a on the RTX 5060, Balanced, 0.70, synthetic busy frame, zero motion (so the temporal pass itself runs):
+**0.228 ms at 1080p and 0.440 ms at 1440p** for the whole AA stage including the statistics dispatch. That is inside the
+0.3 / 0.6 ms stage budget. A live 1280x720 test pattern reported 0.20 ms with Temporal in effect. The first tier has
+room; the refinement must be measured before it is enabled.
 
-Memory: one history BGRA8 at output resolution (8 MB at 1080p), one optional refined-motion RG16F at a reduced
-resolution, and the spatial intermediates already allocated. All are created on resize, not per frame.
+Memory: one history texture at the destination format and one spatial-result texture at output resolution (~16 MB
+together at 1080p BGRA8), plus the spatial intermediates. They are created on resize, not per frame.
 
-## 7. Test plan
+## 7. Test plan and T3a results
 
-The static suite cannot score temporal quality. Add a moving sequence set to `moonsr_bench`:
+The static suite cannot score temporal quality; its Temporal candidates are marked ineligible. `moonsr_bench --aa
+--aa-mode temporal` adds the first moving checks at 640x360 with a synthetic global pan (4 px per frame), a 4 px
+mismatch (content moves, vectors say zero), an unrelated frame (scene cut), a generated frame and a no-motion call.
+The gate compares the temporal output with the Spatial pass on the same frames, excluding an 8 px border where
+reprojection clamps at the image edge.
 
-| Sequence | Content | Metric |
+| Check | Result (2026-11-27) | Gate |
 |---|---|---|
-| pan | a slanted edge translates by 0.25/0.5/1 px per frame | GT PSNR/SSIM, ghosting on the edge, flicker |
-| rotation/zoom | a grid and a text block | edge stability, text ghosting |
-| stop/start | motion stops and resumes | history lag, snap-back |
-| thin feature | 1-px railing over a moving background | ghost length, peak error |
-| HUD | static overlay over a pan | HUD pixel change |
-| scene cut | unrelated frames | reset, no blend across the cut |
+| Static sequence, frame-to-frame change after settling | mean 0.000, max 0 | mean <= 0.05, max <= 1 |
+| Exact 4 px pan, temporal vs spatial | mean 0.000, max 0, changed 0.00 % | mean <= 1.5, max <= 24, changed <= 5 % |
+| 4 px motion with zero vectors (ghost guard) | mean 0.013, max 7, changed 0.25 % | mean <= 0.5, max <= 8, changed <= 1 % |
+| Scene cut | max 0 (spatial result) | max <= 1 |
+| Generated frame | max 0 (spatial result) | max <= 1 |
+| No motion | max 0, `modeInEffect = Spatial`, reason set, history 0 | exact spatial + reason |
 
-Metrics: per-frame PSNR/SSIM against the supersampled reference, temporal variance of a static pixel, ghosting
-energy in a 4-px band around moving thin features, and the existing text/checker gates. The owner still reviews the
-crops; a temporal filter can score well and look smeared.
+The 4 px mismatch case is the important gate: it proves the clamp plus centre test reject a stale history rather
+than dragging a visible trail. The check is deliberately synthetic; the moving text/rotation/HUD/stop-start sequences
+and the owner's crop review are still T3b. A temporal filter can score well and look smeared.
 
 ## 8. Milestones
 
-- **T3a (contract + history):** add the optional motion input, allocate history, run a reprojection/clamp/blend that
-  is a no-op when the field is null. Ship behind an experimental mode only when a moving-sequence test exists.
-- **T3b (cell field):** connect `fg->MotionField()` on the same GPU, scale for the stage position, run real frames
-  only; measure ghosting on the thin-feature sequence.
+- **T3a (contract + history + same-GPU field): done (experimental).** Optional `AaMotionInput`, destination-format
+  history, reproducible clamp/centre blend, same-GPU `FrameGenerator::MotionField()`, generated-frame and cross-GPU
+  fallbacks, scene-cut reset, stats reason and the moving gates. `--aa-mode temporal` passes all checks.
+- **T3b (field coverage and thin features): next.** The 8 px cell field still cannot follow a one-pixel railing; the
+  current guard avoids the ghost but also rejects the history there. Add the rotation/zoom, stop/start and HUD moving
+  sequences before any broader claim.
 - **T3c (refinement):** edge-only per-pixel search around the cell vector; bound the cost and ghosting.
-- **T3d (product):** generated-frame policy, HUD mask, UI text, A/B review, owner go/no-go.
+- **T3d (product):** per-phase generated-frame policy, owner A/B review, go/no-go for default. T3a is not default.
 
-This note is the beginning of T3; none of T3a-T3d is shipped. The Temporal item stays "not built yet" in the UI and
-falls back to spatial.
+T3a is shipped as an experimental mode only. It is not the default and the UI note says so.
 
 ## 9. Risks
 
@@ -166,6 +184,17 @@ falls back to spatial.
 
 ## 10. What is implemented now
 
-- The temporal design and contract above.
-- The spatial and Directional modes are the current working tiers; Temporal still falls back and reports why.
-- The benchmark suite is ready to grow the moving-sequence tests; the static tests are not a temporal claim.
+- `AaMotionInput` in `src/aa/aa_pass.h`, including `frameSize`, `stageScale`, scene-cut stats and `realFrame`.
+- Temporal pass in `shaders/aa/aa_temporal_ps.hlsl`: slice-1 reprojection, 3x3 clamp, centre-mismatch guard, confidence,
+  residual, HUD mask and GPU scene-cut buffer.
+- Destination-format history and spatial-result targets in `src/aa/aa_pass.cpp`; history copy, reset on settings,
+  resize, scene cut and missing motion; stats reason and accumulated-frame count.
+- Engine wiring in `src/engine/engine.cpp`: the generator is kept alive as a local motion source when Temporal is
+  selected, `MotionField()` is passed only for real frames on the main device with a valid field, and generated
+  frames keep history. Cross-GPU and remote-generator cases fall back.
+- UI: Temporal is selectable as **Temporal (experimental)** with a note explaining the real-frame and fallback rules;
+  the Home summary shows "Temporal (spatial fallback)" when the pass is not accumulating.
+- Tests: `moonsr_bench --aa --aa-mode temporal` runs the moving gates above; the static suite marks Temporal
+  ineligible. Live `moonsr_cli --aa temporal` reported `in effect temporal`, 0.20 ms, 364 captured / 363 presented,
+  no drops, clean Idle on the 1280x720 test pattern.
+- The spatial result, Directional prototype and 70 % default are unchanged.
