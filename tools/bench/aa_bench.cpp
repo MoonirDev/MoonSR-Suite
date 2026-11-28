@@ -987,6 +987,67 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
            railMean, railMax, railChanged, refined, railOk ? "pass" : "FAIL");
     if (!railOk) ++failures;
 
+    // Moving-mode timing at the two budget resolutions. The static timing loop elsewhere takes the refinement
+    // early-out; this loop runs the actual railing and zoom fields so the 3x3 search is exercised where it matters.
+    auto measureMoving = [&](uint32_t MW, uint32_t MH, bool railing, const AaSettings& settings, double& outMs) {
+        Harness mh;
+        if (!mh.Init(dev, MW, MH, settings, err)) {
+            printf("error: moving temporal harness %ux%u: %s\n", MW, MH, err.c_str());
+            return false;
+        }
+        Image base;
+        if (railing) GenPanBase(MW + 256, MH, base);
+        const int frames = 40;
+        for (int i = 0; i < frames; ++i) {
+            Image frame;
+            if (railing) {
+                GenRailingScene(base, 64 + static_cast<uint32_t>(4 * i), static_cast<int>(MW / 2) - 3 * i, MW, MH,
+                                frame);
+                mh.UploadMotion(4, 0, false);
+            } else {
+                GenTransformScene(MW, MH, TransformKind::Zoom, i, frame);
+                if (i == 0)
+                    mh.UploadMotionCells(std::vector<float>(static_cast<size_t>(mh.motionCells.width) *
+                                                            mh.motionCells.height * 4, 0.0f));
+                else
+                    mh.UploadMotionCells(TransformField(mh.motionCells, static_cast<float>(mh.cellPx), MW, MH,
+                                                        TransformKind::Zoom, i - 1, i));
+            }
+            mh.Upload(frame);
+            AaMotionInput m = mh.MotionInput(true, false);
+            if (!mh.Apply(&m)) {
+                printf("error: moving temporal %s Apply failed\n", railing ? "railing" : "zoom");
+                return false;
+            }
+        }
+        Image sink;
+        if (!mh.Read(sink)) return false;
+        outMs = mh.pass->Stats().gpuMs;
+        return true;
+    };
+    double rail1080 = 0.0, rail1440 = 0.0, zoom1080 = 0.0, zoom1440 = 0.0;
+    double zoomSpatial1080 = 0.0, zoomSpatial1440 = 0.0;
+    const bool movingOk = measureMoving(1920, 1080, true, temporal, rail1080) &&
+                          measureMoving(2560, 1440, true, temporal, rail1440) &&
+                          measureMoving(1920, 1080, false, temporal, zoom1080) &&
+                          measureMoving(2560, 1440, false, temporal, zoom1440) &&
+                          measureMoving(1920, 1080, false, spatial, zoomSpatial1080) &&
+                          measureMoving(2560, 1440, false, spatial, zoomSpatial1440);
+    if (movingOk) {
+        const double delta1080 = zoom1080 - zoomSpatial1080;
+        const double delta1440 = zoom1440 - zoomSpatial1440;
+        const bool deltaOk = delta1080 <= 0.12 && delta1440 <= 0.20;
+        printf("  moving railing timing  1080p %6.3f ms  1440p %6.3f ms  %s\n", rail1080, rail1440,
+               (rail1080 <= 0.3 && rail1440 <= 0.6) ? "pass" : "FAIL");
+        printf("  moving zoom whole      1080p %6.3f ms  1440p %6.3f ms  (edge-dense stress)\n", zoom1080, zoom1440);
+        printf("  moving zoom spatial    1080p %6.3f ms  1440p %6.3f ms\n", zoomSpatial1080, zoomSpatial1440);
+        printf("  moving zoom delta      1080p %6.3f ms  1440p %6.3f ms  %s\n", delta1080, delta1440,
+               deltaOk ? "pass" : "FAIL");
+        if (rail1080 > 0.3 || rail1440 > 0.6 || !deltaOk) ++failures;
+    } else {
+        ++failures;
+    }
+
     printf("  temporal history: %u real frame(s) after the exact pan; mode in effect now: %s\n",
            afterExact.historyFrames, fallbackStats.modeInEffect == AaMode::Spatial ? "Spatial (fallback)" : "Temporal");
     return failures;

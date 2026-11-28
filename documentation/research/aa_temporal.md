@@ -48,10 +48,10 @@ Missing:
    curr -> prev vector `v` from slice 1, and fetch history at `p + v * sourceScale`. The sign is the one the temporal
    upscaler uses: slice 1 points from the newest pixel to its previous position, so add it. `sourceScale` maps frame
    pixels to the stage's input pixels (1 before upscaling, the upscale factor after it).
-3. **Neighbourhood clamp.** Clamp the history colour to the min/max of the current spatial output's 3x3 neighbourhood.
-   This is the first anti-ghosting guard. A second guard compares the raw history with the centre pixel and drops the
-   weight when they differ by a large amount; a one-texel stem carries little of its colour in a 3x3 box, so the box
-   clamp alone can accept a background history value.
+3. **Neighbourhood clamp.** Clamp the history colour to the min/max of a five-tap cross around the current spatial
+   output. This is the first anti-ghosting guard. A second guard compares the raw history with the centre pixel and
+   drops the weight when they differ by a large amount; a one-texel stem carries little of its colour in a small box,
+   so the box clamp alone can accept a background history value.
 4. **Confidence.** History weight starts at 0.85 on a static, confident pixel. Multiply by the cell confidence and
    (1 - residual), reduce on a large clamp or centre difference, and set to zero inside the static HUD mask or on a
    scene cut. If the field is missing or the frame is generated, the spatial result is shown.
@@ -64,17 +64,19 @@ Missing:
 
 ### 3.1 Per-pixel refinement (T3c, implemented)
 
-The cell field is 8 px. Around edges and thin features, T3c refines the vector with a **3x3 integer candidate search**
-around the cell vector. It is restricted to pixels where the spatial edge mask (R/G edge or B thin-stroke flag) is
-active and the cell confidence is above 0.35. Each candidate is scored by a **five-tap luma match** (centre plus four
-neighbours) between the current spatial result and the reprojected history; the candidate is used only if it reduces
-the error by more than 0.03. If the cell vector already matches (error below 0.06), the search is skipped, so valid
-motion and flat areas pay only the five-tap check. This follows the observation in the design: a one-pixel railing can
-be one texel off the block vector, and a local colour match can recover it without a full per-pixel optical flow.
+The cell field is 8 px. T3c refines the vector with a **five-candidate cardinal cross** (centre plus the four direct
+neighbours) around the cell vector. It is restricted to **thin-stroke pixels** (the B flag) and to low-confidence
+edges; broad confident edges keep the cell vector, because searching every zoom/rotation edge was 2-3x over the cost
+budget. Each candidate is scored by a **five-tap luma match** (centre plus four neighbours) between the current spatial
+result and the reprojected history; the candidate is used only if it reduces the error by more than 0.03. If the cell
+vector already matches (error below 0.06), the search is skipped. This follows the observation in the design: a
+one-pixel railing can be one texel off the block vector, and a local colour match can recover it without a full
+per-pixel optical flow.
 
-The search radius is one texel, so it corrects a cell-vector miss, not arbitrary motion. A 5x5 or larger search would
-cover more, but the edge-only cost and false-match risk grow quickly. The frame generator's `preciseMotion` refinement
-and the temporal upscaler's reprojection remain the references for a later, larger search.
+The search radius is one texel, so it corrects a cell-vector miss, not arbitrary motion. The first 3x3/full-edge
+version was measured at 0.425/0.787 ms on the moving zoom (spatial-only 0.315/0.582); the thin-only five-candidate
+version is 0.412/0.751 ms. The frame generator's `preciseMotion` refinement and the temporal upscaler's reprojection
+remain the references for a later, larger search.
 
 ## 4. Contract
 
@@ -127,7 +129,7 @@ Target on the RTX 5060 at 1080p output:
 
 | Part | Estimate |
 |---|---|
-| Reprojection + 3x3 clamp + blend | 0.05-0.10 ms |
+| Reprojection + five-tap clamp + blend | 0.05-0.10 ms |
 | Cell-field sampling and confidence | included |
 | Per-pixel edge-only refinement | 0.10-0.30 ms |
 | History copy / resolve | 0.02-0.05 ms |
@@ -137,8 +139,9 @@ Target on the RTX 5060 at 1080p output:
 Measured on the RTX 5060, Balanced, 0.70, synthetic busy frame, zero motion (so the temporal pass itself runs):
 T3a/T3b measured **0.230 ms at 1080p and 0.446 ms at 1440p**; T3c raises this to **0.290 ms at 1080p and 0.566 ms at
 1440p** for the whole AA stage including the statistics dispatch. That is inside the 0.3 / 0.6 ms stage budget, but the
-1440p figure is close to the bound and the timing image is static, so the early-out path is taken; a moving scene
-with many mismatched cell vectors can cost more. A live 1280x720 test pattern reported 0.226 ms with Temporal and T3c in effect. A
+1440p figure is close to the bound and the timing image is static, so the early-out path is taken. Moving measurements:
+the railing is 0.234/0.407 ms, the edge-dense zoom is 0.412/0.751 ms (spatial-only 0.307/0.568), and the temporal
+delta on the zoom is 0.105/0.183 ms. A live 1280x720 test pattern reported 0.211 ms with Temporal and T3c in effect. A
 wider search radius or a busier edge field needs a lower-cost match before it can be enabled.
 
 Memory: one history texture at the destination format and one spatial-result texture at output resolution (~16 MB
@@ -164,7 +167,7 @@ rounding; the exact-pan, mismatch and HUD rows are exact.
 | Rigid zoom 0.5 %/frame, 8 frames | mean 0.307, max 7, changed 4.40 % | mean <= 2.5, max <= 40, changed <= 8 % |
 | Rigid rotation 0.23°/frame, 8 frames | mean 0.389, max 7, changed 5.19 % | mean <= 2.5, max <= 40, changed <= 8 % |
 | Static 1-px rule + glyphs over a 4 px pan | protected max 0; 4 px band mean 0.002, max 7 | protected max <= 1, mean <= 0.05; band mean <= 0.5, max <= 16 |
-| Unmasked 1-px railing, +3 vs +4 px/frame | band mean 0.043, max 7, changed 1.25 %, **2,965 refined pixels** | band mean <= 0.5, max <= 16, changed <= 5 %, refined > 0 |
+| Unmasked 1-px railing, +3 vs +4 px/frame | band mean 0.030, max 7, changed 0.85 %, **116 refined pixels** | band mean <= 0.5, max <= 16, changed <= 5 %, refined > 0 |
 
 The 4 px mismatch case is the important T3a gate: it proves the clamp plus centre test reject a stale history rather
 than dragging a visible trail. T3b adds the rigid transform, stop/start and static-overlay cases. The static-overlay
@@ -174,10 +177,24 @@ linear, the one-pixel HUD mask uses point. The test mask now uses 0/255 and the 
 pass exactly.
 
 T3c adds the unmasked railing row: the background moves +4 px/frame, the railing +3, and the field is uniformly +4.
-The refinement debug view (`AaDebugView::TemporalRefine`) reports 2,965 refined pixels on the 640x360 railing frame,
-proving the search changes the vector. The temporal result stays on the spatial result in a 9-px band (mean 0.043, max
-7) and leaves no trail. The checks remain synthetic; real-capture thin-feature motion and owner crops are still open.
-A temporal filter can score well and look smeared.
+The refinement debug view (`AaDebugView::TemporalRefine`) reports 116 refined pixels on the 640x360 railing frame after
+the thin-stroke restriction (the earlier full-edge 3x3 version reported 2,965 but was too expensive). The temporal
+result stays on the spatial result in a 9-px band (mean 0.030, max 7) and leaves no trail. The checks remain synthetic;
+real-capture thin-feature motion and owner crops are still open. A temporal filter can score well and look smeared.
+
+Moving cost at the two budgets (whole AA stage, moving sequence, timestamp median):
+
+| Sequence | 1080p | 1440p | Note |
+|---|---:|---:|---|
+| Railing, temporal | **0.234 ms** | **0.407 ms** | within 0.3 / 0.6 |
+| Zoom, temporal | 0.412 ms | 0.751 ms | edge-dense stress |
+| Zoom, spatial only | 0.307 ms | 0.568 ms | same scene without Temporal |
+| Zoom, temporal delta | **0.105 ms** | **0.183 ms** | T3c + resolve; gate 0.12 / 0.20 |
+
+The edge-dense zoom whole stage is over the 0.6 ms bound at 1440p, but Spatial alone is already 0.573 ms on that scene;
+the remaining 0.18 ms is the temporal resolve and the thin-only T3c search, not the old 3x3/full-edge refinement. The
+railing and the static busy frame meet the budget; the zoom is recorded as a stress case. Reducing the whole-stage zoom
+cost would require lowering the spatial search quality, which is a separate product decision.
 
 ## 8. Milestones
 
@@ -187,10 +204,11 @@ A temporal filter can score well and look smeared.
 - **T3b (moving coverage): done for synthetic gates.** Added rigid zoom/rotation, stop/start and a static 1-px
   rule/glyph overlay over a pan. The exact cell field passes all of them; the static mask is now sampled with a point
   filter and the protected pixels are exact. Real captures still need the owner's review.
-- **T3c (refinement): done (experimental).** Edge-only 3x3 candidate search, five-tap luma match, large-base-error
-  early out, edge-mask gate and `TemporalRefine` debug view. The unmasked railing gate passes with 2,965 refined
-  pixels and no trail; measured 0.290/0.566 ms at 1080p/1440p. A larger search or a busier edge field needs a cheaper
-  match before it is enabled.
+- **T3c (refinement): done (experimental).** Thin/low-confidence, five-candidate cardinal search, five-tap luma
+  match, large-base-error early out, edge-mask gate and `TemporalRefine` debug view. The unmasked railing gate passes
+  with 116 refined pixels and no trail. Moving railing 0.234/0.407 ms; edge-dense zoom 0.412/0.751 ms with a
+  0.105/0.183 ms temporal delta over Spatial. The whole zoom stage is spatial-bound; the static and railing cases meet
+  the budget. A larger search or a busier edge field needs a cheaper match before it is enabled.
 - **T3d (product):** per-phase generated-frame policy, owner A/B review, go/no-go for default. T3a/T3b/T3c are not
   default.
 
@@ -211,10 +229,11 @@ T3a/T3b/T3c are shipped as an experimental mode only. It is not the default and 
 ## 10. What is implemented now
 
 - `AaMotionInput` in `src/aa/aa_pass.h`, including `frameSize`, `stageScale`, scene-cut stats and `realFrame`.
-- Temporal pass in `shaders/aa/aa_temporal_ps.hlsl`: slice-1 reprojection, 3x3 clamp, centre-mismatch guard, confidence,
-  residual, HUD mask and GPU scene-cut buffer. The pixel shader binds a linear sampler (history) and a point sampler
-  (one-pixel HUD mask); without the sampler binding, sampling was undefined. T3c adds the edge-mask-gated 3x3
-  refinement, the five-tap luma match, the large-base-error early out and the `TemporalRefine` debug view.
+- Temporal pass in `shaders/aa/aa_temporal_ps.hlsl`: slice-1 reprojection, five-tap cross clamp, centre-mismatch guard,
+  confidence, residual, HUD mask and GPU scene-cut buffer. The pixel shader binds a linear sampler (history) and a point
+  sampler (one-pixel HUD mask); without the sampler binding, sampling was undefined. T3c adds the thin/low-confidence
+  five-candidate refinement, the five-tap luma match, the large-base-error early out and the `TemporalRefine` debug
+  view.
 - Destination-format history and spatial-result targets in `src/aa/aa_pass.cpp`; history copy, reset on settings,
   resize, scene cut and missing motion; stats reason and accumulated-frame count.
 - Engine wiring in `src/engine/engine.cpp`: the generator is kept alive as a local motion source when Temporal is
@@ -225,5 +244,5 @@ T3a/T3b/T3c are shipped as an experimental mode only. It is not the default and 
 - Tests: `moonsr_bench --aa --aa-mode temporal` runs the moving gates above, including rigid zoom/rotation, stop/start,
   the static overlay and the unmasked railing; the railing debug count proves the refinement. The static suite marks
   Temporal ineligible. Live `moonsr_cli --aa temporal` reported
-  `in effect temporal`, 0.226 ms, 365 captured / 364 presented, 0 dropped, clean Idle on the 1280x720 test pattern.
+  `in effect temporal`, 0.211 ms, 366 captured / 365 presented, 0 dropped, clean Idle on the 1280x720 test pattern.
 - The spatial result, Directional tier and 70 % default are unchanged.

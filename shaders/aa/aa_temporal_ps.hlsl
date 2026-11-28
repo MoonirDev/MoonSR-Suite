@@ -2,7 +2,7 @@
 // aa_temporal.md.
 //
 // The spatial pass has already written the current frame to srcTex (t0). This pass reprojects the previous resolved
-// frame with MoonSR's cell motion field (slice 1: newest -> previous), clamps it to the current 3x3 neighbourhood and
+// frame with MoonSR's cell motion field (slice 1: newest -> previous), clamps it to a five-tap cross neighbourhood and
 // blends. The clamp is the main anti-ghosting guard: when the reprojected colour is far outside what the current
 // neighbourhood can contain, the history weight falls to zero and the pixel keeps the spatial result.
 //
@@ -22,23 +22,17 @@ Buffer<uint> motionStats : register(t5);
 Texture2D<float> staticMaskTex : register(t6);
 // edgeTex (t1) is declared in aa_common.hlsli; the temporal pass binds this frame's edge/stroke mask there.
 
-// Neighbourhood clamp: the history must stay inside the current spatial result's 3x3 colour range. 3x3 is enough for
-// a one-texel morphological result and keeps the pass at 10 texture loads.
-float3 ClampToNeighbourhood(float3 history, int2 p)
+// Neighbourhood clamp: the history must stay inside the current spatial result's local colour range. The five-tap cross
+// (centre plus four direct neighbours) is the cost-bounded guard; the centre-mismatch test below handles the thin
+// features that a cross alone can accept.
+float3 ClampToNeighbourhood(float3 history, float3 current, int2 p)
 {
-    float3 lo = history;
-    float3 hi = history;
-    [unroll]
-    for (int y = -1; y <= 1; ++y)
-    {
-        [unroll]
-        for (int x = -1; x <= 1; ++x)
-        {
-            const float3 c = AaLoad(p + int2(x, y));
-            lo = min(lo, c);
-            hi = max(hi, c);
-        }
-    }
+    const float3 cE = AaLoad(p + int2(1, 0));
+    const float3 cW = AaLoad(p + int2(-1, 0));
+    const float3 cS = AaLoad(p + int2(0, 1));
+    const float3 cN = AaLoad(p + int2(0, -1));
+    float3 lo = min(current, min(min(cE, cW), min(cS, cN)));
+    float3 hi = max(current, max(max(cE, cW), max(cS, cN)));
     return clamp(history, lo, hi);
 }
 
@@ -62,8 +56,9 @@ float MatchError(int2 p, float2 candidate)
 }
 
 // T3c: edge-only per-pixel refinement. The cell field is one vector per 8x8 block; a one-pixel railing that moves at a
-// different speed can be off by a texel. Search the 3x3 integer candidates around the cell vector and accept the best
-// only if it reduces the five-tap luma error. Everything else keeps the cell vector, so flat regions pay one branch.
+// different speed can be off by a texel. Search the five-candidate cardinal cross (centre plus four neighbours) around
+// the cell vector and accept the best only if it reduces the five-tap luma error. Everything else keeps the cell vector,
+// so flat regions pay one branch.
 float2 RefineMotion(int2 p, float2 base, out bool refined)
 {
     const float baseErr = MatchError(p, base);
@@ -76,20 +71,18 @@ float2 RefineMotion(int2 p, float2 base, out bool refined)
     }
     float bestErr = baseErr;
     float2 best = base;
-    [unroll]
-    for (int y = -1; y <= 1; ++y)
+    const float2 candidates[4] =
     {
-        [unroll]
-        for (int x = -1; x <= 1; ++x)
+        base + float2(-1, 0), base + float2(1, 0), base + float2(0, -1), base + float2(0, 1)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        const float err = MatchError(p, candidates[k]);
+        if (err < bestErr)
         {
-            if (x == 0 && y == 0) continue;
-            const float2 candidate = base + float2(x, y);
-            const float err = MatchError(p, candidate);
-            if (err < bestErr)
-            {
-                bestErr = err;
-                best = candidate;
-            }
+            bestErr = err;
+            best = candidates[k];
         }
     }
     refined = bestErr + 0.03 < baseErr;
@@ -123,10 +116,12 @@ float4 main(AaVsOut i) : SV_Target
     const float confidence = saturate(m.z);
     const float residual = saturate(m.w);
 
-    // T3c: refine only where the spatial edge mask (R/G edge or B thin-stroke flag) is active and the cell is
-    // reasonably confident. Flat regions keep the cell vector and do not run the search.
+    // T3c targets the failure case: one-pixel strokes (B) and low-confidence edges. Broad confident edges keep the
+    // cell vector, because the 3x3 search on every zoom/rotation edge was 2-3x over the cost budget.
     const float4 edge = edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0));
-    const bool onEdge = max(max(edge.r, edge.g), edge.b) > 0.5;
+    const bool thin = edge.b > 0.5;
+    const bool uncertain = (edge.r > 0.5 || edge.g > 0.5) && confidence < 0.5;
+    const bool onEdge = thin || uncertain;
     bool refined = false;
     if (onEdge && confidence > 0.35)
         v = RefineMotion(p, v, refined);
@@ -138,7 +133,7 @@ float4 main(AaVsOut i) : SV_Target
 
     // How far the reprojected colour is from what this frame can contain. A large miss means the cell motion does not
     // describe this pixel (thin feature, occlusion, HUD); drop the history instead of smearing it.
-    const float3 clamped = ClampToNeighbourhood(history, p);
+    const float3 clamped = ClampToNeighbourhood(history, current, p);
     const float3 outside = abs(history - clamped);
     const float mismatch = max(outside.r, max(outside.g, outside.b));
     // A second, stricter guard for thin features: a one-texel stem or railing carries little of its colour in a 3x3

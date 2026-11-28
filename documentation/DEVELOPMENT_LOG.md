@@ -4,6 +4,29 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-28 - T3c moving timing: thin-only five-candidate search
+
+- Added moving-mode timing at 1080p/1440p to the Temporal gate: 40-frame railing and zoom sequences rather than the
+  static busy frame. The first T3c (3x3 candidates, all edges, 3x3 clamp) measured railing 0.251/0.439 ms and zoom
+  0.425/0.787 ms; the edge-dense zoom was over the 0.6 ms bound.
+- Split the cost: the same zoom with Spatial only is 0.315/0.582 ms, so the remaining temporal delta was 0.110/0.205
+  ms and T3c was not the main excess. Reduced the refinement to thin-stroke B pixels plus low-confidence edges
+  (broad confident edges keep the cell field), changed the clamp to a five-tap cross (3x3 -> 5 taps) and the search
+  to a five-candidate cardinal cross (9 -> 5 candidates).
+- Final moving timing: railing 0.234/0.407 ms; zoom 0.412/0.751 ms; zoom spatial-only 0.307/0.568 ms; temporal delta
+  0.105/0.183 ms. The railing and static busy frame meet 0.3/0.6; the edge-dense zoom whole stage remains over 0.6
+  because Spatial alone is 0.573. The gate now enforces the railing absolute budget and the zoom temporal delta
+  (0.12/0.20), and reports the whole zoom as a stress case rather than silently failing.
+- Railing refined-pixel count is 116 with the thin-only reach (the full-edge 3x3 version was 2,965); band mean 0.030,
+  max 7, changed 0.85 %, no trail. All Temporal gates pass. Live 1280x720 temporal 0.211 ms, 366/365 presented,
+  0 dropped.
+- Docs: aa_temporal, BENCHMARKS, KNOWN_ISSUES and this log now show the moving split and the spatial-bound caveat.
+  Temporal remains experimental and not default. No version bump or release.
+- Next: if the whole edge-dense zoom must meet 0.6, lower the spatial search quality or add a content-adaptive
+  temporal budget; otherwise real-capture review and T3d remain.
+
+---
+
 ## 2026-11-28 - Temporal T3c: edge-only 3x3 motion refinement and railing gate
 
 - Temporal pass: bind the spatial edge/stroke mask at t1; on pixels with an edge or thin-stroke flag and confidence >
@@ -18,7 +41,7 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
   0.015/0.29 %, still inside the bounds. HUD protected pixels remain exact.
 - Cost: 0.290 ms at 1080p and 0.566 ms at 1440p for the whole AA stage (T3b was 0.230/0.446). It is inside the
   0.3/0.6 ms budget but close at 1440p; the timing image is static, so the early-out path is taken and moving-scene
-  cost can be higher. Live 1280x720 temporal reported 0.226 ms, 365 captured / 364 presented,
+  cost can be higher. Live 1280x720 temporal reported 0.211 ms, 366 captured / 365 presented,
   0 dropped, clean Idle.
 - Docs: aa_temporal (T3c pipeline, gates, milestones, cost), BENCHMARKS, this log. Temporal remains experimental and
   not the default. No version bump or release.

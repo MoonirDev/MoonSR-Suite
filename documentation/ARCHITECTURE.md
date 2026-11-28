@@ -203,7 +203,7 @@ Anti-aliasing is a three-pass pattern-based morphological filter (MLAA family), 
 descriptions (no third-party shader code). It works at the resolution it receives; the default position is output
 resolution. **Spatial** is the default; **Directional** is a roofline-safe one-texel 45-degree corner gate; **Temporal**
 is an experimental T3a/T3b/T3c scaffold that accumulates motion-compensated history on real frames, refines the cell
-vector with an edge-only 3x3 search, and falls back to Spatial on generated frames or when no local field exists
+vector with a thin/low-confidence five-candidate search, and falls back to Spatial on generated frames or when no local field exists
 (`aa_temporal.md`).
 
 1. **Edge mask** (`aa_edge_ps.hlsl`, RGBA8): a relative luma threshold (10 % of the local maximum) with an absolute

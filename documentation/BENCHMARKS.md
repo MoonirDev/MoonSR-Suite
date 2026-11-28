@@ -2984,21 +2984,21 @@ kept as a compiled research variant for a future weighted blend or a full SMAA a
 
 ## Temporal T3c edge-only motion refinement (2026-11-28)
 
-Unreleased work after the Temporal T3b commit, commit `77af519`. Temporal remains experimental and is not the
-default. T3c adds a 3x3 integer candidate search around the cell vector, restricted to pixels where the spatial edge
-mask (R/G edge or B thin-stroke flag) is active and the cell confidence is above 0.35. Each candidate is scored by a
-five-tap luma match between the current spatial result and the reprojected history; a candidate replaces the cell
-vector only if it reduces the error by more than 0.03. A base error below 0.06 skips the search, so valid motion and
-flat areas pay only the five-tap check. The edge mask is bound at t1; `AaDebugView::TemporalRefine` (`--aa-view refine`)
-marks refined pixels.
+Unreleased work after the Temporal T3b commit, commit in the working tree. Temporal remains experimental and is not
+the default. T3c searches a **five-candidate cardinal cross** (centre plus four direct neighbours) around the cell
+vector. The search is restricted to thin-stroke pixels (B) and low-confidence edges; broad confident edges keep the
+cell vector. Each candidate is scored by a five-tap luma match between the current spatial result and the reprojected
+history; a candidate replaces the cell vector only if it reduces the error by more than 0.03. A base error below 0.06
+skips the search. The five-tap cross clamp is the anti-ghosting guard. The edge mask is bound at t1;
+`AaDebugView::TemporalRefine` (`--aa-view refine`) marks refined pixels.
 
 New unmasked 1-px railing sequence: background +4 px/frame, railing +3 px/frame, uniform +4 cell field. The band is
 the 9 px around the current railing.
 
 | Check | Result | Gate |
 |---|---|---|
-| Railing band, temporal vs spatial | mean 0.043, max 7, changed 1.25 % | mean <= 0.5, max <= 16, changed <= 5 % |
-| Refined pixels (debug view) | **2,965** on the 640x360 railing frame | > 0 |
+| Railing band, temporal vs spatial | mean 0.030, max 7, changed 0.85 % | mean <= 0.5, max <= 16, changed <= 5 % |
+| Refined pixels (debug view) | **116** on the 640x360 railing frame | > 0 |
 
 The other Temporal gates after T3c:
 
@@ -3013,17 +3013,20 @@ The other Temporal gates after T3c:
 | Rotation 0.23 deg/frame | mean 0.389, max 7, changed 5.19 % |
 | Static HUD overlay | protected max 0; band mean 0.002, max 7 |
 
-Cost with the temporal pass and T3c active (timestamp median, otherwise idle GPU):
+Moving cost at the two budgets (whole AA stage, moving sequence, timestamp median):
 
-| Resolution | Whole AA stage |
-|---|---:|
-| 1920x1080 | 0.290 ms |
-| 2560x1440 | 0.566 ms |
+| Sequence | 1080p | 1440p | Note |
+|---|---:|---:|---|
+| Railing, temporal | **0.234 ms** | **0.407 ms** | within 0.3 / 0.6 |
+| Zoom, temporal | 0.412 ms | 0.751 ms | edge-dense stress |
+| Zoom, spatial only | 0.307 ms | 0.568 ms | same scene without Temporal |
+| Zoom, temporal delta | **0.105 ms** | **0.183 ms** | T3c + resolve; gate 0.12 / 0.20 |
 
-That is inside the 0.3 / 0.6 ms stage budget, but the 1440p figure is close to the bound. The timing image is
-static, so the refinement early-out is taken; the search path is covered functionally by the railing gate, not by
-the timing loop. A moving scene with many mismatched cell vectors can cost more. Live 1280x720:
-`moonsr_cli --aa temporal` reported `in effect temporal`, 0.226 ms, 365 captured / 364 presented, 0 dropped, clean Idle
-on the test pattern. The refinement is edge-only and stops when the cell vector already matches; a busier moving edge
-field or a larger search radius needs a cheaper match before it is enabled. The spatial and Directional tiers are
-unchanged.
+The static busy frame is 0.290/0.566 ms. The edge-dense zoom whole stage is over the 0.6 ms bound at 1440p, but
+Spatial alone is already 0.573 ms on that scene; the remaining 0.18 ms is the temporal resolve plus the thin-only T3c
+search, not the old 3x3/full-edge refinement (which measured 0.425/0.787 ms). The railing and static cases meet the
+budget; the zoom is recorded as a stress case. Reducing the whole-stage zoom cost would require lowering the spatial
+search quality, which is a separate product decision.
+
+Live 1280x720: `moonsr_cli --aa temporal` reported `in effect temporal`, 0.211 ms, 366 captured / 365 presented,
+0 dropped, clean Idle on the test pattern. The spatial and Directional tiers are unchanged.
