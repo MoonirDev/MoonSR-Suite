@@ -268,15 +268,21 @@ Still open:
   max 0, and the unmasked railing band mean 0.030/max 7 with **116 refined pixels**. Static cost is 0.290 ms at 1080p
   and 0.566 ms at 1440p; moving railing is 0.234/0.407 ms. Live 1280x720 reported 0.211 ms, 366 captured / 365
   presented, 0 dropped. See BENCHMARKS.md and `documentation/research/aa_temporal.md`.
+- T3d generated-frame policy: a generated frame passes a non-null `AaMotionInput` with `realFrame=false`; the pass
+  returns the spatial result, leaves the real history untouched and does not increment the frame count. The gate
+  real → generated → real vs real → real → real measures final max 0, generated spatial max 0 and history 2 → 3. The
+  per-phase vector contract is deferred.
 - Temporal limits: the frame generator's field is 8 px cells. T3c's five-candidate search corrects a one-texel
   cell-vector miss on thin strokes and low-confidence edges, but cannot follow a one-pixel feature with a larger
   relative motion. On the edge-dense moving zoom the whole stage is 0.412/0.751 ms: Spatial alone is 0.307/0.568 ms,
   so the 1440p whole-stage figure is spatial-bound and over the 0.6 ms bound; the temporal delta is 0.105/0.183 ms.
-  The railing and static cases meet 0.3/0.6. Bringing the whole zoom under the bound would require lowering the spatial
-  search quality, a separate product decision. A local generator on the AA GPU is required: a remote generator, frame
-  generation on another GPU, or AA on another GPU falls back to Spatial with a reason. Real-capture review is still
-  open; the static suite marks Temporal ineligible because it has no motion field. T3a/T3b/T3c are not the default and
-  are not a DLAA-class claim.
+  Performance Temporal is 0.375/0.714 ms and still over 0.6, and Spatial alone exceeds the 0.3 ms 1080p bound on this
+  scene. **No automatic quality drop** (D12); the railing and static cases meet 0.3/0.6, the zoom is a reported stress
+  case, and the user can disable Temporal or accept the cost. A content-adaptive quality switch needs an owner
+  decision. A local generator on the AA GPU is required: a remote generator, frame generation on another GPU, or AA on
+  another GPU falls back to Spatial with a reason. Real-capture review is still open; the static suite marks Temporal
+  ineligible because it has no motion field. T3a/T3b/T3c and the T3d fallback are not the default and are not a
+  DLAA-class claim.
 - Real-game material exists: 120-frame recordings of Helldivers 2 (game AA off, TAA, DLAA, two MoonSR AA runs) and
   Black Mesa (game AA off, two MoonSR AA runs), measured in BENCHMARKS.md. Two games, no ground truth, and the runs are
   not the same camera pose, so there is no objective quality score and no head-to-head against the game's TAA.

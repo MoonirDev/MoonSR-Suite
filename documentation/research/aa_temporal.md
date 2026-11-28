@@ -1,10 +1,11 @@
 # Temporal anti-aliasing: motion, history and resolve
 
-Status: **T3a implementation scaffold** (2026-11-27). Temporal is selectable as an experimental mode. It accumulates
-motion-compensated history on real frames, keeps the spatial result on generated frames, and falls back to Spatial with
-a reason when no local motion field is available. It is **not** the default and is not claimed to be DLAA-class. This
-note defines the contract, the pipeline, the T3a measurements and the remaining T3b-T3d work. It complements
-`anti_aliasing.md` (spatial/Directional) and `aa_benchmark.md` (automated evaluation).
+Status: **T3a/T3b/T3c/T3d** (2026-11-28). Temporal is selectable as an experimental mode. It accumulates
+motion-compensated history on real frames, refines thin/low-confidence edges with a five-candidate search, and uses
+the explicit spatial fallback on generated frames (keeping the last real history) or when no local motion field is
+available. It is **not** the default and is not claimed to be DLAA-class. This note defines the contract, the pipeline,
+the measurements and the remaining real-capture/product work. It complements `anti_aliasing.md`
+(spatial/Directional) and `aa_benchmark.md` (automated evaluation).
 
 Author role: graphics engineer. Repository state: unreleased work after MoonSR 1.2.0.
 
@@ -94,7 +95,9 @@ struct AaMotionInput {
     ID3D11ShaderResourceView* stats = nullptr;      // Buffer<uint>, element sceneCutIndex is non-zero on a cut
     uint32_t sceneCutIndex = 0;
     bool sceneCut = false;                    // CPU fallback when the GPU stats buffer is unavailable
-    bool realFrame = true;                    // generated frames must not update history in T3a
+    // false = generated: spatial result, no history update. Pass non-null; nullptr means missing motion on a real
+    // frame and invalidates history.
+    bool realFrame = true;
 };
 ```
 
@@ -120,8 +123,13 @@ reviewed visually. The temporal stage changes the A/B compare: the left side rem
 is the accumulated output.
 
 Generated frames are the difficult case. The frame generator's field describes the real pair, not the displayed
-generated phases. T3a runs temporal only on real frames; generated frames use the spatial output and the history is
-not updated from them. A later tier can carry a per-phase field.
+generated phases. **T3d decision: explicit spatial fallback.** A generated frame passes a non-null `AaMotionInput` with
+`realFrame=false`; Temporal writes the spatial result, leaves the last real history untouched, and does not increment
+the accumulated-frame count. `nullptr` is reserved for a real frame with a missing field, which invalidates history; a
+generated frame must not use it. The engine already sets `realFrame = p.real`. The T3d gate plays real → real →
+generated → real and compares the final real result with a real → real → real reference: the outputs must match
+exactly, the generated frame must match the Spatial pass, and the history count must stay 2 on the generated frame and
+become 3 on the next real frame. A per-phase field is deferred until the generator exposes a phase vector contract.
 
 ## 6. Cost budget
 
@@ -162,6 +170,7 @@ rounding; the exact-pan, mismatch and HUD rows are exact.
 | 4 px motion with zero vectors (ghost guard) | mean 0.015, max 7, changed 0.29 % | mean <= 0.5, max <= 8, changed <= 1 % |
 | Scene cut | max 0 (spatial result) | max <= 1 |
 | Generated frame | max 0 (spatial result) | max <= 1 |
+| Generated policy: real → generated → real | final real max 0; history 2 → 3; generated spatial max 0 | exact reference + history preserved |
 | No motion | max 0, `modeInEffect = Spatial`, reason set, history 0 | exact spatial + reason |
 | Stop/start: pan, 4-frame hold, resume | mean 0.000, max 0 | mean <= 0.5, max <= 8, changed <= 1 % |
 | Rigid zoom 0.5 %/frame, 8 frames | mean 0.307, max 7, changed 4.40 % | mean <= 2.5, max <= 40, changed <= 8 % |
@@ -190,11 +199,15 @@ Moving cost at the two budgets (whole AA stage, moving sequence, timestamp media
 | Zoom, temporal | 0.412 ms | 0.751 ms | edge-dense stress |
 | Zoom, spatial only | 0.307 ms | 0.568 ms | same scene without Temporal |
 | Zoom, temporal delta | **0.105 ms** | **0.183 ms** | T3c + resolve; gate 0.12 / 0.20 |
+| Zoom, temporal Performance | 0.375 ms | 0.714 ms | still over 0.6 |
 
-The edge-dense zoom whole stage is over the 0.6 ms bound at 1440p, but Spatial alone is already 0.573 ms on that scene;
+The edge-dense zoom whole stage is over the 0.6 ms bound at 1440p, but Spatial alone is already 0.568 ms on that scene;
 the remaining 0.18 ms is the temporal resolve and the thin-only T3c search, not the old 3x3/full-edge refinement. The
-railing and the static busy frame meet the budget; the zoom is recorded as a stress case. Reducing the whole-stage zoom
-cost would require lowering the spatial search quality, which is a separate product decision.
+railing and the static busy frame meet the budget; the zoom is recorded as a stress case. Performance quality lowers the
+zoom to 0.714 ms and still does not meet 0.6, and even Spatial exceeds the 0.3 ms 1080p bound on this scene. **Quality
+decision: no automatic quality drop** (consistent with D12). Temporal stays at the user-selected quality; the edge-dense
+stress is reported, and the user can disable Temporal or accept the cost. A content-adaptive quality switch would need
+the owner's product decision.
 
 ## 8. Milestones
 
@@ -209,10 +222,12 @@ cost would require lowering the spatial search quality, which is a separate prod
   with 116 refined pixels and no trail. Moving railing 0.234/0.407 ms; edge-dense zoom 0.412/0.751 ms with a
   0.105/0.183 ms temporal delta over Spatial. The whole zoom stage is spatial-bound; the static and railing cases meet
   the budget. A larger search or a busier edge field needs a cheaper match before it is enabled.
-- **T3d (product):** per-phase generated-frame policy, owner A/B review, go/no-go for default. T3a/T3b/T3c are not
-  default.
+- **T3d (generated policy): done for the explicit spatial fallback; product review open.** Generated frames pass
+  `realFrame=false`, return the spatial result, leave the real history untouched and do not increment the history
+  count. The real → generated → real gate matches the skipped-generated reference exactly. A per-phase vector contract
+  is deferred, as are owner A/B review and the default go/no-go.
 
-T3a/T3b/T3c are shipped as an experimental mode only. It is not the default and the UI note says so.
+T3a/T3b/T3c and the T3d spatial fallback are experimental. Temporal is not the default and the UI note says so.
 
 ## 9. Risks
 
@@ -239,8 +254,16 @@ T3a/T3b/T3c are shipped as an experimental mode only. It is not the default and 
 - Engine wiring in `src/engine/engine.cpp`: the generator is kept alive as a local motion source when Temporal is
   selected, `MotionField()` is passed only for real frames on the main device with a valid field, and generated
   frames keep history. Cross-GPU and remote-generator cases fall back.
+- T3d generated-frame policy: a generated frame passes a non-null `AaMotionInput` with `realFrame=false`; the pass
+  returns the spatial result, leaves the last real history untouched and does not increment `historyFrames`. The gate
+  plays real → real → generated → real, compares the final real output with a real → real → real reference (max 0),
+  checks the generated frame against Spatial (max 0) and checks history 2 → 3. The per-phase field contract is
+  deferred.
 - UI: Temporal is selectable as **Temporal (experimental)** with a note explaining the real-frame and fallback rules;
   the Home summary shows "Temporal (spatial fallback)" when the pass is not accumulating.
+- Budget decision: no automatic quality drop. The railing and static busy frame meet 0.3/0.6; the edge-dense zoom is
+  spatial-bound (Spatial 0.307/0.568) and is reported as a stress case. Performance Temporal is 0.375/0.714, still over
+  0.6; the user can disable Temporal or accept the cost. A content-adaptive quality switch is a product decision.
 - Tests: `moonsr_bench --aa --aa-mode temporal` runs the moving gates above, including rigid zoom/rotation, stop/start,
   the static overlay and the unmasked railing; the railing debug count proves the refinement. The static suite marks
   Temporal ineligible. Live `moonsr_cli --aa temporal` reported

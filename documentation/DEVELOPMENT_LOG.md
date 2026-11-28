@@ -4,6 +4,26 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-28 - Temporal T3d generated-frame fallback and budget decision
+
+- Contract: a generated frame passes a non-null `AaMotionInput` with `realFrame=false`. Temporal returns the spatial
+  result, leaves the last real history untouched and does not increment `historyFrames`. `nullptr` remains the
+  real-frame-missing-motion case that invalidates history. The engine already sets `realFrame = p.real`; the header
+  comment and aa_temporal.md now state the rule explicitly.
+- Gate: real → real → generated → real against a real → real → real reference. Final real max **0**, generated frame
+  vs Spatial max **0**, history count **2 → 3**. This proves the generated frame cannot pollute the next real frame's
+  history.
+- Budget decision: the moving table now includes Performance quality. The edge-dense zoom is 0.412/0.751 ms at
+  Balanced and 0.375/0.714 ms at Performance; Spatial alone is 0.307/0.568. Even Performance does not meet 0.6, and
+  Spatial exceeds 0.3 at 1080. Decision: **no automatic quality drop** (D12). The railing and static cases meet
+  0.3/0.6, the zoom is reported as a stress case, and the user can disable Temporal or accept the cost. A
+  content-adaptive switch needs an owner decision.
+- Docs: aa_temporal T3d contract/milestone, BENCHMARKS T3d section, KNOWN_ISSUES, this log. Temporal remains
+  experimental and not default. No version bump or release.
+- Next: real-capture review, per-phase motion contract if the frame generator exposes one, and owner go/no-go.
+
+---
+
 ## 2026-11-28 - T3c moving timing: thin-only five-candidate search
 
 - Added moving-mode timing at 1080p/1440p to the Temporal gate: 40-frame railing and zoom sequences rather than the

@@ -61,7 +61,7 @@ Status: Phase 2 (functional foundation). Sections marked *planned* describe agre
 | app | `src/app` | — | ui-engineer | Phase 2 |
 | framegen | `src/framegen` | `frame_generator.h` | frame-generation-engineer | iteration 1 |
 | relief | `src/relief` | `relief_pass.h` | upscaling-engineer | experimental |
-| aa | `src/aa` | `aa_pass.h` | upscaling-engineer (algorithms), shader-engineer (HLSL) | experimental (spatial, Directional, Temporal T3a/T3b/T3c) |
+| aa | `src/aa` | `aa_pass.h` | upscaling-engineer (algorithms), shader-engineer (HLSL) | experimental (spatial, Directional, Temporal T3a/T3b/T3c/T3d) |
 | pacing | `src/pacing` | *planned* | gpu-rendering-engineer | Phase 4-5 |
 | addon | `src/addon`, `sdk/` | *planned* C ABI | addon-developer | Phase 6 |
 | profiles / config | `src/config` | *planned* | ui-engineer | Phase 2-3 |
@@ -202,9 +202,9 @@ the default, so a settings file written by 1.1.x (three stages) still loads and 
 Anti-aliasing is a three-pass pattern-based morphological filter (MLAA family), written clean-room from the published
 descriptions (no third-party shader code). It works at the resolution it receives; the default position is output
 resolution. **Spatial** is the default; **Directional** is a roofline-safe one-texel 45-degree corner gate; **Temporal**
-is an experimental T3a/T3b/T3c scaffold that accumulates motion-compensated history on real frames, refines the cell
-vector with a thin/low-confidence five-candidate search, and falls back to Spatial on generated frames or when no local field exists
-(`aa_temporal.md`).
+is an experimental T3a/T3b/T3c/T3d scaffold that accumulates motion-compensated history on real frames, refines the
+cell vector with a thin/low-confidence five-candidate search, and uses the explicit spatial fallback on generated frames
+(keeping the last real history) or when no local field exists (`aa_temporal.md`).
 
 1. **Edge mask** (`aa_edge_ps.hlsl`, RGBA8): a relative luma threshold (10 % of the local maximum) with an absolute
    floor (3 %) for dark scenes, then local-contrast adaptation (the step must be at least half the strongest delta in

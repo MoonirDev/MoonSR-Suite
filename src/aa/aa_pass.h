@@ -67,7 +67,10 @@ struct AaMotionInput {
     ID3D11ShaderResourceView* stats = nullptr;      // Buffer<uint>, element sceneCutIndex is non-zero on a cut
     uint32_t sceneCutIndex = 0;
     bool sceneCut = false;                    // CPU fallback when the GPU stats buffer is unavailable
-    bool realFrame = true;                    // generated frames must not update the history in T3a
+    // false = generated frame: the pass returns the spatial result and does not update history. A generated frame
+    // must pass a non-null motion input with realFrame=false; nullptr means a real frame with missing motion and
+    // invalidates history. See the T3d policy in documentation/research/aa_temporal.md.
+    bool realFrame = true;
 };
 
 struct AaStats {                 // read with a lag; never stalls the CPU

@@ -987,6 +987,52 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
            railMean, railMax, railChanged, refined, railOk ? "pass" : "FAIL");
     if (!railOk) ++failures;
 
+    // 11. T3d generated-frame policy: a generated frame must return the spatial result and must not update history.
+    // Compare a real -> real -> real reference against real -> real -> generated -> real. If the generated frame
+    // polluted the history, the final real output would differ from the reference.
+    {
+        Harness ref, withGen, spatialGen;
+        if (!ref.Init(dev, W, H, temporal, err) || !withGen.Init(dev, W, H, temporal, err) ||
+            !spatialGen.Init(dev, W, H, spatial, err)) {
+            printf("error: T3d harness: %s\n", err.c_str());
+            ++failures;
+        } else {
+            auto applyReal = [&](Harness& h, uint32_t offset) {
+                h.Upload(CropPan(base, offset, W, H));
+                h.UploadMotion(4, 0, false);
+                AaMotionInput m = h.MotionInput(true, false);
+                return h.Apply(&m);
+            };
+            const uint32_t a = 16, b = 20, c = 24, generated = 48;
+            Image refOut, testOut, generatedOut, spatialGenerated;
+            bool ok = applyReal(ref, a) && applyReal(ref, b) && applyReal(ref, c) && ref.Read(refOut);
+            ok = ok && applyReal(withGen, a) && applyReal(withGen, b);
+            if (ok) {
+                withGen.Upload(CropPan(base, generated, W, H));
+                withGen.UploadMotion(4, 0, false);
+                AaMotionInput g = withGen.MotionInput(false, false);
+                ok = withGen.Apply(&g) && withGen.Read(generatedOut);
+            }
+            const uint32_t afterGenerated = withGen.pass->Stats().historyFrames;
+            ok = ok && applyReal(withGen, c) && withGen.Read(testOut);
+            const uint32_t afterReal = withGen.pass->Stats().historyFrames;
+            spatialGen.Upload(CropPan(base, generated, W, H));
+            ok = ok && spatialGen.Apply() && spatialGen.Read(spatialGenerated);
+            if (ok) {
+                const int realDiff = MaxDifference(refOut, testOut);
+                const int generatedDiff = MaxDifference(generatedOut, spatialGenerated);
+                const bool policyOk = realDiff <= 1 && generatedDiff <= 1 && afterGenerated == 2 && afterReal == 3;
+                printf("  %-24s real-after-generated max %3d  history %u -> %u  generated spatial max %3d  %s\n",
+                       "generated policy", realDiff, afterGenerated, afterReal, generatedDiff,
+                       policyOk ? "pass" : "FAIL");
+                if (!policyOk) ++failures;
+            } else {
+                printf("error: generated policy Apply/read failed\n");
+                ++failures;
+            }
+        }
+    }
+
     // Moving-mode timing at the two budget resolutions. The static timing loop elsewhere takes the refinement
     // early-out; this loop runs the actual railing and zoom fields so the 3x3 search is exercised where it matters.
     auto measureMoving = [&](uint32_t MW, uint32_t MH, bool railing, const AaSettings& settings, double& outMs) {
@@ -1027,12 +1073,17 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     };
     double rail1080 = 0.0, rail1440 = 0.0, zoom1080 = 0.0, zoom1440 = 0.0;
     double zoomSpatial1080 = 0.0, zoomSpatial1440 = 0.0;
+    double zoomPerf1080 = 0.0, zoomPerf1440 = 0.0;
+    AaSettings temporalPerf = temporal;
+    temporalPerf.quality = AaQuality::Performance;
     const bool movingOk = measureMoving(1920, 1080, true, temporal, rail1080) &&
                           measureMoving(2560, 1440, true, temporal, rail1440) &&
                           measureMoving(1920, 1080, false, temporal, zoom1080) &&
                           measureMoving(2560, 1440, false, temporal, zoom1440) &&
                           measureMoving(1920, 1080, false, spatial, zoomSpatial1080) &&
-                          measureMoving(2560, 1440, false, spatial, zoomSpatial1440);
+                          measureMoving(2560, 1440, false, spatial, zoomSpatial1440) &&
+                          measureMoving(1920, 1080, false, temporalPerf, zoomPerf1080) &&
+                          measureMoving(2560, 1440, false, temporalPerf, zoomPerf1440);
     if (movingOk) {
         const double delta1080 = zoom1080 - zoomSpatial1080;
         const double delta1440 = zoom1440 - zoomSpatial1440;
@@ -1043,6 +1094,7 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
         printf("  moving zoom spatial    1080p %6.3f ms  1440p %6.3f ms\n", zoomSpatial1080, zoomSpatial1440);
         printf("  moving zoom delta      1080p %6.3f ms  1440p %6.3f ms  %s\n", delta1080, delta1440,
                deltaOk ? "pass" : "FAIL");
+        printf("  moving zoom perf       1080p %6.3f ms  1440p %6.3f ms\n", zoomPerf1080, zoomPerf1440);
         if (rail1080 > 0.3 || rail1440 > 0.6 || !deltaOk) ++failures;
     } else {
         ++failures;

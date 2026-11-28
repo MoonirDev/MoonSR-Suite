@@ -3030,3 +3030,38 @@ search quality, which is a separate product decision.
 
 Live 1280x720: `moonsr_cli --aa temporal` reported `in effect temporal`, 0.211 ms, 366 captured / 365 presented,
 0 dropped, clean Idle on the test pattern. The spatial and Directional tiers are unchanged.
+
+## Temporal T3d generated-frame policy and budget decision (2026-11-28)
+
+Unreleased work after the T3c moving-cost commit, commit in the working tree. Temporal remains experimental and is not
+the default. T3d chooses the **explicit spatial fallback** for generated frames rather than a per-phase vector:
+
+- a generated frame passes a non-null `AaMotionInput` with `realFrame=false`;
+- the pass returns the spatial result, leaves the last real history untouched, and does not increment the
+  accumulated-frame count;
+- `nullptr` means a real frame with a missing field and invalidates history; it is not a generated-frame signal.
+
+Gate: real ? real ? generated ? real compared with a real ? real ? real reference, same events and field.
+
+| Check | Result | Gate |
+|---|---|---|
+| Final real after a generated frame vs skipped-generated reference | max **0** | max <= 1 |
+| History count after the generated frame / after the next real frame | **2 / 3** | 2 / 3 |
+| Generated frame vs Spatial output | max **0** | max <= 1 |
+
+The edge-dense moving zoom budget decision (same runs as the T3c section):
+
+| Setting | 1080p | 1440p |
+|---|---:|---:|
+| Railing, Temporal Balanced | 0.234 ms | 0.407 ms |
+| Static busy, Temporal Balanced | 0.290 ms | 0.566 ms |
+| Zoom, Spatial Balanced | 0.307 ms | 0.568 ms |
+| Zoom, Temporal Balanced | 0.412 ms | 0.751 ms |
+| Zoom, Temporal Performance | 0.375 ms | 0.714 ms |
+| Zoom, Temporal delta (Balanced) | 0.105 ms | 0.183 ms |
+
+The edge-dense zoom is spatial-bound: Spatial alone is 0.568 ms at 1440p and exceeds the 0.3 ms bound at 1080p. Even
+Performance Temporal is 0.714 ms at 1440p. **Decision: no automatic quality drop** (consistent with D12). Temporal stays
+at the user-selected quality, the railing and static cases meet 0.3/0.6, the zoom is reported as a stress case, and the
+user can disable Temporal or accept the cost. A content-adaptive quality switch would need an owner decision. The
+spatial and Directional tiers are unchanged.
