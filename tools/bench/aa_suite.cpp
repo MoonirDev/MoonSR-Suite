@@ -266,6 +266,12 @@ Scene MakeScene(std::string name, Kind kind, const Image& hi, uint32_t w, uint32
     } else if (kind == Kind::Color) {
         s.cropX = w / 2 - 100;
         s.cropY = h / 2 - 100;
+    } else if (kind == Kind::Roofline) {
+        // GenRooflineHi puts the band at h * 0.18 + x * 0.08; the default centre crop is below it.
+        s.cropX = w / 3;
+        s.cropY = h / 5;
+        s.cropW = w / 3;
+        s.cropH = h / 9;
     }
     return s;
 }
