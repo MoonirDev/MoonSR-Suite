@@ -2953,7 +2953,7 @@ eligible candidate; the product default remains Spatial at 70 % until the owner 
 
 ## Directional SMAA area-lookup comparison (2026-11-28)
 
-Unreleased research after the one-texel Directional commit, commit in the working tree. The SMAA-style orthogonal
+Unreleased research after the one-texel Directional commit, commit `8ca6255`. The SMAA-style orthogonal
 area lookup is implemented in `aa_weights_ps.hlsl` behind `AA_SMAA_AREA=1` and compiled as
 `g_ps_aa_weights_directional_smaa`; the shipping Directional variant keeps `AA_SMAA_AREA=0` and the one-texel gate.
 
