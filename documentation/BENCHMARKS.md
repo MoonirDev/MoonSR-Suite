@@ -2984,7 +2984,7 @@ kept as a compiled research variant for a future weighted blend or a full SMAA a
 
 ## Temporal T3c edge-only motion refinement (2026-11-28)
 
-Unreleased work after the Temporal T3b commit, commit in the working tree. Temporal remains experimental and is not the
+Unreleased work after the Temporal T3b commit, commit `77af519`. Temporal remains experimental and is not the
 default. T3c adds a 3x3 integer candidate search around the cell vector, restricted to pixels where the spatial edge
 mask (R/G edge or B thin-stroke flag) is active and the cell confidence is above 0.35. Each candidate is scored by a
 five-tap luma match between the current spatial result and the reprojected history; a candidate replaces the cell
