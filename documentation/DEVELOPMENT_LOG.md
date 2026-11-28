@@ -4,6 +4,25 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-28 - Temporal T3b: zoom, rotation, stop/start, static overlay, sampler fix
+
+- Added four moving checks to `moonsr_bench --aa --aa-mode temporal` at 640x360: rigid zoom 0.5 %/frame, rigid
+  rotation 0.23 deg/frame, a pan / 4-frame hold / resume sequence, and a static 1-px rule + glyph overlay over a
+  4 px pan. The transform fields are exact per-cell vectors; the overlay uses a full-resolution R8 mask.
+- Results: stop/start mean 0.000/max 0; zoom mean 0.292/max 7/changed 4.13 % (>2/255); rotation mean 0.367/max 7/
+  changed 4.88 % (>2/255); overlay protected max 0, 4 px band mean 0.000/max 7. The static overlay is exact.
+- Found and fixed a real pass bug: the temporal shader sampled history and the HUD mask with no pixel sampler bound.
+  `SetDrawState` now binds the linear sampler at s0; a point sampler at s1 is used for the one-pixel HUD mask so it is
+  not diluted. Also corrected the synthetic mask to 0/255 (R8_UNORM), which is what the 0.5 shader threshold expects.
+- Cost with the temporal pass active: 0.230 ms at 1080p, 0.446 ms at 1440p. Spatial and Directional fast checks
+  unchanged (edge_45 0.348 / 0.652, text 0.00 %, texture 1.000); both self-tests 0 failures. Static suite still marks
+  Temporal ineligible.
+- Documentation: aa_temporal (T3b table, milestones), anti_aliasing (D18/D21, Temporal section), BENCHMARKS,
+  KNOWN_ISSUES. T3a/T3b remain experimental, not the default. No version bump or release.
+- Next: T3c edge-only per-pixel motion refinement and an unmasked moving 1-px railing plus real-capture owner review.
+
+---
+
 ## 2026-11-27 - Temporal AA T3a: motion input, history, engine wiring, moving gates
 
 - Contract: added `AaMotionInput` (flow, cells, cellSizePx, frameSize, stageScale, staticMask, scene-cut stats/index,

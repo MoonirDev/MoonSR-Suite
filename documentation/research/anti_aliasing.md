@@ -765,10 +765,11 @@ or near-vertical) staircases whose run exceeds 12 texels.
   not change the blend weight, so a review that compares presets on a 45-degree edge will see no difference. The bench
   measures 60 % and 70 % as a statistical tie; 70 % was chosen for more staircase reduction, 60 % remains the
   ground-truth top.
-- **D18: Temporal starts as an experimental T3a scaffold; it is not the default.** The frame generator's field is
+- **D18: Temporal starts as an experimental T3a/T3b scaffold; it is not the default.** The frame generator's field is
   8-pixel cells, so the first tier uses a conservative 3x3 clamp plus a centre-mismatch guard, runs real frames only,
-  and falls back to Spatial on generated frames, missing fields and other GPUs. A per-pixel refinement and moving
-  thin-feature/HUD sequences are still required before any default or DLAA claim.
+  and falls back to Spatial on generated frames, missing fields and other GPUs. Pan, zoom, rotation, stop/start and a
+  static HUD overlay are covered; an unmasked thin feature, per-pixel refinement and real captures are still required
+  before any default or DLAA claim.
 
 ---
 
@@ -828,13 +829,15 @@ roofline while keeping the 45-degree result. The current corner gate is a protot
 
 ### Temporal
 
-Temporal is now a working **T3a scaffold**, selectable as experimental. `aa_temporal.md` defines the motion contract
-(the frame generator's cell field), history reprojection, 3x3 clamp plus centre guard, confidence/HUD/scene-cut rules,
-the generated-frame policy, cost budget and the moving-sequence gates. On the RTX 5060 it measures 0.228 ms at 1080p
-and 0.440 ms at 1440p for the whole stage; the moving gates pass (exact 4 px pan 0.000 mean, zero-vector mismatch
-0.013 mean / 7 max / 0.25 % changed, scene cut and generated frame max 0, no-motion fallback exact). It is **not the
-default**: the 8 px cell field still cannot follow a 1 px stem, so the guard rejects the history there, and the
-per-pixel refinement plus moving text/HUD/rotation sequences are T3b-T3c.
+Temporal is now a working **T3a/T3b scaffold**, selectable as experimental. `aa_temporal.md` defines the motion
+contract (the frame generator's cell field), history reprojection, 3x3 clamp plus centre guard, confidence/HUD/
+scene-cut rules, the generated-frame policy, cost budget and the moving gates. On the RTX 5060 it measures 0.230 ms at
+1080p and 0.446 ms at 1440p for the whole stage. The T3a gates pass (exact 4 px pan 0.000 mean, zero-vector mismatch
+0.013 mean / 7 max / 0.25 % changed, scene cut and generated frame max 0, no-motion fallback exact). T3b adds
+stop/start (max 0), rigid zoom 0.5 %/frame (mean 0.292, max 7), rotation 0.23°/frame (mean 0.367, max 7) and a static
+1-px rule/glyph overlay over a pan (protected pixels max 0; 4 px band mean 0.000, max 7). It is **not the default**:
+the 8 px cell field still cannot follow an unmasked 1 px stem, so the guard rejects the history there; real-capture
+coverage and the per-pixel refinement are T3c-T3d.
 
 ### Decisions added
 
@@ -843,9 +846,9 @@ per-pixel refinement plus moving text/HUD/rotation sequences are T3b-T3c.
 - **D20: Directional is a 45-degree corner prototype, not SMAA.** It is selectable as experimental, passes the fast
   regression, and improves the area GT at 45 degrees, but fails the 4.6-degree roofline gate. Do not default to it
   until the area lookup lands.
-- **D21: T3a is the motion-input scaffold, not a quality claim.** It wires `AaMotionInput`, history, same-GPU
-  `MotionField()`, generated/cross-GPU fallbacks and the moving ghosting/flicker gates. It stays experimental and not
-  the default until T3b-T3c cover thin features and moving text.
+- **D21: T3a/T3b are the motion-input and moving-coverage scaffold, not a quality claim.** They wire `AaMotionInput`,
+  history, same-GPU `MotionField()`, generated/cross-GPU fallbacks and the pan/zoom/rotation/stop-start/HUD gates. They
+  stay experimental and not the default until T3c covers unmasked thin features and real captures are reviewed.
 
 ## Appendix: spatial options compared for the capture-only path (2026-11-26)
 
@@ -973,7 +976,7 @@ struct AaSettings {
 | D6 | Measure sharpening interaction; do not silently change sharpness | Open (default order gives AA the scaler's sharpened output) |
 | D7 | Text protection on by default, toggle exposed | Shipped |
 | D8 | AA together with MoonSR temporal upscaling allowed and noted; no auto-off | Shipped; auto-reduce removed |
-| D9 | Temporal tier experimental | T3a scaffold; moving gates pass, not default |
+| D9 | Temporal tier experimental | T3a/T3b scaffold; pan/zoom/rotation/stop-start/HUD gates pass, not default |
 | D10 | `src/aa/` owned by upscaling-engineer (algorithms) + shader-engineer (HLSL) | Shipped |
 | D11 | Page named "Anti-aliasing"; modes labelled experimental | Shipped |
 | D12 | No automatic quality drop; show the measured time | Shipped |
@@ -982,7 +985,7 @@ struct AaSettings {
 | D15 | Text/HUD protection is a sign-based 1-texel stroke mask, dilated 1 texel | Shipped; static HUD mask deferred |
 | D16 | Default position stays after upscaling | Shipped |
 | D17 | Defaults Balanced, 70 %, protections on; Quality only lengthens the run search | Shipped |
-| D18 | Temporal T3a is experimental; per-pixel refinement, moving thin-feature/HUD tests and owner review remain | T3a implemented; T3b-T3d open |
+| D18 | Temporal T3a/T3b is experimental; unmasked thin features, per-pixel refinement and real captures remain | T3a/T3b implemented; T3c-T3d open |
 
 The open decisions are the owner's: D6 (sharpening interaction), D14 (shallow-edge falloff), D18 (Temporal default),
 and the release version bump.

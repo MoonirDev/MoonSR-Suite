@@ -39,6 +39,7 @@ Texture2D<float4> srcTex : register(t0);
 Texture2D<float4> edgeTex : register(t1);
 Texture2D<float4> weightTex : register(t2);
 SamplerState linearClamp : register(s0);
+SamplerState pointClamp : register(s1);
 
 struct AaVsOut
 {

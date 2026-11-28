@@ -2895,3 +2895,33 @@ The generator is kept alive as the motion source even with frame generation off.
 The static suite marks Temporal candidates ineligible: it has no motion field, so a Temporal candidate would silently
 measure the spatial fallback. The moving gates above are the T3a acceptance test. The spatial, Directional and 70 %
 default measurements are unchanged.
+
+## Temporal T3b moving coverage (2026-11-28)
+
+Unreleased work after the T3a commit, commit in the working tree. Hardware as above (RTX 5060, driver 621.14). The
+Temporal mode remains experimental and is not the default. Added rigid zoom/rotation, stop/start and a static
+1-px rule/glyph overlay over a pan to `moonsr_bench --aa --aa-mode temporal` (640x360).
+
+| Check | Result | Gate |
+|---|---|---|
+| Stop/start: 4 px pan, 4-frame hold, resume | mean 0.000, max 0 | mean <= 0.5, max <= 8, changed <= 1 % |
+| Rigid zoom 0.5 %/frame, 8 frames | mean 0.292, max 7, changed 4.13 % (>2/255) | mean <= 2.5, max <= 40, changed <= 8 % |
+| Rigid rotation 0.23 deg/frame, 8 frames | mean 0.367, max 7, changed 4.88 % (>2/255) | mean <= 2.5, max <= 40, changed <= 8 % |
+| Static 1-px rule + glyphs over 4 px pan | protected max 0; 4 px band mean 0.000, max 7 | protected max <= 1, mean <= 0.05; band <= 0.5 / 16 |
+
+The rigid-transform rows count a pixel as changed only beyond 2/255 because bilinear history sampling leaves one-level
+rounding; the mean and maximum include every sample. The 1-px overlay is exact: the generator mask is sampled with a
+point filter, and the protected pixels match the Spatial pass. The tests exposed two implementation details: the AA
+pass had no pixel sampler bound for the temporal history/mask, and the synthetic mask must use 0/255 rather than 0/1
+for an R8_UNORM texture. Both are fixed; the pass now binds a linear sampler at s0 and a point sampler at s1.
+
+Cost with the temporal pass active (timestamp median, otherwise idle GPU):
+
+| Resolution | Whole AA stage |
+|---|---:|
+| 1920x1080 | 0.230 ms |
+| 2560x1440 | 0.446 ms |
+
+Spatial and Directional fast checks are unchanged (edge_45 0.348 / 0.652, text 0.00 %, texture 1.000), and both
+self-tests pass. The static suite still marks Temporal ineligible. Real-capture thin features, an unmasked moving
+1-px railing and owner crops remain T3b/T3c work.

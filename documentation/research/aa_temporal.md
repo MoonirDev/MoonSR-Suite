@@ -128,23 +128,23 @@ Target on the RTX 5060 at 1080p output:
 | **Total first tier (no refinement)** | **<= 0.15 ms** |
 | **With refinement** | **<= 0.45 ms** |
 
-Measured T3a on the RTX 5060, Balanced, 0.70, synthetic busy frame, zero motion (so the temporal pass itself runs):
-**0.228 ms at 1080p and 0.440 ms at 1440p** for the whole AA stage including the statistics dispatch. That is inside the
+Measured on the RTX 5060, Balanced, 0.70, synthetic busy frame, zero motion (so the temporal pass itself runs):
+**0.230 ms at 1080p and 0.446 ms at 1440p** for the whole AA stage including the statistics dispatch. That is inside the
 0.3 / 0.6 ms stage budget. A live 1280x720 test pattern reported 0.20 ms with Temporal in effect. The first tier has
 room; the refinement must be measured before it is enabled.
 
 Memory: one history texture at the destination format and one spatial-result texture at output resolution (~16 MB
 together at 1080p BGRA8), plus the spatial intermediates. They are created on resize, not per frame.
 
-## 7. Test plan and T3a results
+## 7. Test plan and T3a/T3b results
 
 The static suite cannot score temporal quality; its Temporal candidates are marked ineligible. `moonsr_bench --aa
---aa-mode temporal` adds the first moving checks at 640x360 with a synthetic global pan (4 px per frame), a 4 px
-mismatch (content moves, vectors say zero), an unrelated frame (scene cut), a generated frame and a no-motion call.
-The gate compares the temporal output with the Spatial pass on the same frames, excluding an 8 px border where
-reprojection clamps at the image edge.
+--aa-mode temporal` runs moving checks at 640x360. The gates compare the temporal output with the Spatial pass on the
+same frames, excluding an 8 px border where reprojection clamps at the image edge. The rigid-transform and stop/start
+rows count a pixel as changed only beyond a 2/255 difference, because bilinear history sampling leaves one-level
+rounding; the exact-pan, mismatch and HUD rows are exact.
 
-| Check | Result (2026-11-27) | Gate |
+| Check | Result (2026-11-28) | Gate |
 |---|---|---|
 | Static sequence, frame-to-frame change after settling | mean 0.000, max 0 | mean <= 0.05, max <= 1 |
 | Exact 4 px pan, temporal vs spatial | mean 0.000, max 0, changed 0.00 % | mean <= 1.5, max <= 24, changed <= 5 % |
@@ -152,23 +152,33 @@ reprojection clamps at the image edge.
 | Scene cut | max 0 (spatial result) | max <= 1 |
 | Generated frame | max 0 (spatial result) | max <= 1 |
 | No motion | max 0, `modeInEffect = Spatial`, reason set, history 0 | exact spatial + reason |
+| Stop/start: pan, 4-frame hold, resume | mean 0.000, max 0 | mean <= 0.5, max <= 8, changed <= 1 % |
+| Rigid zoom 0.5 %/frame, 8 frames | mean 0.292, max 7, changed 4.13 % | mean <= 2.5, max <= 40, changed <= 8 % |
+| Rigid rotation 0.23°/frame, 8 frames | mean 0.367, max 7, changed 4.88 % | mean <= 2.5, max <= 40, changed <= 8 % |
+| Static 1-px rule + glyphs over a 4 px pan | protected max 0; 4 px band mean 0.000, max 7 | protected max <= 1, mean <= 0.05; band mean <= 0.5, max <= 16 |
 
-The 4 px mismatch case is the important gate: it proves the clamp plus centre test reject a stale history rather
-than dragging a visible trail. The check is deliberately synthetic; the moving text/rotation/HUD/stop-start sequences
-and the owner's crop review are still T3b. A temporal filter can score well and look smeared.
+The 4 px mismatch case is the important T3a gate: it proves the clamp plus centre test reject a stale history rather
+than dragging a visible trail. T3b adds the rigid transform, stop/start and static-overlay cases. The static-overlay
+case found two implementation details: the pass already had no pixel sampler bound for the temporal textures, and the
+generator mask is 0/255, not 0/1. The pass now binds a linear sampler at s0 and a point sampler at s1; history uses
+linear, the one-pixel HUD mask uses point. The test mask now uses 0/255 and the protected pixels match the spatial
+pass exactly. The checks remain synthetic; real-capture thin-feature motion, owner crops and a moving **unmasked**
+1-px railing are still open. A temporal filter can score well and look smeared.
 
 ## 8. Milestones
 
 - **T3a (contract + history + same-GPU field): done (experimental).** Optional `AaMotionInput`, destination-format
   history, reproducible clamp/centre blend, same-GPU `FrameGenerator::MotionField()`, generated-frame and cross-GPU
   fallbacks, scene-cut reset, stats reason and the moving gates. `--aa-mode temporal` passes all checks.
-- **T3b (field coverage and thin features): next.** The 8 px cell field still cannot follow a one-pixel railing; the
-  current guard avoids the ghost but also rejects the history there. Add the rotation/zoom, stop/start and HUD moving
-  sequences before any broader claim.
-- **T3c (refinement):** edge-only per-pixel search around the cell vector; bound the cost and ghosting.
-- **T3d (product):** per-phase generated-frame policy, owner A/B review, go/no-go for default. T3a is not default.
+- **T3b (moving coverage): partial; synthetic gates done.** Added rigid zoom/rotation, stop/start and a static 1-px
+  rule/glyph overlay over a pan. The exact cell field passes all of them; the static mask is now sampled with a point
+  filter and the protected pixels are exact. The 8 px cell field still cannot follow an unmasked one-pixel railing
+  without the guard rejecting it, and real captures still need the owner's review.
+- **T3c (refinement): next.** Edge-only per-pixel search around the cell vector; bound the cost and ghosting. This is
+  the step that should improve the unmasked thin-feature case.
+- **T3d (product):** per-phase generated-frame policy, owner A/B review, go/no-go for default. T3a/T3b are not default.
 
-T3a is shipped as an experimental mode only. It is not the default and the UI note says so.
+T3a/T3b are shipped as an experimental mode only. It is not the default and the UI note says so.
 
 ## 9. Risks
 
@@ -186,7 +196,8 @@ T3a is shipped as an experimental mode only. It is not the default and the UI no
 
 - `AaMotionInput` in `src/aa/aa_pass.h`, including `frameSize`, `stageScale`, scene-cut stats and `realFrame`.
 - Temporal pass in `shaders/aa/aa_temporal_ps.hlsl`: slice-1 reprojection, 3x3 clamp, centre-mismatch guard, confidence,
-  residual, HUD mask and GPU scene-cut buffer.
+  residual, HUD mask and GPU scene-cut buffer. The pixel shader now binds a linear sampler (history) and a point
+  sampler (one-pixel HUD mask); without the sampler binding, sampling was undefined.
 - Destination-format history and spatial-result targets in `src/aa/aa_pass.cpp`; history copy, reset on settings,
   resize, scene cut and missing motion; stats reason and accumulated-frame count.
 - Engine wiring in `src/engine/engine.cpp`: the generator is kept alive as a local motion source when Temporal is
@@ -194,7 +205,7 @@ T3a is shipped as an experimental mode only. It is not the default and the UI no
   frames keep history. Cross-GPU and remote-generator cases fall back.
 - UI: Temporal is selectable as **Temporal (experimental)** with a note explaining the real-frame and fallback rules;
   the Home summary shows "Temporal (spatial fallback)" when the pass is not accumulating.
-- Tests: `moonsr_bench --aa --aa-mode temporal` runs the moving gates above; the static suite marks Temporal
-  ineligible. Live `moonsr_cli --aa temporal` reported `in effect temporal`, 0.20 ms, 364 captured / 363 presented,
-  no drops, clean Idle on the 1280x720 test pattern.
+- Tests: `moonsr_bench --aa --aa-mode temporal` runs the moving gates above, including rigid zoom/rotation, stop/start
+  and the static overlay; the static suite marks Temporal ineligible. Live `moonsr_cli --aa temporal` reported
+  `in effect temporal`, 0.20 ms, 364 captured / 363 presented, no drops, clean Idle on the 1280x720 test pattern.
 - The spatial result, Directional prototype and 70 % default are unchanged.

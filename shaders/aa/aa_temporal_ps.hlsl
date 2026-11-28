@@ -85,9 +85,11 @@ float4 main(AaVsOut i) : SV_Target
     w *= saturate(1.0 - mismatch * 8.0);
     w *= saturate(1.0 - centre * 8.0);
 
-    // Static overlay: the generator's mask is full-resolution and aligned with the game image.
-    if (aaProtectHud != 0u && staticMaskTex.SampleLevel(linearClamp, t, 0).r > 0.5)
-        w = 0.0;
+    // Static overlay: the generator's mask is full-resolution and aligned with the game image. Point sampling keeps a
+    // one-pixel protection line from being diluted by the filter, at both game and output resolution.
+    const float mask = staticMaskTex.SampleLevel(pointClamp, t, 0).r;
+    const float protect = step(0.5, mask) * (float)aaProtectHud;
+    w *= 1.0 - saturate(protect);
 
     return float4(lerp(current, clamped, saturate(w)), 1.0);
 }

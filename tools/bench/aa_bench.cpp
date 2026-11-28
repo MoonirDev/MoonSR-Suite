@@ -250,6 +250,34 @@ HudResult HudDifference(const Image& a, const Image& b, const std::vector<uint8_
     return r;
 }
 
+struct MaskChange {
+    double meanAbs = 0.0;
+    double changedPct = 0.0;
+    int maxDiff = 0;
+    size_t total = 0;
+};
+
+MaskChange MaskPixelChange(const Image& a, const Image& b, const std::vector<uint8_t>& mask) {
+    MaskChange r;
+    double sum = 0.0;
+    size_t changed = 0;
+    for (uint32_t y = 0; y < a.h; ++y)
+        for (uint32_t x = 0; x < a.w; ++x) {
+            if (!mask[static_cast<size_t>(y) * a.w + x]) continue;
+            ++r.total;
+            const size_t i = (static_cast<size_t>(y) * a.w + x) * 4;
+            int d = 0;
+            for (int c = 0; c < 3; ++c)
+                d = std::max(d, std::abs(static_cast<int>(a.px[i + c]) - static_cast<int>(b.px[i + c])));
+            if (d) ++changed;
+            r.maxDiff = std::max(r.maxDiff, d);
+            sum += static_cast<double>(d);
+        }
+    r.meanAbs = r.total ? sum / static_cast<double>(r.total) : 0.0;
+    r.changedPct = r.total ? 100.0 * static_cast<double>(changed) / static_cast<double>(r.total) : 0.0;
+    return r;
+}
+
 int MaxDifference(const Image& a, const Image& b) {
     int d = 0;
     for (size_t i = 0; i < a.px.size(); i += 4)
@@ -266,7 +294,7 @@ struct PixelChangeStats {
     int maxDiff = 0;
 };
 
-PixelChangeStats PixelChange(const Image& a, const Image& b, uint32_t border = 0) {
+PixelChangeStats PixelChange(const Image& a, const Image& b, uint32_t border = 0, int tolerance = 0) {
     PixelChangeStats s;
     size_t changed = 0, n = 0;
     double sum = 0.0;
@@ -276,7 +304,7 @@ PixelChangeStats PixelChange(const Image& a, const Image& b, uint32_t border = 0
             int d = 0;
             for (int c = 0; c < 3; ++c)
                 d = std::max(d, std::abs(static_cast<int>(a.px[i + c]) - static_cast<int>(b.px[i + c])));
-            if (d > 0) ++changed;
+            if (d > tolerance) ++changed;
             s.maxDiff = std::max(s.maxDiff, d);
             sum += static_cast<double>(d);
             ++n;
@@ -343,17 +371,35 @@ struct Harness {
             hr = d.Device()->CreateShaderResourceView(statsBuf.Get(), &sv, &statsSrv);
         }
 
-        td.Format = DXGI_FORMAT_R8_UNORM; td.Width = td.Height = 1; td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8_UNORM; td.Width = W; td.Height = H; td.MipLevels = td.ArraySize = 1;
         td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.CPUAccessFlags = 0;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (SUCCEEDED(hr)) hr = d.Device()->CreateTexture2D(&td, nullptr, &maskTex);
+        std::vector<uint8_t> zeroMask(static_cast<size_t>(W) * H, 0);
+        D3D11_SUBRESOURCE_DATA maskData{zeroMask.data(), W, 0};
+        if (SUCCEEDED(hr)) hr = d.Device()->CreateTexture2D(&td, &maskData, &maskTex);
         if (SUCCEEDED(hr)) hr = d.Device()->CreateShaderResourceView(maskTex.Get(), nullptr, &maskSrv);
         if (FAILED(hr)) { err = "texture creation failed"; return false; }
         return true;
     }
     void Upload(const Image& im) { dev->Context()->UpdateSubresource(inTex.Get(), 0, nullptr, im.px.data(), im.w * 4, 0); }
+    void UploadMask(const std::vector<uint8_t>& mask) {
+        dev->Context()->UpdateSubresource(maskTex.Get(), 0, nullptr, mask.data(), w, 0);
+    }
 
+    void SetSceneCut(bool cut) {
+        uint32_t stats[16]{};
+        stats[5] = cut ? 1u : 0u;
+        dev->Context()->UpdateSubresource(statsBuf.Get(), 0, nullptr, stats, 0, 0);
+    }
     // Motion is in FRAME pixels, slice 1 = newest -> previous, exactly like MotionFieldView.
+    void UploadMotionCells(std::vector<float> cells) {
+        const D3D11_BOX box{0, 0, 0, motionCells.width, motionCells.height, 1};
+        for (uint32_t sliceIndex = 0; sliceIndex < 2; ++sliceIndex)
+            dev->Context()->UpdateSubresource(motionTex.Get(), D3D11CalcSubresource(0, sliceIndex, 1), &box,
+                                              cells.data(), motionCells.width * 4 * sizeof(float),
+                                              motionCells.width * motionCells.height * 4 * sizeof(float));
+        SetSceneCut(false);
+    }
     void UploadMotion(float dx, float dy, bool cut = false) {
         std::vector<float> slice(static_cast<size_t>(motionCells.width) * motionCells.height * 4, 0.0f);
         for (uint32_t y = 0; y < motionCells.height; ++y)
@@ -361,14 +407,8 @@ struct Harness {
                 float* v = slice.data() + (static_cast<size_t>(y) * motionCells.width + x) * 4;
                 v[0] = dx; v[1] = dy; v[2] = 1.0f; v[3] = 0.0f;
             }
-        const D3D11_BOX box{0, 0, 0, motionCells.width, motionCells.height, 1};
-        for (uint32_t sliceIndex = 0; sliceIndex < 2; ++sliceIndex)
-            dev->Context()->UpdateSubresource(motionTex.Get(), D3D11CalcSubresource(0, sliceIndex, 1), &box,
-                                              slice.data(), motionCells.width * 4 * sizeof(float),
-                                              motionCells.width * motionCells.height * 4 * sizeof(float));
-        uint32_t stats[16]{};
-        stats[5] = cut ? 1u : 0u;
-        dev->Context()->UpdateSubresource(statsBuf.Get(), 0, nullptr, stats, 0, 0);
+        UploadMotionCells(std::move(slice));
+        SetSceneCut(cut);
     }
 
     AaMotionInput MotionInput(bool realFrame, bool sceneCut) const {
@@ -378,6 +418,7 @@ struct Harness {
         m.cellSizePx = static_cast<float>(cellPx);
         m.frameSize = {w, h};
         m.stageScale = 1.0f;
+        m.staticMask = maskSrv.Get();
         m.stats = statsSrv.Get();
         m.sceneCutIndex = 5;
         m.sceneCut = sceneCut;
@@ -473,6 +514,126 @@ Image CropPan(const Image& base, uint32_t offset, uint32_t W, uint32_t H) {
     for (uint32_t y = 0; y < H; ++y)
         std::memcpy(out.Row(y), base.Row(y) + static_cast<size_t>(offset) * 4, static_cast<size_t>(W) * 4);
     return out;
+}
+
+// A rigid zoom/rotation test. The grid and the text-like block are drawn in inverse-transformed base coordinates, so
+// every feature follows the transform exactly; the cell field is sampled at cell centres and is therefore an
+// accurate (if coarse) approximation. The increments are small enough that the vector changes less than 0.1 px
+// across a cell.
+enum class TransformKind { Zoom, Rotate };
+
+void GenTransformScene(uint32_t W, uint32_t H, TransformKind kind, int frame, Image& im) {
+    im.Alloc(W, H);
+    const float cx = W * 0.5f, cy = H * 0.5f;
+    const float scale = 1.0f + 0.005f * static_cast<float>(frame);
+    const float angle = -0.004f * static_cast<float>(frame); // inverse transform of the current frame
+    const float ca = std::cos(angle), sa = std::sin(angle);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            float dx = static_cast<float>(x) + 0.5f - cx;
+            float dy = static_cast<float>(y) + 0.5f - cy;
+            float qx, qy;
+            if (kind == TransformKind::Zoom) {
+                qx = dx / scale + cx;
+                qy = dy / scale + cy;
+            } else {
+                qx = ca * dx - sa * dy + cx;
+                qy = sa * dx + ca * dy + cy;
+            }
+            int v = 28 + static_cast<int>(14.0f * static_cast<float>(y) / std::max(1u, H - 1));
+            const float gx = qx - std::floor(qx / 32.0f) * 32.0f;
+            const float gy = qy - std::floor(qy / 32.0f) * 32.0f;
+            if (gx < 1.5f || gy < 1.5f) v = 225;
+            const float band = qx + 0.55f * qy;
+            if (band > 170.0f && band < 212.0f) v = 200;
+            if (qx > 360.0f && qx < 476.0f && qy > 96.0f && qy < 174.0f)
+                v = (((static_cast<int>(qx) / 4) + (static_cast<int>(qy) / 4)) & 1) ? 185 : 42;
+            if (qx > 130.0f && qx < 250.0f && qy > 240.0f && qy < 300.0f) {
+                const int g = static_cast<int>(qx) % 9;
+                if (g == 0 || (static_cast<int>(qy) == 244 || static_cast<int>(qy) == 270))
+                    v = 242;
+            }
+            SetPx(im, static_cast<int>(x), static_cast<int>(y), static_cast<uint8_t>(v),
+                  static_cast<uint8_t>(v), static_cast<uint8_t>(v));
+        }
+    }
+}
+
+std::vector<float> TransformField(const Size& cells, float cellPx, uint32_t W, uint32_t H, TransformKind kind,
+                                  int prevFrame, int currFrame) {
+    std::vector<float> field(static_cast<size_t>(cells.width) * cells.height * 4, 0.0f);
+    const float cx = W * 0.5f, cy = H * 0.5f;
+    const float scalePrev = 1.0f + 0.005f * static_cast<float>(prevFrame);
+    const float scaleCurr = 1.0f + 0.005f * static_cast<float>(currFrame);
+    const float anglePrev = 0.004f * static_cast<float>(prevFrame);
+    const float angleCurr = 0.004f * static_cast<float>(currFrame);
+    const float da = anglePrev - angleCurr;
+    const float ca = std::cos(da), sa = std::sin(da);
+    for (uint32_t y = 0; y < cells.height; ++y) {
+        for (uint32_t x = 0; x < cells.width; ++x) {
+            const float px = std::min((static_cast<float>(x) + 0.5f) * cellPx, static_cast<float>(W) - 1.0f);
+            const float py = std::min((static_cast<float>(y) + 0.5f) * cellPx, static_cast<float>(H) - 1.0f);
+            const float dx = px - cx, dy = py - cy;
+            float vx, vy;
+            if (kind == TransformKind::Zoom) {
+                const float d = scalePrev / scaleCurr - 1.0f;
+                vx = dx * d;
+                vy = dy * d;
+            } else {
+                vx = ca * dx - sa * dy - dx;
+                vy = sa * dx + ca * dy - dy;
+            }
+            float* v = field.data() + (static_cast<size_t>(y) * cells.width + x) * 4;
+            v[0] = vx;
+            v[1] = vy;
+            v[2] = 1.0f;
+            v[3] = 0.0f;
+        }
+    }
+    return field;
+}
+
+// A static one-pixel rule and glyph block over a panning background. The full-resolution mask marks exactly the
+// static pixels; the temporal pass must leave them on the spatial result while it reprojects the background.
+void GenStaticOverlay(Image& im, std::vector<uint8_t>& mask) {
+    mask.assign(static_cast<size_t>(im.w) * im.h, 0);
+    const int lineX = static_cast<int>(im.w / 2);
+    for (uint32_t y = 0; y < im.h; ++y) {
+        SetPx(im, lineX, static_cast<int>(y), 246, 246, 246);
+        mask[static_cast<size_t>(y) * im.w + lineX] = 255;
+    }
+    for (int row = 0; row < 3; ++row) {
+        const int y0 = 70 + row * 44;
+        for (int g = 0; g < 10; ++g) {
+            const int x0 = 52 + g * 42;
+            for (int k = 0; k < 8; ++k) {
+                const int y = y0 + k;
+                SetPx(im, x0, y, 245, 245, 245);
+                mask[static_cast<size_t>(y) * im.w + x0] = 255;
+            }
+            for (int k = 255; k <= 4; ++k) {
+                SetPx(im, x0 + k, y0, 245, 245, 245);
+                SetPx(im, x0 + k, y0 + 7, 245, 245, 245);
+                mask[static_cast<size_t>(y0) * im.w + x0 + k] = 255;
+                mask[static_cast<size_t>(y0 + 7) * im.w + x0 + k] = 255;
+            }
+        }
+    }
+}
+
+void DilateMask(std::vector<uint8_t>& mask, uint32_t W, uint32_t H, int radius) {
+    std::vector<uint8_t> out(mask.size(), 0);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            if (!mask[static_cast<size_t>(y) * W + x]) continue;
+            for (int dy = -radius; dy <= radius; ++dy)
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    const int qx = static_cast<int>(x) + dx, qy = static_cast<int>(y) + dy;
+                    if (qx >= 0 && qy >= 0 && qx < static_cast<int>(W) && qy < static_cast<int>(H))
+                        out[static_cast<size_t>(qy) * W + qx] = 1;
+                }
+        }
+    mask.swap(out);
 }
 
 // Temporal T3a gates. These are deliberately about ghosting and stability, not about beating the spatial result: the
@@ -619,6 +780,131 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
                              !fallbackStats.reason.empty() && fallbackStats.historyFrames == 0;
     print("no motion fallback", fallbackDiff.meanAbs, fallbackDiff.maxDiff, fallbackDiff.changedPct, fallbackOk);
     if (!fallbackOk) ++failures;
+
+    // 7. Rigid zoom and rotation. The field is the exact cell-centre transform, so this isolates the cost of the
+    // 8-px cell grid on a spatially varying motion, not a wrong vector.
+    auto runTransform = [&](TransformKind kind, const char* name, const char* tag, double meanGate, int maxGate,
+                            double changedGate) {
+        ht.pass->Reset();
+        double mean = 0.0, changed = 0.0;
+        int maxDiff = 0, frames = 0;
+        for (int i = 0; i < 9; ++i) {
+            Image frame;
+            GenTransformScene(W, H, kind, i, frame);
+            ht.Upload(frame);
+            hs.Upload(frame);
+            if (i == 0) {
+                ht.UploadMotionCells(std::vector<float>(static_cast<size_t>(ht.motionCells.width) *
+                                                        ht.motionCells.height * 4, 0.0f));
+            } else {
+                ht.UploadMotionCells(TransformField(ht.motionCells, static_cast<float>(ht.cellPx), W, H, kind,
+                                                    i - 1, i));
+            }
+            AaMotionInput m = ht.MotionInput(true, false);
+            if (!ht.Apply(&m) || !ht.Read(cur) || !hs.Apply() || !hs.Read(spatialOut)) {
+                printf("error: %s Apply/read failed\n", name);
+                ++failures;
+                return;
+            }
+            if (i >= 2) {
+                // Count a pixel as changed only beyond a 2/255 difference: bilinear history sampling leaves
+                // one-level rounding on many pixels, which is not a ghost or a visible change.
+                const PixelChangeStats d = PixelChange(spatialOut, cur, 8, 2);
+                mean += d.meanAbs;
+                maxDiff = std::max(maxDiff, d.maxDiff);
+                changed += d.changedPct;
+                ++frames;
+            }
+            if (o.saveImages && !o.outDir.empty() && i == 8) {
+                std::error_code ec;
+                fs::create_directories(o.outDir, ec);
+                WritePng((o.outDir / (std::string("temporal_") + tag + ".png")).wstring(), cur, err);
+                WritePng((o.outDir / (std::string("spatial_") + tag + ".png")).wstring(), spatialOut, err);
+            }
+        }
+        mean /= std::max(1, frames);
+        changed /= std::max(1, frames);
+        const bool ok = mean <= meanGate && maxDiff <= maxGate && changed <= changedGate;
+        print(name, mean, maxDiff, changed, ok);
+        if (!ok) ++failures;
+    };
+    runTransform(TransformKind::Zoom, "zoom (0.5%/frame)", "zoom", 2.5, 40, 8.0);
+    runTransform(TransformKind::Rotate, "rotation (0.23 deg/frame)", "rotate", 2.5, 40, 8.0);
+
+    // 8. Stop/start: exact pan, hold, then resume. The field is zero on the held frames and +4 on the moving ones.
+    ht.pass->Reset();
+    double stopMean = 0.0, stopChanged = 0.0;
+    int stopMax = 0, stopFrames = 0;
+    const int offsets[12] = {16, 20, 24, 28, 28, 28, 28, 28, 28, 32, 36, 40};
+    for (int i = 0; i < 12; ++i) {
+        const Image frame = CropPan(base, static_cast<uint32_t>(offsets[i]), W, H);
+        ht.Upload(frame);
+        hs.Upload(frame);
+        const float dx = (i > 0 && offsets[i] != offsets[i - 1]) ? 4.0f : 0.0f;
+        ht.UploadMotion(dx, 0, false);
+        AaMotionInput m = ht.MotionInput(true, false);
+        if (!ht.Apply(&m) || !ht.Read(cur) || !hs.Apply() || !hs.Read(spatialOut)) {
+            printf("error: stop/start Apply/read failed\n");
+            ++failures;
+            break;
+        }
+        if (i >= 2) {
+            const PixelChangeStats d = PixelChange(spatialOut, cur, 8);
+            stopMean += d.meanAbs;
+            stopMax = std::max(stopMax, d.maxDiff);
+            stopChanged += d.changedPct;
+            ++stopFrames;
+        }
+    }
+    stopMean /= std::max(1, stopFrames);
+    stopChanged /= std::max(1, stopFrames);
+    const bool stopOk = stopFrames == 10 && stopMean <= 0.5 && stopMax <= 8 && stopChanged <= 1.0;
+    print("stop/start (4 px hold)", stopMean, stopMax, stopChanged, stopOk);
+    if (!stopOk) ++failures;
+
+    // 9. Static overlay (1-px rule and glyphs) over a pan. The generator mask must keep the protected pixels on the
+    // spatial result; a 4-px band around them measures a reprojected trail.
+    ht.pass->Reset();
+    double hudMean = 0.0, bandMean = 0.0;
+    int hudMax = 0, bandMax = 0, hudFrames = 0;
+    for (int i = 0; i < 7; ++i) {
+        Image frame = CropPan(base, 16 + static_cast<uint32_t>(4 * i), W, H);
+        std::vector<uint8_t> mask;
+        GenStaticOverlay(frame, mask);
+        std::vector<uint8_t> band = mask;
+        DilateMask(band, W, H, 4);
+        ht.Upload(frame);
+        hs.Upload(frame);
+        ht.UploadMask(mask);
+        ht.UploadMotion(4, 0, false);
+        AaMotionInput m = ht.MotionInput(true, false);
+        if (!ht.Apply(&m) || !ht.Read(cur) || !hs.Apply() || !hs.Read(spatialOut)) {
+            printf("error: HUD Apply/read failed\n");
+            ++failures;
+            break;
+        }
+        if (i >= 1) {
+            const MaskChange a = MaskPixelChange(spatialOut, cur, mask);
+            const MaskChange b = MaskPixelChange(spatialOut, cur, band);
+            hudMean += a.meanAbs;
+            hudMax = std::max(hudMax, a.maxDiff);
+            bandMean += b.meanAbs;
+            bandMax = std::max(bandMax, b.maxDiff);
+            ++hudFrames;
+        }
+        if (o.saveImages && !o.outDir.empty() && i == 6) {
+            std::error_code ec;
+            fs::create_directories(o.outDir, ec);
+            WritePng((o.outDir / "temporal_hud.png").wstring(), cur, err);
+            WritePng((o.outDir / "spatial_hud.png").wstring(), spatialOut, err);
+        }
+    }
+    hudMean /= std::max(1, hudFrames);
+    bandMean /= std::max(1, hudFrames);
+    const bool hudOk = hudFrames == 6 && hudMax <= 1 && hudMean <= 0.05 && bandMean <= 0.5 && bandMax <= 16;
+    printf("  %-24s band mean %6.3f  band max %3d  protected max %3d  %s\n", "HUD/thin overlay (4 px)", bandMean,
+           bandMax, hudMax, hudOk ? "pass" : "FAIL");
+    if (!hudOk) ++failures;
 
     printf("  temporal history: %u real frame(s) after the exact pan; mode in effect now: %s\n",
            afterExact.historyFrames, fallbackStats.modeInEffect == AaMode::Spatial ? "Spatial (fallback)" : "Temporal");

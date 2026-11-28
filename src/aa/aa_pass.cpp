@@ -202,7 +202,7 @@ private:
     ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psWeightsDirectional_, psBlend_, psTemporal_;
     ComPtr<ID3D11ComputeShader> csStats_;
     ComPtr<ID3D11Buffer> cbDraw_, cbStats_;
-    ComPtr<ID3D11SamplerState> sampler_;
+    ComPtr<ID3D11SamplerState> sampler_, pointSampler_;
     ComPtr<ID3D11Buffer> counter_, counterStaging_[kReadbackSlots];
     ComPtr<ID3D11UnorderedAccessView> counterUav_;
     bool readbackPending_[kReadbackSlots]{};
@@ -258,6 +258,8 @@ bool AaPassImpl::Init(std::wstring& error) {
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     if (SUCCEEDED(hr)) hr = d->CreateSamplerState(&sd, &sampler_);
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    if (SUCCEEDED(hr)) hr = d->CreateSamplerState(&sd, &pointSampler_);
 
     // Temporal fallbacks for inputs that the caller does not provide: one zero uint (no scene cut), a 1x1 zero HUD
     // mask, and a 1x1x2 zero motion field. Binding these keeps the shader's resource slots valid when Temporal is
@@ -429,6 +431,8 @@ void AaPassImpl::SetDrawState() {
     ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
     ctx->OMSetDepthStencilState(nullptr, 0);
     ctx->PSSetConstantBuffers(0, 1, cbDraw_.GetAddressOf());
+    ID3D11SamplerState* samplers[2] = {sampler_.Get(), pointSampler_.Get()};
+    ctx->PSSetSamplers(0, 2, samplers);
 }
 
 bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11RenderTargetView* dst, Size dstSize,
@@ -582,8 +586,8 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
     ctx->PSSetShaderResources(0, 1, &nullSrv);
 
-    // 2. Coverage weights. Directional uses the corner-gated prototype; Temporal falls back to Spatial until the
-    // motion contract is wired.
+    // 2. Coverage weights. Directional uses the corner-gated prototype; Temporal uses the same spatial weights and
+    // adds the motion-compensated resolve in step 4.
     ctx->OMSetRenderTargets(1, targets_.weightRtv.GetAddressOf(), nullptr);
     ctx->PSSetShader(settings_.mode == AaMode::Directional ? psWeightsDirectional_.Get() : psWeights_.Get(), nullptr, 0);
     ctx->PSSetShaderResources(0, 1, &src);
