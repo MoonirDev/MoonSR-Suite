@@ -3020,7 +3020,9 @@ Cost with the temporal pass and T3c active (timestamp median, otherwise idle GPU
 | 1920x1080 | 0.290 ms |
 | 2560x1440 | 0.566 ms |
 
-That is inside the 0.3 / 0.6 ms stage budget, but the 1440p figure is close to the bound. Live 1280x720:
+That is inside the 0.3 / 0.6 ms stage budget, but the 1440p figure is close to the bound. The timing image is
+static, so the refinement early-out is taken; the search path is covered functionally by the railing gate, not by
+the timing loop. A moving scene with many mismatched cell vectors can cost more. Live 1280x720:
 `moonsr_cli --aa temporal` reported `in effect temporal`, 0.226 ms, 365 captured / 364 presented, 0 dropped, clean Idle
 on the test pattern. The refinement is edge-only and stops when the cell vector already matches; a busier moving edge
 field or a larger search radius needs a cheaper match before it is enabled. The spatial and Directional tiers are

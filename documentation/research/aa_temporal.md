@@ -137,7 +137,8 @@ Target on the RTX 5060 at 1080p output:
 Measured on the RTX 5060, Balanced, 0.70, synthetic busy frame, zero motion (so the temporal pass itself runs):
 T3a/T3b measured **0.230 ms at 1080p and 0.446 ms at 1440p**; T3c raises this to **0.290 ms at 1080p and 0.566 ms at
 1440p** for the whole AA stage including the statistics dispatch. That is inside the 0.3 / 0.6 ms stage budget, but the
-1440p figure is close to the bound. A live 1280x720 test pattern reported 0.226 ms with Temporal and T3c in effect. A
+1440p figure is close to the bound and the timing image is static, so the early-out path is taken; a moving scene
+with many mismatched cell vectors can cost more. A live 1280x720 test pattern reported 0.226 ms with Temporal and T3c in effect. A
 wider search radius or a busier edge field needs a lower-cost match before it can be enabled.
 
 Memory: one history texture at the destination format and one spatial-result texture at output resolution (~16 MB

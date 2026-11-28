@@ -17,7 +17,8 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 - All T3a/T3b gates still pass; zoom/rotation means moved slightly (0.307/0.389) and the zero-vector mismatch is
   0.015/0.29 %, still inside the bounds. HUD protected pixels remain exact.
 - Cost: 0.290 ms at 1080p and 0.566 ms at 1440p for the whole AA stage (T3b was 0.230/0.446). It is inside the
-  0.3/0.6 ms budget but close at 1440p. Live 1280x720 temporal reported 0.226 ms, 365 captured / 364 presented,
+  0.3/0.6 ms budget but close at 1440p; the timing image is static, so the early-out path is taken and moving-scene
+  cost can be higher. Live 1280x720 temporal reported 0.226 ms, 365 captured / 364 presented,
   0 dropped, clean Idle.
 - Docs: aa_temporal (T3c pipeline, gates, milestones, cost), BENCHMARKS, this log. Temporal remains experimental and
   not the default. No version bump or release.

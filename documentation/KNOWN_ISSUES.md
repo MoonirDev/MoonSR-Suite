@@ -270,7 +270,8 @@ Still open:
   `documentation/research/aa_temporal.md`.
 - Temporal limits: the frame generator's field is 8 px cells. T3c's 3x3 search corrects a one-texel cell-vector miss
   on edges and thin strokes, but cannot follow a one-pixel feature with a larger relative motion. The 1440p stage cost
-  is close to the 0.6 ms bound; a larger search or a busier edge field needs a cheaper match. A local generator on the
+  is close to the 0.6 ms bound and the timing scene is static (the early-out path); a moving scene with many
+  mismatched cell vectors can be more expensive. A larger search or a busier edge field needs a cheaper match. A local generator on the
   AA GPU is required: a remote generator, frame generation on another GPU, or AA on another GPU falls back to Spatial
   with a reason. Real-capture review is still open; the static suite marks Temporal ineligible because it has no motion
   field. T3a/T3b/T3c are not the default and are not a DLAA-class claim.
