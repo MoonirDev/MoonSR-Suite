@@ -2898,7 +2898,7 @@ default measurements are unchanged.
 
 ## Temporal T3b moving coverage (2026-11-28)
 
-Unreleased work after the T3a commit, commit in the working tree. Hardware as above (RTX 5060, driver 621.14). The
+Unreleased work after the T3a commit, commit `dc7ee2b`. Hardware as above (RTX 5060, driver 621.14). The
 Temporal mode remains experimental and is not the default. Added rigid zoom/rotation, stop/start and a static
 1-px rule/glyph overlay over a pan to `moonsr_bench --aa --aa-mode temporal` (640x360).
 
