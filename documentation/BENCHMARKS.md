@@ -2928,7 +2928,7 @@ self-tests pass. The static suite still marks Temporal ineligible. Real-capture 
 
 ## Directional roofline fix (2026-11-28)
 
-Unreleased work after the Temporal T3b commit, commit in the working tree. Hardware as above (RTX 5060, driver
+Unreleased work after the Temporal T3b commit, commit `f5b5b6c`. Hardware as above (RTX 5060, driver
 621.14). The Directional tier now gates a one-texel 45-degree corner only when both crossing runs are one texel; a
 shallow roofline step has a long crossing run and keeps the spatial rule. This is a targeted corner test, not the full
 SMAA area lookup.
