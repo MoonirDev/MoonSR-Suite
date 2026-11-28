@@ -1,6 +1,6 @@
 # MoonSR Suite — Known Issues
 
-Updated: 2026-11-25
+Updated: 2026-11-28
 
 The missing notice and warning close buttons in 1.1.0 were restored in 1.1.1.
 Version 1.1.3 remembers closed messages across restarts; 1.1.4 provides a Restore notices button. The Neural rendering About description remains visible when notices are dismissed. Restore them with Settings > Application > Restore dismissed notices. Changed message text appears again.
@@ -255,10 +255,11 @@ Still open:
   spatial default is now 0.70; existing settings files keep their saved strength. The suite also shows subpixel straight
   bars untouched, the 4.6-degree roofline at 0.876, and the 1.5 px text scene at 6.61 % changed (the fast 1 px test is
   0 %). See BENCHMARKS.md.
-- Directional is a 45-degree corner prototype: it gates coverage to the single corner pixel of a one-texel diagonal run.
-  It improves the area ground truth from +1.59 to +5.19 dB at 45 degrees and passes the fast regression, but its
-  4.6-degree roofline step is 0.974 (gate 0.90), so it is experimental, not the default and not eligible in the
-  automatic ranking. The next step is the SMAA-style Z/U area lookup, not more weight.
+- Directional gates a one-texel 45-degree corner only when **both** crossing runs are one texel; a shallow roofline
+  step has a long crossing run and stays on the spatial rule. It improves the area ground truth from +1.59 to +5.18 dB,
+  passes the fast regression, and now passes the 4.6-degree roofline gate at 0.8616 (bound 0.90). It is eligible and
+  the suite's top candidate (score 82.9 vs 52.9), but it is still experimental and not the product default until the
+  owner reviews the 4x crops and real captures. The next refinement is the full SMAA-style Z/U area lookup.
 - Temporal T3a is implemented as an experimental mode: `AaMotionInput`, destination-format history, slice-1
   reprojection, 3x3 clamp plus centre-mismatch guard, confidence/residual, HUD mask and scene-cut reset. It runs on real
   frames only and keeps the history across generated frames, which are spatial-only. The moving gates pass: exact 4 px

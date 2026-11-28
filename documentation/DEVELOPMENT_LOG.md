@@ -4,6 +4,24 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-28 - Directional roofline fix: true one-texel corners only
+
+- The Directional gate previously treated every one-texel step as a 45-degree corner. A shallow roofline step has a
+  one-texel vertical run but a long horizontal run, so it was gated and the roofline step rose to 0.974 (gate 0.90).
+- `aa_weights_ps.hlsl` now requires both crossing runs to be one texel (`True45Corner`, `OnePixelHorizontalEdge`,
+  `OnePixelVerticalEdge`). A shallow roofline step stays on the spatial rule; a true 45-degree corner still gets the
+  one-side gate. The helpers are only evaluated for a one-texel run with the diagonal flag.
+- Ground-truth suite: Directional dPSNR +5.180, step reduction 0.308, score 82.9, roofline **0.8616 pass**, 1080p /
+  1440p 0.1565 / 0.2652 ms. It is now the **top eligible** candidate (Spatial 52.9). Fast `--aa` still passes all
+  checks (edge_45 0.652, text 0.00 %, texture 1.000).
+- The 45-degree crop is one partial pixel close to GT (`34 154 218` vs `34 149 218`); the spatial default is
+  `34 98 154 218`. Text/HUD and exact edges are unchanged.
+- Directional remains experimental and not the product default pending owner crop/real-capture review. Docs updated:
+  anti_aliasing, aa_benchmark, ARCHITECTURE, KNOWN_ISSUES, README, UI note, shader comment.
+- Next: full SMAA-style Z/U area lookup, and owner visual review of the now-top Directional output.
+
+---
+
 ## 2026-11-28 - Temporal T3b: zoom, rotation, stop/start, static overlay, sampler fix
 
 - Added four moving checks to `moonsr_bench --aa --aa-mode temporal` at 640x360: rigid zoom 0.5 %/frame, rigid

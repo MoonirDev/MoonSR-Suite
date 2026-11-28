@@ -212,12 +212,15 @@ spatial** (D19): 0.70 is a statistical tie with the 0.60 ground-truth top and ke
 
 ### Directional and Temporal after the first run
 
-`--aa-modes spatial,directional` now compares the new Directional corner prototype on the same scenes. At 0.70 it
-improves the area ground truth from +1.59 to **+5.19 dB** and produces one partial pixel at 45 degrees instead of a
-two-pixel band, but it fails the 4.6-degree roofline gate (step ratio 0.974 vs the 0.90 bound), so it is **not
-eligible** and not the default. It is selectable as experimental and passes the fast regression. The next Directional
-step is the SMAA-style Z/U area lookup, not more weight.
+`--aa-modes spatial,directional` compares the Directional corner prototype on the same scenes. With the roofline fix
+(the gate now requires both crossing runs to be one texel), it improves the area ground truth from +1.59 to
+**+5.18 dB**, produces one partial pixel at 45 degrees, and passes the 4.6-degree roofline gate at **0.8616** (bound
+0.90). It is **eligible and the suite's top candidate** (score 82.9 vs 52.9), but the product default remains Spatial
+at 70 % until the owner reviews the crops and real captures. The next Directional refinement is the full SMAA-style
+Z/U area lookup, not more weight.
 
-Temporal is a design/contract milestone in `aa_temporal.md`: motion-field input, history reprojection, neighbourhood
-clamp, HUD/scene-cut fallbacks, generated-frame policy and moving-sequence tests. The mode still falls back to spatial
-and says so. No temporal code is shipped.
+Temporal is an experimental T3a/T3b scaffold in `aa_temporal.md`: `AaMotionInput`, history reprojection, 3x3 clamp
+plus centre guard, HUD/scene-cut fallbacks, generated-frame policy and moving gates. It runs on real frames only,
+keeps the history across generated frames and falls back to Spatial with a reason when the local field is missing.
+The suite marks Temporal ineligible because it has no motion field; the moving gates are run with
+`moonsr_bench --aa --aa-mode temporal`. See BENCHMARKS.md.

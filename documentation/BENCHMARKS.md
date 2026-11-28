@@ -2925,3 +2925,28 @@ Cost with the temporal pass active (timestamp median, otherwise idle GPU):
 Spatial and Directional fast checks are unchanged (edge_45 0.348 / 0.652, text 0.00 %, texture 1.000), and both
 self-tests pass. The static suite still marks Temporal ineligible. Real-capture thin features, an unmasked moving
 1-px railing and owner crops remain T3b/T3c work.
+
+## Directional roofline fix (2026-11-28)
+
+Unreleased work after the Temporal T3b commit, commit in the working tree. Hardware as above (RTX 5060, driver
+621.14). The Directional tier now gates a one-texel 45-degree corner only when both crossing runs are one texel; a
+shallow roofline step has a long crossing run and keeps the spatial rule. This is a targeted corner test, not the full
+SMAA area lookup.
+
+Ground-truth suite, Balanced, strength 0.70, threshold 0.10, 1280x720, 4x supersample:
+
+| Metric | Spatial | Directional |
+|---|---:|---:|
+| Mean dPSNR vs area GT | +1.589 | **+5.180** |
+| Mean dSSIM vs area GT | +0.0002 | +0.0003 |
+| Mean step reduction | 0.368 | 0.308 |
+| Score | 52.9 | **82.9** |
+| 1080p / 1440p | 0.1537 / 0.2614 ms | 0.1565 / 0.2652 ms |
+| Roofline step ratio (gate <= 0.90) | 0.876 | **0.8616 pass** |
+| Fast `--aa` checks | all pass | all pass |
+| Eligible | yes | **yes, top eligible** |
+
+The previous Directional build failed at 0.974 on the same roofline scene. The 45-degree output remains one partial
+pixel close to the area ground truth (`34 154 218` versus GT `34 149 218`; the spatial default is `34 98 154 218`).
+Text/HUD, exact edges, 4 px texture and the 20-70 degree fast checks are unchanged. Directional is the suite's top
+eligible candidate; the product default remains Spatial at 70 % until the owner reviews the 4x crops and real captures.

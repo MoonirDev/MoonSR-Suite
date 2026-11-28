@@ -806,26 +806,29 @@ one-texel diagonal runs**:
 - The text/HUD thin-stroke mask is unchanged and runs before the gate.
 
 The first version gated every one-texel run, which fixed 45 degrees but broke the 20-degree and roofline edges. The
-diagonal flag is the correction.
+diagonal flag was the first correction; it still classified a one-texel step on a shallow roofline as a corner. The
+gate now requires **both crossing runs to be one texel** (`True45Corner` in `aa_weights_ps.hlsl`). A shallow roofline
+step has a long horizontal run, so it stays on the spatial rule; a true 45-degree corner still gets the one-side gate.
+This is a targeted corner test, not the full SMAA area lookup.
 
-Measured with the ground-truth suite (Balanced, strength 0.70, threshold 0.10):
+Measured with the ground-truth suite (Balanced, strength 0.70, threshold 0.10, 1280x720, 4x supersample):
 
 | Metric | Spatial | Directional |
 |---|---:|---:|
-| Mean dPSNR vs area GT | +1.589 | **+5.192** |
+| Mean dPSNR vs area GT | +1.589 | **+5.180** |
 | Mean dSSIM vs area GT | +0.0002 | +0.0003 |
-| Mean step reduction | 0.368 | 0.257 |
-| 1080p / 1440p | 0.153 / 0.259 ms | 0.153 / 0.259 ms |
-| Roofline step ratio (gate <= 0.90) | 0.876 | **0.974 (FAIL)** |
+| Mean step reduction | 0.368 | 0.308 |
+| Score | 52.9 | **82.9** |
+| 1080p / 1440p | 0.1537 / 0.2614 ms | 0.1565 / 0.2652 ms |
+| Roofline step ratio (gate <= 0.90) | 0.876 | **0.8616 pass** |
 | Fast `--aa` checks | all pass | all pass |
+| Eligible | yes | **yes, top eligible** |
 
-The directional mode is visually the correct shape at 45 degrees (one partial pixel instead of a two-pixel band) and
-improves the area PSNR substantially, but it does not smooth the 4.6-degree roofline enough to pass the gate. It is
-therefore **experimental and not eligible** in the automated ranking yet; the current default remains Spatial at
-70 %. Live `moonsr_cli --aa directional --aa-strength 0.7` reports `in effect directional`, 0.12 ms, no drops.
-
-Next Directional step: replace the corner gate with the SMAA-style Z/U area lookup, which should recover the shallow
-roofline while keeping the 45-degree result. The current corner gate is a prototype, not SMAA.
+The directional mode is visually the correct shape at 45 degrees (one partial pixel close to the area ground truth
+instead of the spatial two-pixel band) and now passes the 4.6-degree roofline gate as well. It is **eligible and the
+suite's top candidate**, but the product default remains Spatial at 70 % until the owner reviews the 4x crops and
+real captures. The next Directional refinement would be the full SMAA Z/U area lookup, which can replace the
+one-texel corner rule with a continuous area model.
 
 ### Temporal
 
@@ -843,9 +846,10 @@ coverage and the per-pixel refinement are T3c-T3d.
 
 - **D19: Adopt 70 % as the spatial default.** 60 % is the ground-truth top, 70 % is the product tie-break for stronger
   staircase reduction; both beat 100 % on the area reference. Existing user settings are preserved.
-- **D20: Directional is a 45-degree corner prototype, not SMAA.** It is selectable as experimental, passes the fast
-  regression, and improves the area GT at 45 degrees, but fails the 4.6-degree roofline gate. Do not default to it
-  until the area lookup lands.
+- **D20: Directional is a roofline-safe one-texel corner gate, still not SMAA.** It is selectable as experimental,
+  passes the fast regression, improves the area GT at 45 degrees, and now passes the 4.6-degree roofline gate. It is
+  the suite's top eligible candidate (score 82.9 vs 52.9); keep Spatial as the product default until the owner reviews
+  the crops and real captures.
 - **D21: T3a/T3b are the motion-input and moving-coverage scaffold, not a quality claim.** They wire `AaMotionInput`,
   history, same-GPU `MotionField()`, generated/cross-GPU fallbacks and the pan/zoom/rotation/stop-start/HUD gates. They
   stay experimental and not the default until T3c covers unmasked thin features and real captures are reviewed.

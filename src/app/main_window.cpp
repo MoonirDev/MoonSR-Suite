@@ -3154,8 +3154,9 @@ void MainWindow::UpdateAaUi() {
     if (showNote) {
         if (mode == 1)
             ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                                L"Directional is a 45-degree corner prototype; shallow edges still use the spatial "
-                                L"rule. It is experimental.");
+                                L"Directional resolves one-texel 45-degree corners and leaves shallow staircases, including "
+                                L"the 4.6-degree roofline, on the spatial rule. It is the benchmark's top eligible "
+                                L"candidate but is still experimental and not the default.");
         else
             ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
                                 L"Temporal accumulates motion-compensated history on real frames. It needs the motion "

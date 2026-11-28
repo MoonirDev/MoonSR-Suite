@@ -41,7 +41,8 @@ It is an experimental personal project. Quality and speed claims come only from 
   [Smart parallax design](documentation/research/screen_space_relief.md).
 - **Anti-aliasing (experimental):** a spatial filter that finds the ends of hard edge runs and reconstructs their
   coverage, leaving straight edges, text, HUD strokes and fine texture alone. **Spatial** is the default; **Directional**
-  is a first 45-degree corner prototype; **Temporal** is an experimental motion-compensated history tier on real frames.
+  is a roofline-safe 45-degree corner gate (top eligible in the synthetic suite); **Temporal** is an experimental
+  motion-compensated history tier on real frames.
   It is off by default,
   sits after upscaling in Load order, and can run on its own GPU. A ground-truth benchmark (`moonsr_bench --aa-suite` /
   `--aa-sweep`) ranks settings and writes a visual review pack. See the

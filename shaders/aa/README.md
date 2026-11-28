@@ -13,7 +13,7 @@ Spatial tier T1 (experimental): a pattern-based morphological filter, written fr
 
 `aa_common.hlsli` holds the 96-byte `AaConstants` block (mirrored in `src/aa/aa_pass.cpp`) and the content clamp. The
 filter runs at the resolution it receives: after upscaling (default) at output resolution, or before it at game
-resolution. Spatial is the default; Directional is an experimental 45° corner prototype; Temporal is an experimental
+resolution. Spatial is the default; Directional is an experimental roofline-safe one-texel 45° corner gate; Temporal is an experimental
 T3a scaffold (motion-compensated history on real frames, Spatial fallback otherwise) documented in
 `documentation/research/aa_temporal.md`.
 

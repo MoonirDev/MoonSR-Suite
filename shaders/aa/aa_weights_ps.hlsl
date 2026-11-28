@@ -8,6 +8,9 @@
 //
 // Output (RGBA8): R = blend towards north, G = south, B = west, A = east.
 //
+// The Directional compile adds a one-texel 45-degree corner gate. It only fires when both crossing runs are one texel,
+// so a shallow roofline step (one short run, one long run) keeps the spatial rule.
+//
 // Written from the published description of MLAA (Reshetov, Intel, 2009) and SMAA (Jimenez et al., 2011). No
 // third-party shader code was copied.
 #include "aa/aa_common.hlsli"
@@ -34,11 +37,6 @@ float ThinFlag(int2 p)
 float DiagonalFlag(int2 p)
 {
     return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).a;
-}
-
-bool IsDiagonalCorner(int2 p)
-{
-    return EdgeH(p) > 0.5 && EdgeV(p) > 0.5 && DiagonalFlag(p) > 0.5;
 }
 
 // Distance, in edge pixels, from the pixel that OWNS the edge to the end of the horizontal run in `dir`
@@ -69,6 +67,29 @@ int VerticalRun(int2 anchor, int dir, int maxSteps)
         if (EdgeH(q) > 0.5 || EdgeH(q + int2(0, 1)) > 0.5) break;
     }
     return d;
+}
+
+// A true 45-degree corner needs both the horizontal and the vertical edge to be exactly one texel long. A shallow
+// roofline also has one-texel steps, but its crossing run is long; gating it as a corner is what lost the roofline in
+// the first Directional prototype. A neighbouring edge is the cheap test for a run longer than one: it is only
+// evaluated for a one-texel run with the diagonal flag, so the cost is a few edge-texture loads.
+bool EdgeHAt(int2 p) { return AaInsideContent(p) && EdgeH(p) > 0.5; }
+bool EdgeVAt(int2 p) { return AaInsideContent(p) && EdgeV(p) > 0.5; }
+
+bool OnePixelHorizontalEdge(int2 anchor)
+{
+    return EdgeHAt(anchor) && !EdgeHAt(anchor + int2(-1, 0)) && !EdgeHAt(anchor + int2(1, 0));
+}
+
+bool OnePixelVerticalEdge(int2 anchor)
+{
+    return EdgeVAt(anchor) && !EdgeVAt(anchor + int2(0, -1)) && !EdgeVAt(anchor + int2(0, 1));
+}
+
+bool True45Corner(int2 p)
+{
+    return EdgeHAt(p) && EdgeVAt(p) && DiagonalFlag(p) > 0.5 &&
+           OnePixelHorizontalEdge(p) && OnePixelVerticalEdge(p);
 }
 
 // A one-pixel feature (a glyph stem, a railing, a thin highlight) has the background one texel beyond its far side.
@@ -104,7 +125,12 @@ float HorizontalWeight(int2 p, bool north, int maxSteps)
     if (dL > 0 && dR > 0) return 0.0;                    // interior of the run
     const int len = dL + dR + 1;
 #if AA_DIRECTIONAL
-    if (len == 1 && DiagonalFlag(p) > 0.5 && !IsDiagonalCorner(p)) return 0.0;
+    if (len == 1 && DiagonalFlag(p) > 0.5)
+    {
+        const bool cornerAbove = True45Corner(anchor);
+        const bool cornerBelow = True45Corner(anchor + int2(0, 1));
+        if ((cornerAbove || cornerBelow) && !True45Corner(p)) return 0.0;
+    }
 #endif
     float w = 0.5 / sqrt(float(len));
     if (aaProtectText != 0 || aaProtectHud != 0)
@@ -126,7 +152,12 @@ float VerticalWeight(int2 p, bool west, int maxSteps)
     if (dT > 0 && dB > 0) return 0.0;
     const int len = dT + dB + 1;
 #if AA_DIRECTIONAL
-    if (len == 1 && DiagonalFlag(p) > 0.5 && !IsDiagonalCorner(p)) return 0.0;
+    if (len == 1 && DiagonalFlag(p) > 0.5)
+    {
+        const bool cornerLeft = True45Corner(anchor);
+        const bool cornerRight = True45Corner(anchor + int2(1, 0));
+        if ((cornerLeft || cornerRight) && !True45Corner(p)) return 0.0;
+    }
 #endif
     float w = 0.5 / sqrt(float(len));
     if (aaProtectText != 0 || aaProtectHud != 0)

@@ -33,7 +33,7 @@ namespace moonsr {
 enum class AaMode : uint32_t {
     Off = 0,
     Spatial = 1,      // T1: edge-directed luma blend (cheapest)
-    Directional = 2,  // T2 prototype: corner-gated staircase coverage; not yet the SMAA area lookup
+    Directional = 2,  // T2: roofline-safe one-texel 45-degree corner gate; not yet the SMAA area lookup
     Temporal = 3,     // T3 research: motion-compensated history over the spatial result
 };
 enum class AaQuality : uint32_t { Performance = 0, Balanced = 1, Quality = 2 };
