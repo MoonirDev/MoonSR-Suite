@@ -4,6 +4,25 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-28 - SMAA L/U/Z area lookup experiment for Directional
+
+- Implemented the orthogonal SMAA area primitive in `aa_weights_ps.hlsl` (`SmaaLineArea`, `SmaaArea`) behind
+  `AA_SMAA_AREA=1`. It detects L/U/Z patterns from the crossing-edge sides at both ends of a run and evaluates the
+  line area at the end pixels. `shaders/CMakeLists.txt` compiles it as `g_ps_aa_weights_directional_smaa`.
+- Comparison (1280x720, 4x supersample, Balanced 0.70): one-texel gate score 82.9, dPSNR +5.180, step 0.308, roofline
+  0.8616, 1080p/1440p 0.164/0.283 ms; SMAA area score 81.3, dPSNR **+5.710**, step 0.238, roofline 0.8684,
+  0.190/0.330 ms. The area model is closer to the ground truth but less aggressive and slower.
+- The second-pixel area extension was measured and rejected: fast checks still passed, but the 4 px checker high-pass
+  fell to 0.924 and max change rose to 36. The endpoint-only area path preserves the checker at 1.000/11.
+- Decision: keep the one-texel gate as the shipping Directional rule (`AA_SMAA_AREA=0`); retain the area variant as a
+  compiled research path for a future weighted blend or full SMAA area texture. Spatial and the 70 % default unchanged.
+- Verified: default fast checks pass (edge_20 0.609, edge_45 0.652, text 0.00 %, texture 1.000), suite top eligible
+  still Directional at 82.9. No version bump or release.
+- Next: owner review of the one-texel Directional crops; if the more accurate area model is preferred, tune a weighted
+  blend between the L/U/Z area and the tuned 0.5/sqrt falloff.
+
+---
+
 ## 2026-11-28 - Directional roofline fix: true one-texel corners only
 
 - The Directional gate previously treated every one-texel step as a 45-degree corner. A shallow roofline step has a

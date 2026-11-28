@@ -827,8 +827,26 @@ Measured with the ground-truth suite (Balanced, strength 0.70, threshold 0.10, 1
 The directional mode is visually the correct shape at 45 degrees (one partial pixel close to the area ground truth
 instead of the spatial two-pixel band) and now passes the 4.6-degree roofline gate as well. It is **eligible and the
 suite's top candidate**, but the product default remains Spatial at 70 % until the owner reviews the 4x crops and
-real captures. The next Directional refinement would be the full SMAA Z/U area lookup, which can replace the
-one-texel corner rule with a continuous area model.
+real captures.
+
+### SMAA area lookup experiment
+
+The SMAA-style orthogonal L/U/Z area lookup is implemented in `aa_weights_ps.hlsl` behind `AA_SMAA_AREA=1` and
+compiled as the research variant `g_ps_aa_weights_directional_smaa`. It detects the crossing-edge pattern at the two
+ends of a run and evaluates the published line-area primitive at the end pixels. The shipping Directional shader keeps
+`AA_SMAA_AREA=0` and the one-texel gate.
+
+| Metric | One-texel gate (shipping) | SMAA area |
+|---|---:|---:|
+| dPSNR / dSSIM | +5.180 / +0.0003 | **+5.710 / +0.0004** |
+| Step reduction | **0.308** | 0.238 |
+| Score | **82.9** | 81.3 |
+| Roofline | **0.8616** | 0.8684 |
+| 1080p / 1440p | **0.164 / 0.283 ms** | 0.190 / 0.330 ms |
+
+The area path is closer to the ground truth but less aggressive, so it leaves a stronger staircase and costs more. A
+second-pixel area extension was rejected because it blurred the 4 px checker (high-pass 0.924). Keep the one-texel
+gate for now; the area variant is retained for a future weighted blend or full SMAA area texture and owner review.
 
 ### Temporal
 

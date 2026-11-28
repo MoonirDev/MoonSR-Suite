@@ -216,8 +216,9 @@ spatial** (D19): 0.70 is a statistical tie with the 0.60 ground-truth top and ke
 (the gate now requires both crossing runs to be one texel), it improves the area ground truth from +1.59 to
 **+5.18 dB**, produces one partial pixel at 45 degrees, and passes the 4.6-degree roofline gate at **0.8616** (bound
 0.90). It is **eligible and the suite's top candidate** (score 82.9 vs 52.9), but the product default remains Spatial
-at 70 % until the owner reviews the crops and real captures. The next Directional refinement is the full SMAA-style
-Z/U area lookup, not more weight.
+at 70 % until the owner reviews the crops and real captures. The SMAA-style L/U/Z area lookup is implemented behind
+`AA_SMAA_AREA=1`; it improves dPSNR to +5.71 but lowers the step reduction to 0.238 (score 81.3 vs 82.9) and costs
+0.190/0.330 ms, so the one-texel gate remains the shipping Directional rule. See BENCHMARKS.md for the comparison.
 
 Temporal is an experimental T3a/T3b scaffold in `aa_temporal.md`: `AaMotionInput`, history reprojection, 3x3 clamp
 plus centre guard, HUD/scene-cut fallbacks, generated-frame policy and moving gates. It runs on real frames only,

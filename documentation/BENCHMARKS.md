@@ -2950,3 +2950,34 @@ The previous Directional build failed at 0.974 on the same roofline scene. The 4
 pixel close to the area ground truth (`34 154 218` versus GT `34 149 218`; the spatial default is `34 98 154 218`).
 Text/HUD, exact edges, 4 px texture and the 20-70 degree fast checks are unchanged. Directional is the suite's top
 eligible candidate; the product default remains Spatial at 70 % until the owner reviews the 4x crops and real captures.
+
+## Directional SMAA area-lookup comparison (2026-11-28)
+
+Unreleased research after the one-texel Directional commit, commit in the working tree. The SMAA-style orthogonal
+area lookup is implemented in `aa_weights_ps.hlsl` behind `AA_SMAA_AREA=1` and compiled as
+`g_ps_aa_weights_directional_smaa`; the shipping Directional variant keeps `AA_SMAA_AREA=0` and the one-texel gate.
+
+The area path detects an L (one crossing), U (both crossings on the same side) or Z (opposite sides) pattern from
+the crossing-edge sides at the two ends of a run. It then evaluates the orthogonal line-area primitive at the end
+pixels. The second-pixel extension was also measured and rejected: it touched the 4 px checker (high-pass 0.924,
+max change 36) even though the fast gate passed.
+
+Ground-truth suite, Balanced, 0.70, 1280x720, 4x supersample:
+
+| Metric | One-texel gate (shipping) | SMAA area experiment |
+|---|---:|---:|
+| Mean dPSNR vs area GT | +5.180 | **+5.710** |
+| Mean dSSIM vs area GT | +0.0003 | **+0.0004** |
+| Mean step reduction | **0.308** | 0.238 |
+| Score | **82.9** | 81.3 |
+| Roofline step ratio (gate <= 0.90) | **0.8616** | 0.8684 |
+| 1080p / 1440p | **0.164 / 0.283 ms** | 0.190 / 0.330 ms |
+| Fast `--aa` (edge_20 / edge_45) | **0.609 / 0.652** | 0.772 / 0.652 |
+| 4 px texture | **1.000** | 1.000 |
+| Eligible | yes, top | yes |
+
+The exact line area is closer to the area ground truth and improves PSNR/SSIM, but it is less aggressive: the
+staircase step reduction falls from 0.308 to 0.238 and the suite's weighted score drops from 82.9 to 81.3. It also
+costs about 0.026-0.047 ms more. The one-texel gate therefore remains the shipping Directional rule; the area path is
+kept as a compiled research variant for a future weighted blend or a full SMAA area texture. The spatial mode and the
+70 % default are unchanged.

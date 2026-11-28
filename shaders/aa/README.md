@@ -6,14 +6,15 @@ Spatial tier T1 (experimental): a pattern-based morphological filter, written fr
 | File | Pass | Output |
 |---|---|---|
 | `aa_edge_ps.hlsl` | luma edge detection, local-contrast adaptation, thin-stroke and diagonal flags | RGBA8: R vertical edge, G horizontal edge, B thin stroke, A diagonal step |
-| `aa_weights_ps.hlsl` | run-length search along each edge, coverage weight at the two ends; compiled again with `AA_DIRECTIONAL=1` for the 45° corner gate | RGBA8: R north, G south, B west, A east |
+| `aa_weights_ps.hlsl` | run-length search along each edge, coverage weight at the two ends; compiled again with `AA_DIRECTIONAL=1` for the 45° corner gate and with `AA_SMAA_AREA=1` for the research L/U/Z area lookup | RGBA8: R north, G south, B west, A east |
 | `aa_blend_ps.hlsl` | neighbourhood blend, edge/weight/split debug views | final image |
 | `aa_temporal_ps.hlsl` | motion-cell reprojection, 3x3 clamp, centre-mismatch guard, confidence/HUD/scene-cut | final temporal image |
 | `aa_stats_cs.hlsl` | hard-edge density on a 128x128 sample grid | two counters |
 
 `aa_common.hlsli` holds the 96-byte `AaConstants` block (mirrored in `src/aa/aa_pass.cpp`) and the content clamp. The
 filter runs at the resolution it receives: after upscaling (default) at output resolution, or before it at game
-resolution. Spatial is the default; Directional is an experimental roofline-safe one-texel 45° corner gate; Temporal is an experimental
+resolution. Spatial is the default; Directional is an experimental roofline-safe one-texel 45° corner gate (the
+`AA_SMAA_AREA=1` L/U/Z area variant is compiled for comparison but not selected); Temporal is an experimental
 T3a scaffold (motion-compensated history on real frames, Spatial fallback otherwise) documented in
 `documentation/research/aa_temporal.md`.
 
