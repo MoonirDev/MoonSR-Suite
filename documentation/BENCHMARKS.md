@@ -2984,7 +2984,7 @@ kept as a compiled research variant for a future weighted blend or a full SMAA a
 
 ## Temporal T3c edge-only motion refinement (2026-11-28)
 
-Unreleased work after the Temporal T3b commit, commit in the working tree. Temporal remains experimental and is not
+Unreleased work after the Temporal T3b commit, commit `86d9f8d`. Temporal remains experimental and is not
 the default. T3c searches a **five-candidate cardinal cross** (centre plus four direct neighbours) around the cell
 vector. The search is restricted to thin-stroke pixels (B) and low-confidence edges; broad confident edges keep the
 cell vector. Each candidate is scored by a five-tap luma match between the current spatial result and the reprojected
