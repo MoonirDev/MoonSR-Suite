@@ -3033,7 +3033,7 @@ Live 1280x720: `moonsr_cli --aa temporal` reported `in effect temporal`, 0.211 m
 
 ## Temporal T3d generated-frame policy and budget decision (2026-11-28)
 
-Unreleased work after the T3c moving-cost commit, commit in the working tree. Temporal remains experimental and is not
+Unreleased work after the T3c moving-cost commit, commit `b961c4b`. Temporal remains experimental and is not
 the default. T3d chooses the **explicit spatial fallback** for generated frames rather than a per-phase vector:
 
 - a generated frame passes a non-null `AaMotionInput` with `realFrame=false`;
