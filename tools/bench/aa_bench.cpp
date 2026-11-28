@@ -477,6 +477,7 @@ AaSettings DefaultSettings(const AaBenchOptions& o) {
     s.debugView = o.debugView == 1   ? AaDebugView::EdgeMask
                 : o.debugView == 2   ? AaDebugView::BlendWeight
                 : o.debugView == 3   ? AaDebugView::Split
+                : o.debugView == 4   ? AaDebugView::TemporalRefine
                                      : AaDebugView::None;
     return s;
 }
@@ -619,6 +620,15 @@ void GenStaticOverlay(Image& im, std::vector<uint8_t>& mask) {
             }
         }
     }
+}
+
+// A one-pixel railing over a panning background. The background moves left by 4 px/frame (the field is +4); the
+// railing moves left by 3 px/frame, so the cell vector is one texel wrong at the railing. The railing is not in the
+// static mask and is the T3c refinement target.
+void GenRailingScene(const Image& base, uint32_t backgroundOffset, int railX, uint32_t W, uint32_t H, Image& out) {
+    out = CropPan(base, backgroundOffset, W, H);
+    for (uint32_t y = 0; y < H; ++y)
+        SetPx(out, railX, static_cast<int>(y), 246, 246, 246);
 }
 
 void DilateMask(std::vector<uint8_t>& mask, uint32_t W, uint32_t H, int radius) {
@@ -905,6 +915,77 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     printf("  %-24s band mean %6.3f  band max %3d  protected max %3d  %s\n", "HUD/thin overlay (4 px)", bandMean,
            bandMax, hudMax, hudOk ? "pass" : "FAIL");
     if (!hudOk) ++failures;
+
+    // 10. Unmasked moving 1-px railing: background +4 px/frame, railing +3 px/frame. The field is one texel wrong at
+    // the railing; T3c should refine it and must not leave a trail.
+    ht.pass->Reset();
+    std::vector<uint8_t> zeroMask(static_cast<size_t>(W) * H, 0);
+    double railMean = 0.0, railChanged = 0.0;
+    int railMax = 0, railFrames = 0, railX = 0;
+    Image lastRail;
+    for (int i = 0; i < 7; ++i) {
+        const uint32_t offset = 16 + static_cast<uint32_t>(4 * i);
+        railX = 100 - 3 * i;
+        Image frame;
+        GenRailingScene(base, offset, railX, W, H, frame);
+        std::vector<uint8_t> band(static_cast<size_t>(W) * H, 0);
+        for (uint32_t y = 0; y < H; ++y)
+            for (int x = std::max(0, railX - 4); x <= std::min<int>(static_cast<int>(W) - 1, railX + 4); ++x)
+                band[static_cast<size_t>(y) * W + x] = 1;
+        ht.Upload(frame);
+        hs.Upload(frame);
+        ht.UploadMask(zeroMask);
+        ht.UploadMotion(4, 0, false);
+        AaMotionInput m = ht.MotionInput(true, false);
+        if (!ht.Apply(&m) || !ht.Read(cur) || !hs.Apply() || !hs.Read(spatialOut)) {
+            printf("error: railing Apply/read failed\n");
+            ++failures;
+            break;
+        }
+        if (i >= 2) {
+            const MaskChange d = MaskPixelChange(spatialOut, cur, band);
+            railMean += d.meanAbs;
+            railMax = std::max(railMax, d.maxDiff);
+            railChanged += d.changedPct;
+            ++railFrames;
+        }
+        lastRail = std::move(frame);
+        if (o.saveImages && !o.outDir.empty() && i == 6) {
+            std::error_code ec;
+            fs::create_directories(o.outDir, ec);
+            WritePng((o.outDir / "temporal_railing.png").wstring(), cur, err);
+            WritePng((o.outDir / "spatial_railing.png").wstring(), spatialOut, err);
+        }
+    }
+    railMean /= std::max(1, railFrames);
+    railChanged /= std::max(1, railFrames);
+
+    // Prove the T3c path is doing work: the debug view marks pixels where the 3x3 refinement beat the cell vector.
+    AaSettings debug = temporal;
+    debug.debugView = AaDebugView::TemporalRefine;
+    ht.pass->SetSettings(debug);
+    Image debugOut;
+    for (int k = 0; k < 2; ++k) {
+        ht.Upload(lastRail);
+        ht.UploadMask(zeroMask);
+        ht.UploadMotion(4, 0, false);
+        AaMotionInput m = ht.MotionInput(true, false);
+        if (!ht.Apply(&m)) { printf("error: railing debug Apply failed\n"); ++failures; break; }
+    }
+    int refined = 0;
+    if (ht.Read(debugOut)) {
+        for (size_t k = 0; k < debugOut.px.size(); k += 4)
+            if (debugOut.px[k + 2] > 128) ++refined;
+        if (o.saveImages && !o.outDir.empty()) {
+            std::error_code ec;
+            fs::create_directories(o.outDir, ec);
+            WritePng((o.outDir / "temporal_refine.png").wstring(), debugOut, err);
+        }
+    }
+    const bool railOk = railFrames == 5 && railMean <= 0.5 && railMax <= 16 && railChanged <= 5.0 && refined > 0;
+    printf("  %-24s band mean %6.3f  band max %3d  changed %5.2f %%  refined %4d  %s\n", "railing (1px, +3 vs +4)",
+           railMean, railMax, railChanged, refined, railOk ? "pass" : "FAIL");
+    if (!railOk) ++failures;
 
     printf("  temporal history: %u real frame(s) after the exact pan; mode in effect now: %s\n",
            afterExact.historyFrames, fallbackStats.modeInEffect == AaMode::Spatial ? "Spatial (fallback)" : "Temporal");

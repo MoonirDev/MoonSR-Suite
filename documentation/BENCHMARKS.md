@@ -2981,3 +2981,47 @@ staircase step reduction falls from 0.308 to 0.238 and the suite's weighted scor
 costs about 0.026-0.047 ms more. The one-texel gate therefore remains the shipping Directional rule; the area path is
 kept as a compiled research variant for a future weighted blend or a full SMAA area texture. The spatial mode and the
 70 % default are unchanged.
+
+## Temporal T3c edge-only motion refinement (2026-11-28)
+
+Unreleased work after the Temporal T3b commit, commit in the working tree. Temporal remains experimental and is not the
+default. T3c adds a 3x3 integer candidate search around the cell vector, restricted to pixels where the spatial edge
+mask (R/G edge or B thin-stroke flag) is active and the cell confidence is above 0.35. Each candidate is scored by a
+five-tap luma match between the current spatial result and the reprojected history; a candidate replaces the cell
+vector only if it reduces the error by more than 0.03. A base error below 0.06 skips the search, so valid motion and
+flat areas pay only the five-tap check. The edge mask is bound at t1; `AaDebugView::TemporalRefine` (`--aa-view refine`)
+marks refined pixels.
+
+New unmasked 1-px railing sequence: background +4 px/frame, railing +3 px/frame, uniform +4 cell field. The band is
+the 9 px around the current railing.
+
+| Check | Result | Gate |
+|---|---|---|
+| Railing band, temporal vs spatial | mean 0.043, max 7, changed 1.25 % | mean <= 0.5, max <= 16, changed <= 5 % |
+| Refined pixels (debug view) | **2,965** on the 640x360 railing frame | > 0 |
+
+The other Temporal gates after T3c:
+
+| Check | Result |
+|---|---|
+| Static flicker | mean 0.000, max 0 |
+| Exact 4 px pan | mean 0.000, max 0, changed 0.00 % |
+| Zero-vector mismatch | mean 0.015, max 7, changed 0.29 % |
+| Scene cut / generated / no motion | spatial result, max 0 |
+| Stop/start | mean 0.000, max 0 |
+| Zoom 0.5 %/frame | mean 0.307, max 7, changed 4.40 % |
+| Rotation 0.23 deg/frame | mean 0.389, max 7, changed 5.19 % |
+| Static HUD overlay | protected max 0; band mean 0.002, max 7 |
+
+Cost with the temporal pass and T3c active (timestamp median, otherwise idle GPU):
+
+| Resolution | Whole AA stage |
+|---|---:|
+| 1920x1080 | 0.290 ms |
+| 2560x1440 | 0.566 ms |
+
+That is inside the 0.3 / 0.6 ms stage budget, but the 1440p figure is close to the bound. Live 1280x720:
+`moonsr_cli --aa temporal` reported `in effect temporal`, 0.226 ms, 365 captured / 364 presented, 0 dropped, clean Idle
+on the test pattern. The refinement is edge-only and stops when the cell vector already matches; a busier moving edge
+field or a larger search radius needs a cheaper match before it is enabled. The spatial and Directional tiers are
+unchanged.

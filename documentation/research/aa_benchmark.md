@@ -220,8 +220,9 @@ at 70 % until the owner reviews the crops and real captures. The SMAA-style L/U/
 `AA_SMAA_AREA=1`; it improves dPSNR to +5.71 but lowers the step reduction to 0.238 (score 81.3 vs 82.9) and costs
 0.190/0.330 ms, so the one-texel gate remains the shipping Directional rule. See BENCHMARKS.md for the comparison.
 
-Temporal is an experimental T3a/T3b scaffold in `aa_temporal.md`: `AaMotionInput`, history reprojection, 3x3 clamp
-plus centre guard, HUD/scene-cut fallbacks, generated-frame policy and moving gates. It runs on real frames only,
+Temporal is an experimental T3a/T3b/T3c scaffold in `aa_temporal.md`: `AaMotionInput`, history reprojection, 3x3 clamp
+plus centre guard, HUD/scene-cut fallbacks, generated-frame policy, edge-only 3x3 motion refinement and moving gates.
+It runs on real frames only,
 keeps the history across generated frames and falls back to Spatial with a reason when the local field is missing.
 The suite marks Temporal ineligible because it has no motion field; the moving gates are run with
 `moonsr_bench --aa --aa-mode temporal`. See BENCHMARKS.md.

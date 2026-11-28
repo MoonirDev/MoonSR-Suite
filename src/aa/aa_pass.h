@@ -37,7 +37,7 @@ enum class AaMode : uint32_t {
     Temporal = 3,     // T3 research: motion-compensated history over the spatial result
 };
 enum class AaQuality : uint32_t { Performance = 0, Balanced = 1, Quality = 2 };
-enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split };
+enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split, TemporalRefine };
 
 // Every field is clamped by the implementation. Ranges and defaults: research note section 7.2.
 // The edge thresholds are internal tuning constants (no UI): a relative luma contrast of 0.10 with an absolute floor of

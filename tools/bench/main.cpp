@@ -195,7 +195,7 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
             if (o.aaMode == 0) return false;
         }
         else if (a == "--aa-no-protect") o.aaProtect = false;
-        else if (a == "--aa-view") { if (!(v = need(i))) return false; o.aaView = std::strcmp(v, "edges") == 0 ? 1 : std::strcmp(v, "weights") == 0 ? 2 : std::strcmp(v, "split") == 0 ? 3 : 0; }
+        else if (a == "--aa-view") { if (!(v = need(i))) return false; o.aaView = std::strcmp(v, "edges") == 0 ? 1 : std::strcmp(v, "weights") == 0 ? 2 : std::strcmp(v, "split") == 0 ? 3 : std::strcmp(v, "refine") == 0 ? 4 : 0; }
         else if (a == "--aa-image") { if (!(v = need(i))) return false; o.aaImages.push_back(v); o.aa = true; }
         else if (a == "--aa-suite") o.aaSuite = true;
         else if (a == "--aa-sweep") { o.aaSuite = true; o.aaSweep = true; }

@@ -4,6 +4,28 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-28 - Temporal T3c: edge-only 3x3 motion refinement and railing gate
+
+- Temporal pass: bind the spatial edge/stroke mask at t1; on pixels with an edge or thin-stroke flag and confidence >
+  0.35, refine the cell vector by a 3x3 integer search. Each candidate is scored by a five-tap luma match between the
+  current spatial result and the reprojected history; use it only if it improves the error by >0.03. A base error
+  below 0.06 skips the search, so valid motion and flat areas pay only the five-tap check.
+- Added `AaDebugView::TemporalRefine` (CLI `--aa-view refine`): red marks refined pixels. The new railing test reports
+  **2,965 refined pixels** on the 640x360 frame, proving the search changes the vector.
+- New unmasked railing sequence: background +4 px/frame, railing +3, uniform +4 field. Temporal stays on the spatial
+  result in the 9-px band (mean 0.043, max 7, changed 1.25 %) and leaves no trail.
+- All T3a/T3b gates still pass; zoom/rotation means moved slightly (0.307/0.389) and the zero-vector mismatch is
+  0.015/0.29 %, still inside the bounds. HUD protected pixels remain exact.
+- Cost: 0.290 ms at 1080p and 0.566 ms at 1440p for the whole AA stage (T3b was 0.230/0.446). It is inside the
+  0.3/0.6 ms budget but close at 1440p. Live 1280x720 temporal reported 0.226 ms, 365 captured / 364 presented,
+  0 dropped, clean Idle.
+- Docs: aa_temporal (T3c pipeline, gates, milestones, cost), BENCHMARKS, this log. Temporal remains experimental and
+  not the default. No version bump or release.
+- Next: a cheaper match (fewer taps/candidates or a lower edge budget) before a larger search, real-capture owner
+  review, and the T3d generated-frame policy.
+
+---
+
 ## 2026-11-28 - SMAA L/U/Z area lookup experiment for Directional
 
 - Implemented the orthogonal SMAA area primitive in `aa_weights_ps.hlsl` (`SmaaLineArea`, `SmaaArea`) behind

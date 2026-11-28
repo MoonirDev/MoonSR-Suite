@@ -93,7 +93,8 @@ AaSettings Sanitize(const AaSettings& in) {
     AaSettings s = in;
     if (static_cast<uint32_t>(s.mode) > static_cast<uint32_t>(AaMode::Temporal)) s.mode = AaMode::Off;
     if (static_cast<uint32_t>(s.quality) > static_cast<uint32_t>(AaQuality::Quality)) s.quality = def.quality;
-    if (static_cast<uint32_t>(s.debugView) > static_cast<uint32_t>(AaDebugView::Split)) s.debugView = AaDebugView::None;
+    if (static_cast<uint32_t>(s.debugView) > static_cast<uint32_t>(AaDebugView::TemporalRefine))
+        s.debugView = AaDebugView::None;
     s.strength = ClampFinite(s.strength, 0.0f, 1.0f, def.strength);
     s.edgeThreshold = ClampFinite(s.edgeThreshold, 0.02f, 0.5f, def.edgeThreshold);
     s.edgeThresholdMin = ClampFinite(s.edgeThresholdMin, 0.0f, 0.2f, def.edgeThresholdMin);
@@ -628,10 +629,12 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
         ctx->PSSetShaderResources(4, 1, &motionSrv);
         ctx->PSSetShaderResources(5, 1, &statsSrv);
         ctx->PSSetShaderResources(6, 1, &maskSrv);
+        ID3D11ShaderResourceView* edgeSrv = targets_.edgeSrv.Get();
+        ctx->PSSetShaderResources(1, 1, &edgeSrv);
         ctx->Draw(3, 0);
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
-        ID3D11ShaderResourceView* nullSrvs7[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        ctx->PSSetShaderResources(0, 7, nullSrvs7);
+        ID3D11ShaderResourceView* nullSrvs8[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 8, nullSrvs8);
         if (updateHistory && dstTexture) {
             ctx->CopyResource(history_.history.Get(), dstTexture.Get());
             historyValid_ = true;

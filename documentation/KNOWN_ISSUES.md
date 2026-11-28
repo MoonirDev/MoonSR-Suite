@@ -260,20 +260,20 @@ Still open:
   passes the fast regression, and now passes the 4.6-degree roofline gate at 0.8616 (bound 0.90). It is eligible and
   the suite's top candidate (score 82.9 vs 52.9), but it is still experimental and not the product default until the
   owner reviews the 4x crops and real captures. The next refinement is the full SMAA-style Z/U area lookup.
-- Temporal T3a is implemented as an experimental mode: `AaMotionInput`, destination-format history, slice-1
-  reprojection, 3x3 clamp plus centre-mismatch guard, confidence/residual, HUD mask and scene-cut reset. It runs on real
-  frames only and keeps the history across generated frames, which are spatial-only. The moving gates pass: exact 4 px
-  pan mean 0.000, zero-vector mismatch mean 0.013 / max 7 / changed 0.25 %, scene cut and generated frame max 0,
-  no-motion fallback exact. T3b adds stop/start (max 0), zoom (mean 0.292/max 7), rotation (mean 0.367/max 7) and a
-  static overlay (protected max 0, band max 7). Cost is 0.230 ms at 1080p and 0.446 ms at 1440p for the whole stage;
-  live 1280x720 reported 0.20 ms with no drops. See BENCHMARKS.md and `documentation/research/aa_temporal.md`.
-- Temporal limits: the frame generator's field is 8 px cells, so an unmasked one-pixel railing or glyph stem cannot be
-  followed; the guard rejects the history there instead of ghosting, which means those pixels gain no temporal benefit.
-  A local generator on the AA GPU is required: a remote generator, frame generation on another GPU, or AA on another
-  GPU falls back to Spatial with a reason. T3b now covers synthetic pan, 0.5 %/frame zoom, 0.23°/frame rotation,
-  stop/start and a static 1-px rule/glyph overlay over a pan (protected pixels exact; 4 px band max 7). There is still
-  no unmasked thin-feature sequence and no real-capture review; the static suite marks Temporal ineligible because it
-  has no motion field. T3a/T3b are not the default and are not a DLAA-class claim.
+- Temporal T3a/T3b/T3c is implemented as an experimental mode: `AaMotionInput`, destination-format history, slice-1
+  reprojection, 3x3 clamp plus centre-mismatch guard, confidence/residual, HUD mask, scene-cut reset and an edge-only
+  3x3 per-pixel refinement. It runs on real frames only and keeps the history across generated frames, which are
+  spatial-only. The moving gates pass: exact 4 px pan mean 0.000, zero-vector mismatch mean 0.015 / max 7 / changed
+  0.29 %, zoom mean 0.307, rotation mean 0.389, stop/start max 0, static overlay protected max 0, and the new unmasked
+  railing band mean 0.043/max 7 with **2,965 refined pixels**. Cost is 0.290 ms at 1080p and 0.566 ms at 1440p for the
+  whole stage; live 1280x720 reported 0.226 ms, 365 captured / 364 presented, 0 dropped. See BENCHMARKS.md and
+  `documentation/research/aa_temporal.md`.
+- Temporal limits: the frame generator's field is 8 px cells. T3c's 3x3 search corrects a one-texel cell-vector miss
+  on edges and thin strokes, but cannot follow a one-pixel feature with a larger relative motion. The 1440p stage cost
+  is close to the 0.6 ms bound; a larger search or a busier edge field needs a cheaper match. A local generator on the
+  AA GPU is required: a remote generator, frame generation on another GPU, or AA on another GPU falls back to Spatial
+  with a reason. Real-capture review is still open; the static suite marks Temporal ineligible because it has no motion
+  field. T3a/T3b/T3c are not the default and are not a DLAA-class claim.
 - Real-game material exists: 120-frame recordings of Helldivers 2 (game AA off, TAA, DLAA, two MoonSR AA runs) and
   Black Mesa (game AA off, two MoonSR AA runs), measured in BENCHMARKS.md. Two games, no ground truth, and the runs are
   not the same camera pose, so there is no objective quality score and no head-to-head against the game's TAA.
