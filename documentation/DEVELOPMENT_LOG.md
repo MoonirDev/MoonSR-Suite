@@ -4,6 +4,12 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-29: MoonSR v2 name and exact-output optimization
+
+- "MoonSR (experimental)" is now "MoonSR v2"; settings saved under the old names still select it (checked with four settings files).
+- Render -0.02 to -0.12 ms and motion estimator -0.025 to -0.06 ms on the RTX 5060 with bit-identical output. Details and the
+  trials that did not help: BENCHMARK_FRAMEWORK.md.
+
 ## 2026-11-28 - Temporal T3d generated-frame fallback and budget decision
 
 - Contract: a generated frame passes a non-null `AaMotionInput` with `realFrame=false`. Temporal returns the spatial

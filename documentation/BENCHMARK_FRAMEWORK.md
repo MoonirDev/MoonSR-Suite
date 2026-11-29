@@ -1464,3 +1464,34 @@ build; variant=528384 reproduces the previous default.
 Helldivers 2 aligned replay (24 native frames, box-downsampled to 720p, concentration 0.739), previous -> new default: PSNR
 32.196 -> 32.189, SSIM 0.94997 -> 0.94988, flicker 0.7851 -> 0.7947, LPIPS 0.03870 -> 0.03786 (11 frames). Seed Spatial:
 32.365, 0.95410, 0.6979, 0.03685. A trade, not a clear gain; MoonSR stays behind its Spatial stage on this clip.
+
+### Exact-output optimization of MoonSR v2 and the motion estimator (2026-11-29, branch perf/upscaler, base d60bfb9)
+
+Every change keeps the output bit for bit. FNV-1a of all output frames, base against new:
+RTX 5060 147/147 (7 recorded clips, 36 synthetic cases, 96 research-variant cases, 8 at 1440p); RTX A400 15/15; Radeon
+iGPU 15/15. Frame generation, every saved PNG: RTX A400 1,981 (performance 0.25 / 0.5 / 0.75 / 1, balanced 0.5 / 1,
+quality 0.5) and Radeon 566 (performance and quality 0.5), none different.
+
+Time, RTX 5060, driver 32.0.16.2114, 1280x720 -> 1920x1080, 8 alternating runs, medians (paired median in brackets), ms:
+
+| Clip | Render | Motion estimator |
+|---|---|---|
+| TAA interior | 0.7239 -> 0.6132 (-0.1112) | 0.4196 -> 0.3941 (-0.0254) |
+| TAA exterior | 0.7255 -> 0.6103 (-0.1150) | 0.4147 -> 0.3719 (-0.0431) |
+| TAA forest | 0.7145 -> 0.5934 (-0.1210) | 0.4153 -> 0.3816 (-0.0360) |
+| Helldivers 2 | 0.6224 -> 0.6025 (-0.0198) | 0.4148 -> 0.3547 (-0.0603) |
+| UI | 0.7358 -> 0.6289 (-0.1068) | 0.4291 -> 0.3906 (-0.0376) |
+| Lab chart | 0.6199 -> 0.5685 (-0.0514) | 0.4100 -> 0.3709 (-0.0400) |
+| Particles | 0.7511 -> 0.6373 (-0.1135) | 0.4371 -> 0.4073 (-0.0298) |
+
+The Helldivers 2 Render pairs range from -0.268 to +0.220 (the GPU clock changed between some runs); its median is less
+certain than the others. Isolated passes: no game was running.
+
+What changed: alsr_motion skips candidates whose penalties alone reach the best score, loads each RGBA32F cell once, and
+skips the overlay search and the unchanged test where they cannot change the result; alsr_prep skips the overlay test
+where the evidence ends at 0 either way; fg_hudmask works in stages and stops when a group must be 0; fg_motionfrac
+fetches each texel once; fg_regularize skips candidates equal to the block's own vector.
+
+Tried, exact, but not faster (not kept): gathers for the 2x2 clamp and for the seed, a gated update, a 3x3 range shared
+between residual and update, cached weights in alsr_cellrefine, skipping HUD fetches in search / regularize / refine,
+reading motion candidates from the local cell array.

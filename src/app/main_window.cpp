@@ -1569,7 +1569,9 @@ void MainWindow::ApplySettingsToUi() {
     for (size_t i = 0; i < scalers_.size() && !found; ++i) {
         // Settings store the display name. The temporal scaler was called "Moon ALSR (experimental)", then
         // "MoonSR (experimental)" (up to 1.2.1) and is now "MoonSR v2".
-        const bool legacyAlsr = scalers_[i].kind == ScalerKind::MoonALSR && (settings_.scalerName.rfind(L"Moon ALSR", 0) == 0 || settings_.scalerName == L"MoonSR (experimental)");
+        const bool legacyAlsr = scalers_[i].kind == ScalerKind::MoonALSR &&
+                                (settings_.scalerName.rfind(L"Moon ALSR", 0) == 0 ||
+                                 settings_.scalerName == L"MoonSR (experimental)");
         if (!settings_.scalerName.empty() && (settings_.scalerName == scalers_[i].name || legacyAlsr)) {
             scalerSel = static_cast<int>(i);
             found = true;
@@ -3497,7 +3499,7 @@ void MainWindow::UpdateAlsrUi() {
             case ScalerKind::Lanczos: d = L"Lanczos-3 over 36 pixels. The sharpest classic filter; can ring on hard edges. Cheap."; break;
             case ScalerKind::MoonSRSpatial: d = L"MoonSR's edge-aware single-frame upscaler. Works on any game, no motion needed."; break;
             case ScalerKind::MoonALSR: d = L"Temporal: rebuilds detail from several frames using estimated motion. Best on steady "
-                                           L"camera movement; heaviest (about 0.75 ms at 1080p on an RTX 5060)."; break;
+                                           L"camera movement; heaviest (about 0.6 ms at 1080p on an RTX 5060, plus motion estimation)."; break;
             default: break;
             }
         }
