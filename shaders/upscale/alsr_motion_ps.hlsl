@@ -225,7 +225,7 @@ PsOut main(VsOut i)
     // estimation noise of that size is below what accumulation can use. (Measured: without the snap a few pixels of a
     // static scene kept changing by up to 3 levels on the Radeon iGPU.)
     float2 vo = length(v) < 0.02 ? float2(0, 0) : v;
-    if ((gU1.w & 1024u) == 0) {
+    [branch] if ((gU1.w & 1024u) == 0 && any(vo != 0.0)) {
         // Unchanged input: where the 5-tap blurred luma equals the previous FRAME's (not the history reference's)
         // within 2e-4 (0.05 of an 8-bit level), nothing moved; v = 0 exactly. Needed because at non-integer scales the
         // registration reference (resampled history) differs slightly from the frame it came from and Lucas-Kanade

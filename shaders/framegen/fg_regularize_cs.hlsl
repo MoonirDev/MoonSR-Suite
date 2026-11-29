@@ -44,8 +44,11 @@ void Regularize(Texture2D<float> src, Texture2D<float> ref, uint3 gid, uint tid)
     const float s = src.Load(int3(ClampI(p, gSrcSize), 0));
     [unroll] for (uint k = 0; k < 9; ++k) {
         const float2 uv = (float2(p) + 0.5 + sV[k]) * invSize;
-        sD[k * 64 + tid] = s - ref.SampleLevel(gLinear, uv, 0);
-        sDW[k * 64 + tid] = gU1.x != 0 ? 1.0 - gHud.SampleLevel(gLinear, uv, 0) : 1.0;
+        // A vector equal to the block's own has the same cost and loses the tie: no samples (cost set below).
+        [branch] if (k == 4 || any(sV[k] != sV[4])) {
+            sD[k * 64 + tid] = s - ref.SampleLevel(gLinear, uv, 0);
+            sDW[k * 64 + tid] = gU1.x != 0 ? 1.0 - gHud.SampleLevel(gLinear, uv, 0) : 1.0;
+        }
     }
     if (tid < 8) {
         float partial = 0.0;
@@ -85,7 +88,8 @@ void Regularize(Texture2D<float> src, Texture2D<float> ref, uint3 gid, uint tid)
         const float sd = sums.x, sd2 = sums.y, sw = sums.z;
         float smooth = 0.0;
         for (uint j = 0; j < 9; ++j) smooth += min(dot(abs(sV[tid] - sV[j]), 1.0), gP0.y);
-        const float data = sw >= 0.25 * wsum ? sqrt(max(sd2 - sd * sd / sw, 0.0) / sw) : 1e4;
+        const bool duplicate = tid != 4 && all(sV[tid] == sV[4]);
+        const float data = duplicate ? 1e6 : sw >= 0.25 * wsum ? sqrt(max(sd2 - sd * sd / sw, 0.0) / sw) : 1e4;
         sCost[tid] = data + gP0.x * smooth / 8.0;
     }
     GroupMemoryBarrierWithGroupSync();
