@@ -44,12 +44,16 @@
 
 #include "core/log.h"
 
+#include <windows.h>
+#include <mmsystem.h>
+
 #include <d3d11_4.h>
 #include <d3d12.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
@@ -276,6 +280,49 @@ uint32_t StripesFromEnvironment() {
     const int v = _wtoi(buf);
     return v >= 1 && v <= static_cast<int>(kMaxStripes) ? static_cast<uint32_t>(v) : 0;
 }
+
+// Holds a 1 ms system timer period for the life of a link. With the default 15.6 ms period, transfers complete only
+// about every 15.5 ms in many runs when no other code asks for a faster timer (cross_adapter_smoke: 18 of 20 runs
+// without it, 0 of 20 with it). The power-throttling call keeps the request valid while MoonSR's windows are covered
+// (Windows 11). MOONSR_XADAPTER_TIMER=0 disables it (A/B tests).
+class TimerPeriod {
+public:
+    TimerPeriod() {
+        wchar_t b[4]{};
+        if (GetEnvironmentVariableW(L"MOONSR_XADAPTER_TIMER", b, 4) == 1 && b[0] == L'0') return;
+        std::lock_guard lock(Mutex());
+        if (Count()++ == 0) {
+            Throttling(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION); // controlled and off: honour the request
+            timeBeginPeriod(1);
+        }
+        held_ = true;
+    }
+    ~TimerPeriod() {
+        if (!held_) return;
+        std::lock_guard lock(Mutex());
+        if (--Count() == 0) {
+            timeEndPeriod(1);
+            Throttling(0); // back to the system's choice
+        }
+    }
+    TimerPeriod(const TimerPeriod&) = delete;
+    TimerPeriod& operator=(const TimerPeriod&) = delete;
+
+private:
+    static void Throttling(ULONG control) {
+        PROCESS_POWER_THROTTLING_STATE s{PROCESS_POWER_THROTTLING_CURRENT_VERSION, control, 0};
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof(s)); // refused before Windows 11
+    }
+    static std::mutex& Mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static int& Count() {
+        static int n = 0;
+        return n;
+    }
+    bool held_ = false;
+};
 
 class D3D12CrossAdapterPath {
 public:
@@ -702,6 +749,7 @@ private:
     uint32_t width_ = 0, height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     bool broken_ = false;
+    TimerPeriod timer_;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -4,6 +4,16 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-11-29: 1 ms timer while a cross-GPU link exists
+
+- `CrossAdapterLink` holds a 1 ms timer period (and opts out of Windows 11's timer throttling) while a link exists. With the
+  default period, cross-adapter transfers completed only about every 15.5 ms in many runs of `moonsr_cross_adapter_smoke`:
+  1.2.2 11 of 24 runs over six pairs, this version 0 of 24, the same build with `MOONSR_XADAPTER_TIMER=0` 13 of 24 (RTX 5060,
+  RTX A400, AMD iGPU; 1080p). Clean runs differ by at most about 0.03 ms. Not observed in MoonSR.exe; power use not measured.
+- The stall depends on conditions that are not known: in the final Release build it did not appear in 8 runs with the timer off
+  (RTX 5060 <-> RTX A400). The numbers above are from the RelWithDebInfo build.
+- Verified: bit-exact on six pairs, no debug-layer messages. No change to copies or failure handling.
+
 ## 2026-11-29: MoonSR v2 name and exact-output optimization
 
 - "MoonSR (experimental)" is now "MoonSR v2"; settings saved under the old names still select it (checked with four settings files).

@@ -7,4 +7,4 @@ add_library(moonsr_gpu STATIC
     cross_adapter.cpp
     cross_adapter.h
 )
-target_link_libraries(moonsr_gpu PUBLIC moonsr_core d3d11 d3d12 dxgi dxguid)
+target_link_libraries(moonsr_gpu PUBLIC moonsr_core d3d11 d3d12 dxgi dxguid winmm)
