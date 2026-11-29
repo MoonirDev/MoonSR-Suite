@@ -1782,9 +1782,9 @@ struct Engine::Impl {
                 alsr = AlsrUpscaler::Create(*device, alsrError);
                 if (!alsr) {
                     alsrFailed = true;
-                    MSR_LOG_ERROR(L"MoonSR temporal upscaler unavailable ({}); using Lanczos-3 instead", alsrError);
+                    MSR_LOG_ERROR(L"MoonSR v2 (temporal upscaler) unavailable ({}); using Lanczos-3 instead", alsrError);
                 } else {
-                    MSR_LOG_INFO(L"MoonSR temporal upscaler active");
+                    MSR_LOG_INFO(L"MoonSR v2 (temporal upscaler) active");
                 }
             } else if (!wantAlsr && alsr && pendingIndex >= pendingCount) {
                 ReleaseAlsr();
@@ -2117,7 +2117,7 @@ struct Engine::Impl {
                     if (!p.real) stats.generatedPresented++;
                 }
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
-                                  : (settings.scaler == ScalerKind::MoonALSR && !pendingAlsr && !pendingAlsrAfterNeural && !(useAlsr && pendingPreScaled)) ? L"Lanczos-3 (MoonSR not active)"
+                                  : (settings.scaler == ScalerKind::MoonALSR && !pendingAlsr && !pendingAlsrAfterNeural && !(useAlsr && pendingPreScaled)) ? L"Lanczos-3 (MoonSR v2 not active)"
                                   : ScalePass::ScalerName(settings.scaler);
             } else {
             {
@@ -2507,7 +2507,7 @@ struct Engine::Impl {
                 stats.framesDropped += frame.droppedBefore;
                 if (ps == PresentStatus::Ok) stats.framesPresented++;
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
-                                  : (settings.scaler == ScalerKind::MoonALSR && !pendingAlsr) ? L"Lanczos-3 (MoonSR not active)"
+                                  : (settings.scaler == ScalerKind::MoonALSR && !pendingAlsr) ? L"Lanczos-3 (MoonSR v2 not active)"
                                   : ScalePass::ScalerName(settings.scaler);
             } else if (cs == CaptureStatus::TargetLost) {
                 exitError = L"The captured window was closed or can no longer be captured.";
@@ -2596,7 +2596,7 @@ struct Engine::Impl {
                 stats.alsrActive = pendingAlsr || pendingAlsrAfterNeural || (useAlsr && pendingPreScaled);
                 stats.alsrNote.clear();
                 if (settings.enabled && settings.scaler == ScalerKind::MoonALSR && (alsrFailed || fgCreateFailed))
-                    stats.alsrNote = L"MoonSR could not start on this GPU (see the log). Lanczos-3 is used instead.";
+                    stats.alsrNote = L"MoonSR v2 could not start on this GPU (see the log). Lanczos-3 is used instead.";
                 if (relief) {
                     const ReliefStats rs = relief->Stats();
                     stats.reliefActive = rs.active;

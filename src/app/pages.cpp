@@ -156,7 +156,7 @@ void BuildPages(ui::View& view, AppUi& u) {
 
         u.alsrInfo = p->Make<ui::InfoBar>();
         u.alsrInfo->Set(ui::InfoBar::Severity::Info,
-                        L"MoonSR rebuilds detail from several frames using estimated motion. It uses more GPU time than the "
+                        L"MoonSR v2 rebuilds detail from several frames using estimated motion. It uses more GPU time than the "
                         L"other scalers.");
         u.alsrHistory = p->Make<Slider>();
         u.alsrHistory->Setup(50, 95, 5, L"%");

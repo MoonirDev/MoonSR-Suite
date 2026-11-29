@@ -55,7 +55,7 @@ const std::array<ScalerEntry, static_cast<size_t>(ScalerKind::Count)> kScalers =
     {ScalerKind::Bicubic, L"Bicubic (Catmull-Rom)", MSR_BLOB(g_ps_bicubic)},
     {ScalerKind::Lanczos, L"Lanczos-3", MSR_BLOB(g_ps_lanczos)},
     {ScalerKind::MoonSRSpatial, L"MoonSR Spatial", MSR_BLOB(g_ps_moonsr_spatial)},
-    {ScalerKind::MoonALSR, L"MoonSR (experimental)", {}},
+    {ScalerKind::MoonALSR, L"MoonSR v2", {}},
 }};
 
 const ScalerEntry& Entry(ScalerKind kind) {

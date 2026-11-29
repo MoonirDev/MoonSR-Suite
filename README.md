@@ -19,8 +19,8 @@ It is an experimental personal project. Quality and speed claims come only from 
 - **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software. When scaling starts, MoonSR
   corrects a windowed game that Windows squeezes slightly below its resolution (for example 1280x709 instead of
   1280x720), which would otherwise blur the picture.
-- **Upscaling:** Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial (edge-adaptive) and MoonSR
-  (temporal reconstruction from estimated motion; experimental), plus sharpening.
+- **Upscaling:** Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial (edge-adaptive) and MoonSR v2
+  (temporal reconstruction from estimated motion), plus sharpening.
 - **Frame generation:** Fixed mode (2X to 20X) or Auto mode (type a target frame rate; MoonSR generates as many
   frames as needed, placing each at its true time between real frames). With V-Sync off it is not capped to the
   display's refresh rate. Motion is estimated from the captured frames only. HUD protection applies to generated

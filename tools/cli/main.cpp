@@ -52,7 +52,7 @@ bool Contains(const std::wstring& hay, const std::wstring& needle) { return Lowe
 // "alsr" is its former name, kept as an alias.
 bool ShortScalerName(const std::wstring& name, ScalerKind& kind) {
     const std::wstring n = Lower(name);
-    if (n == L"moonsr" || n == L"alsr" || n == L"moonalsr") kind = ScalerKind::MoonALSR;
+    if (n == L"moonsr" || n == L"moonsr-v2" || n == L"moonsr v2" || n == L"alsr" || n == L"moonalsr") kind = ScalerKind::MoonALSR;
     else if (n == L"spatial" || n == L"moonsr-spatial") kind = ScalerKind::MoonSRSpatial;
     else if (n == L"nearest") kind = ScalerKind::Nearest;
     else if (n == L"bilinear") kind = ScalerKind::Bilinear;

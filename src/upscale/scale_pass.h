@@ -19,7 +19,7 @@ enum class ScalerKind : uint32_t {
     Bicubic,       // Catmull-Rom
     Lanczos,       // Lanczos-3
     MoonSRSpatial, // MoonSR custom spatial upscaler
-    MoonALSR,      // "MoonSR" in the UI: image-based temporal reconstruction (internal name Moon ALSR). Not a
+    MoonALSR,      // "MoonSR v2" in the UI: image-based temporal reconstruction (internal name Moon ALSR). Not a
                    // ScalePass shader: the engine runs AlsrUpscaler for it; ScalePass itself falls back to Lanczos-3.
     Count
 };

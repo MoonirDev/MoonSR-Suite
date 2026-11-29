@@ -1567,8 +1567,9 @@ void MainWindow::ApplySettingsToUi() {
     int scalerSel = 0;
     bool found = false;
     for (size_t i = 0; i < scalers_.size() && !found; ++i) {
-        // The temporal scaler was saved as "Moon ALSR (experimental)" before it was renamed to MoonSR.
-        const bool legacyAlsr = scalers_[i].kind == ScalerKind::MoonALSR && settings_.scalerName.rfind(L"Moon ALSR", 0) == 0;
+        // Settings store the display name. The temporal scaler was called "Moon ALSR (experimental)", then
+        // "MoonSR (experimental)" (up to 1.2.1) and is now "MoonSR v2".
+        const bool legacyAlsr = scalers_[i].kind == ScalerKind::MoonALSR && (settings_.scalerName.rfind(L"Moon ALSR", 0) == 0 || settings_.scalerName == L"MoonSR (experimental)");
         if (!settings_.scalerName.empty() && (settings_.scalerName == scalers_[i].name || legacyAlsr)) {
             scalerSel = static_cast<int>(i);
             found = true;
@@ -3481,7 +3482,7 @@ AlsrSettings MainWindow::CurrentAlsr() const {
     return a;
 }
 
-// The MoonSR card is shown only while the scaler is MoonSR.
+// The MoonSR v2 card is shown only while the scaler is MoonSR v2.
 void MainWindow::UpdateAlsrUi() {
     // Short description of the selected scaler under the "Scaler" row.
     if (ui_.scalerRow) {

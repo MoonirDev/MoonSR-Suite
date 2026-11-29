@@ -91,7 +91,7 @@ try {
     $moonArgs = @(
         "--test-source", "SR Compare LR Player",
         "--test-autostart",
-        "--test-scaler", "MoonSR (experimental)",
+        "--test-scaler", "MoonSR v2",
         "--test-upscaling", "on",
         "--test-fg", "1",
         "--test-cursor", "0",
