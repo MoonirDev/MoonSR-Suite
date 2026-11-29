@@ -1,6 +1,6 @@
 # MoonSR Suite
 
-**Version 1.2.1**
+**Version 1.2.2**
 
 MoonSR brings upscaling, frame generation, and neural rendering (plus more to come) to any game, program or window.
 It then shows the result in a borderless window at monitor resolution. It runs on Windows 10/11 and works across 
@@ -111,6 +111,10 @@ Binaries are written to `build\main\bin`:
   tests in `tests/`.
 
 ## Releases
+
+- **1.2.2** (2026-11-29): MoonSR (experimental) is now called MoonSR v2; saved settings carry over. MoonSR v2 and its
+  motion estimation, which frame generation also uses, take 8 to 14% less GPU time on an RTX 5060 in the measured clips
+  (720p to 1080p), with identical output.
 
 - **1.2.1** (2026-11-29): improves the MoonSR temporal upscaler (experimental): cleaner HUD text and edges, fewer
   stair-steps on still HUD elements, and a sharper picture on smooth (TAA-style) games. MoonSR now corrects game windows
