@@ -68,9 +68,12 @@ float Overlay(int2 p, float3 g)
     if (gU2.z == 0) return 0.0;
     const float m = gHud.Load(int3(p, 0));
     if (gU2.y == 0) return 0.0;
+    const float e = round(gOvlPrev.Load(int3(p, 0)) * 255.0);
+    // Without the mask the evidence only decreases: at 8 or less it is 0 whether or not the pixel changed. Most pixels
+    // end here, before the gamma encoding of the previous pixel.
+    [branch] if (m < 0.5 && e <= 8.0) return 0.0;
     const float3 d = abs(g - FromWork(gWorkPrev.Load(int3(p, 0)).rgb)) * 255.0;
     if (max(d.r, max(d.g, d.b)) >= 1.5) return 0.0;
-    const float e = round(gOvlPrev.Load(int3(p, 0)) * 255.0);
     return (m >= 0.5 ? min(e + 32.0, 255.0) : max(e - 8.0, 0.0)) / 255.0;
 }
 

@@ -67,6 +67,12 @@ float2 Layer(int2 px)
     if (gU0.y == 0 || (gU1.w & 2048u) != 0) return float2(0, 0);
     // OvlStrength(e) >= 0.5 <=> e >= 128 / 255 (smoothstep is symmetric about its midpoint; e is an R8 level).
     // (Gather variants were measured slower on the RTX 5060 in Stage 3.)
+    // Nine bilinear fetches touch every texel of the 5x5 window. If they are all zero no texel reaches the threshold,
+    // and the result is (0, 0) without the 25 loads. Most of the frame has no overlay.
+    float evidence = 0;
+    [unroll] for (int e9 = 0; e9 < 9; ++e9)
+        evidence += gHud.SampleLevel(gLinear, (float2(px) + 0.5 + float2(e9 % 3 - 1, e9 / 3 - 1) * 1.5) * gIn.zw, 0);
+    [branch] if (evidence == 0.0) return float2(0, 0);
     const int2 inMax = int2(gIn.xy) - 1;
     float anyO = 0, anyB = 0, adj = 0;
     [unroll] for (int k = 0; k < 25; ++k) {
@@ -108,12 +114,19 @@ PsOut main(VsOut i)
     const float2 cellF = x * gCell.w - 0.5;
     const int2 c0 = int2(floor(cellF));
     const float2 cf = cellF - float2(c0);
-    const float4 f00 = gCells.Load(int3(CellClamp(c0), 0)), f10 = gCells.Load(int3(CellClamp(c0 + int2(1, 0)), 0));
-    const float4 f01 = gCells.Load(int3(CellClamp(c0 + int2(0, 1)), 0)), f11 = gCells.Load(int3(CellClamp(c0 + int2(1, 1)), 0));
-    const float4 fBil = lerp(lerp(f00, f10, cf.x), lerp(f01, f11, cf.x), cf.y);
-
     const int2 center = int2(round(cellF));
     const int2 base = center - 1;
+    // The 2x2 cells around cellF are always part of the 3x3 neighbourhood of its nearest cell: every cell is fetched
+    // once (the texture is RGBA32F) and the four corners are selected from the nine.
+    float4 cells[9];
+    [unroll] for (int c9 = 0; c9 < 9; ++c9) cells[c9] = gCells.Load(int3(CellClamp(base + int2(c9 % 3, c9 / 3)), 0));
+    const bool2 right = c0 > base;
+    const float4 r0a = right.y ? cells[3] : cells[0], r0b = right.y ? cells[4] : cells[1], r0c = right.y ? cells[5] : cells[2];
+    const float4 r1a = right.y ? cells[6] : cells[3], r1b = right.y ? cells[7] : cells[4], r1c = right.y ? cells[8] : cells[5];
+    const float4 f00 = right.x ? r0b : r0a, f10 = right.x ? r0c : r0b;
+    const float4 f01 = right.x ? r1b : r1a, f11 = right.x ? r1c : r1b;
+    const float4 fBil = lerp(lerp(f00, f10, cf.x), lerp(f01, f11, cf.x), cf.y);
+
     float spread = 0;
 #ifdef ALSR_AFFINE_MOTION
     float2 sum = 0, sumX = 0, sumY = 0;
@@ -122,7 +135,7 @@ PsOut main(VsOut i)
 #endif
     [unroll] for (int s = 0; s < 9; ++s) {
         const int2 coord = int2(s % 3, s / 3);
-        const float4 sampleValue = gCells.Load(int3(CellClamp(base + coord), 0));
+        const float4 sampleValue = cells[s];
         const float2 delta = sampleValue.xy - fBil.xy;
         spread = max(spread, length(delta));
 #ifdef ALSR_AFFINE_MOTION
@@ -169,21 +182,25 @@ PsOut main(VsOut i)
             f = float4(0, 0, 0.5, 0); // zero-motion candidate (static content inside a moving cell)
             dist = 1.0;
         }
-        float yp[5];
-        float mp = 0;
-        [unroll] for (int k2 = 0; k2 < 5; ++k2) {
-            yp[k2] = LPrev(x + kTap[k2] + f.xy);
-            mp += yp[k2];
-        }
-        mp *= 0.2;
-        float e = 0;
-        [unroll] for (int k3 = 0; k3 < 5; ++k3) e += abs(yc[k3] - mc - (yp[k3] - mp));
-        e = e * 0.2 + 0.5 * abs(mc - mp);
-        const float score = e + 0.01 * dist + 0.03 * (1.0 - f.z);
-        if (score < bestScore) {
-            best = f;
-            bestErr = e;
-            bestScore = score;
+        // The match error is never negative, so a candidate whose penalties alone reach the best score cannot win:
+        // skip its samples (same result).
+        [branch] if (0.01 * dist + 0.03 * (1.0 - f.z) < bestScore) {
+            float yp[5];
+            float mp = 0;
+            [unroll] for (int k2 = 0; k2 < 5; ++k2) {
+                yp[k2] = LPrev(x + kTap[k2] + f.xy);
+                mp += yp[k2];
+            }
+            mp *= 0.2;
+            float e = 0;
+            [unroll] for (int k3 = 0; k3 < 5; ++k3) e += abs(yc[k3] - mc - (yp[k3] - mp));
+            e = e * 0.2 + 0.5 * abs(mc - mp);
+            const float score = e + 0.01 * dist + 0.03 * (1.0 - f.z);
+            if (score < bestScore) {
+                best = f;
+                bestErr = e;
+                bestScore = score;
+            }
         }
     }
 
