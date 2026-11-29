@@ -1,6 +1,6 @@
 # MoonSR Suite
 
-**Version 1.2.0**
+**Version 1.2.1**
 
 MoonSR brings upscaling, frame generation, and neural rendering (plus more to come) to any game, program or window.
 It then shows the result in a borderless window at monitor resolution. It runs on Windows 10/11 and works across 
@@ -16,7 +16,9 @@ It is an experimental personal project. Quality and speed claims come only from 
 
 - **Notices:** closed notices and warnings stay dismissed across restarts. Restore them with the Restore notices button in Settings.
 
-- **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software.
+- **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software. When scaling starts, MoonSR
+  corrects a windowed game that Windows squeezes slightly below its resolution (for example 1280x709 instead of
+  1280x720), which would otherwise blur the picture.
 - **Upscaling:** Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial (edge-adaptive) and MoonSR
   (temporal reconstruction from estimated motion; experimental), plus sharpening.
 - **Frame generation:** Fixed mode (2X to 20X) or Auto mode (type a target frame rate; MoonSR generates as many
@@ -109,6 +111,13 @@ Binaries are written to `build\main\bin`:
   tests in `tests/`.
 
 ## Releases
+
+- **1.2.1** (2026-11-29): improves the MoonSR temporal upscaler (experimental): cleaner HUD text and edges, fewer
+  stair-steps on still HUD elements, and a sharper picture on smooth (TAA-style) games. MoonSR now corrects game windows
+  that Windows squeezes below their resolution, which blurred the picture. Anti-aliasing: the Directional mode protects
+  shallow rooflines and the experimental Temporal mode works on real frames. Adds a Benchmark page for developers. The
+  upscaler does not match DLSS, FSR 4 or XeSS 2; results and limits are in
+  [BENCHMARK_FRAMEWORK.md](documentation/BENCHMARK_FRAMEWORK.md).
 
 - **1.2.0** (2026-11-26): adds the experimental Anti-aliasing stage to Load order (after upscaling by default) with
   its own page, Home status, per-stage GPU and text/HUD/thin-line protection. The spatial filter is a pattern-based

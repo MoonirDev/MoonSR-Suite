@@ -45,6 +45,8 @@ Texture2D<float4> gHistoryState : register(t3);
 #endif
 #ifdef ALSR_STATIC_FOCUS
 Texture2D<float4> gPreviousWork : register(t3);
+#endif
+#if defined(ALSR_STATIC_FOCUS) || defined(ALSR_FAST_REPROJECT)
 Texture2D<float4> gSampling : register(t7);
 #endif
 Buffer<uint> gStats : register(t4);
@@ -155,11 +157,11 @@ PsOut main(VsOut i)
     const float4 mv = dev < gP3.w ? mb : gMotion.Load(int3(xi, 0));
     const float2 q = y + mv.xy * gScale.xy;
     const bool inside = all(q >= 0.0) && all(q <= gOut.xy);
-    // Development flags: 64 = no 2x2 clamp on the history fetch, 128 = sharper cubic (a = -0.75).
+    // Flag 64 (development) = no 2x2 clamp on the history fetch. Flag 128 = sharper cubic, PooledFootprintFast only.
     float4 h;
     float count;
 #ifdef ALSR_FAST_REPROJECT
-    const float trust = HistoryTrust(mv, x, xi, b0, inside);
+    float trust = HistoryTrust(mv, x, xi, b0, inside);
     [branch] if (trust <= 0.0) return EmptyHistory();
     // With zero motion, Catmull-Rom and bilinear alpha both reduce to the current history texel.
     [branch] if (all(mv.xy == 0.0)) {
@@ -168,7 +170,13 @@ PsOut main(VsOut i)
     } else
 #endif
     {
-        h = SampleCubicA(gHist, q, gOut.zw, (gU1.w & 64u) == 0, (gU1.w & 128u) != 0 ? -0.75 : -0.5);
+#ifdef ALSR_FAST_REPROJECT
+        // History kernel chosen once per frame by alsr_sampling_cs (flag 128).
+        const float cubicA = gSampling.Load(int3(2, 0, 0)).w;
+#else
+        const float cubicA = (gU1.w & 128u) != 0 ? -0.75 : -0.5; // the host clears flag 128 here: no detector, no gate
+#endif
+        h = SampleCubicA(gHist, q, gOut.zw, (gU1.w & 64u) == 0, cubicA);
         count = gHist.SampleLevel(gLinear, q * gOut.zw, 0).a;
     }
 
@@ -188,10 +196,19 @@ PsOut main(VsOut i)
         hi = max(hi, c);
     }
     m1 /= 9.0;
+    const float detailRange = hi.x - lo.x;
+    const float motionSrc = length(mv.xy);
+    float detailRise = smoothstep(gP7.z, gP7.w, detailRange);
+    if (gP9.y > gP7.w && gP9.z > gP9.y)
+        detailRise *= 1.0 - smoothstep(gP9.y, gP9.z, detailRange);
+    float detailFallback = gP7.y * detailRise *
+        (gP9.x > 0.0 ? 1.0 - smoothstep(gP9.x * 0.75, gP9.x, motionSrc) : 1.0);
+#ifdef ALSR_FAST_REPROJECT
+    trust *= 1.0 - detailFallback;
+#endif
     // Box: the 3x3 min / max hull expanded by gP4.w x its range, shrunk towards the mean as the motion grows (factor
     // gP2.z / gP0.z at gP2.w source px). The variance box (mean +- k sigma) was measured first: at high-contrast edges
     // it is wider than the hull and let overshoot through (dark fringes on the HUD glyph edges of tbench hud_pan).
-    const float motionSrc = length(mv.xy);
     const float shrink = lerp(1.0, gP2.z / max(gP0.z, 1e-3), saturate(motionSrc / max(gP2.w, 1e-3)));
     const float3 mr = gP4.w * (hi - lo) + 1e-4;
     const float3 bl = m1 - shrink * (m1 - lo + mr), bh = m1 + shrink * (hi - m1 + mr);
@@ -199,6 +216,7 @@ PsOut main(VsOut i)
 
 #ifndef ALSR_FAST_REPROJECT
     float trust = HistoryTrust(mv, x, xi, b0, inside);
+    trust *= 1.0 - detailFallback;
 #endif
 #ifdef ALSR_ROBUST_HISTORY
     // A sign-consistent extremum seen across opposite neighbours is a thin-line candidate.

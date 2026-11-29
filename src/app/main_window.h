@@ -3,6 +3,7 @@
 // Engine::Start / Engine::Stop (as before).
 #pragma once
 
+#include "benchmark.h"
 #include "engine/engine.h"
 #include "nr_import.h"
 #include "pages.h"
@@ -13,6 +14,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -50,6 +52,12 @@ struct TestOptions {
     std::wstring importModel;        // --test-import-model <path>: import without confirmation (test store only)
     std::wstring modelsDir;          // --test-models-dir <dir>: store directory for test runs (default: a folder under %TEMP%)
     std::wstring scaler;             // --test-scaler <name substring>: select the scaler whose name contains this
+    int cursor = -1;                 // --test-cursor 0|1: overrides the cursor setting for this run
+    int counter = -1;                // --test-counter 0|1: overrides the frame-counter setting for this run
+    int sharpness = -1;              // --test-sharpness 0..100: overrides the output sharpen amount
+    std::wstring recordDir;          // --test-record <dir>: record presented output frames after autostart
+    int recordFrames = 120;          // --test-record-frames N (1..240)
+    std::wstring benchmarkRun;       // --test-benchmark quick|full: start the benchmark page run at startup
     std::wstring order;              // --test-order "neural,framegen,upscaling" (not persisted)
     bool drag = false;               // --test-drag x1,y1,x2,y2 (client DIPs): press at 1, move to 2 and keep holding
     int dragX1 = 0, dragY1 = 0, dragX2 = 0, dragY2 = 0;
@@ -199,6 +207,23 @@ private:
     void RefreshOrderUi();
     void OnOrderChanged();
 
+    // Benchmark page (capture-set CLI + result CSVs)
+    void PopulateBenchmarkSets();
+    void RefreshBenchmarkHistory();
+    void StartBenchmark(bool full);
+    void OnBenchmarkProgress();
+    void OnBenchmarkDone();
+    void OnBenchmarkCompare();
+    void LoadBenchmarkResult(const std::filesystem::path& path);
+    void ShowBenchmarkResult();
+    void UpdateBenchmarkUi();
+    void ExportBenchmarkReport();
+    void OpenBenchmarkResults();
+    void OpenBenchmarkAnalysis();
+    void RefreshBenchmarkArtifacts();
+    void OpenBenchmarkArtifact();
+    void OpenBenchmarkFrame();
+
     // Scaling control
     void ToggleFromButton();
     void ToggleFromHotkey();
@@ -266,6 +291,14 @@ private:
     std::thread worker_;
     std::mutex doneMutex_;
     std::vector<std::function<void()>> done_;
+    // Benchmark page. The worker copies the selected set list; the shared status fields are guarded by doneMutex_.
+    std::vector<BenchmarkSet> benchmarkSets_;
+    std::vector<std::filesystem::path> benchmarkHistory_;
+    std::thread benchmarkThread_;
+    std::atomic<bool> benchmarkRunning_{false};
+    std::wstring benchmarkProgress_, benchmarkResultTag_, benchmarkLastSetName_, benchmarkError_;
+    BenchmarkResult benchmarkCurrent_;
+    std::vector<BenchmarkArtifact> benchmarkArtifacts_;
     // Guided setup state. slotAdapter_: index into adapters_ shown in each setup slot (-1 = unused).
     int slotAdapter_[AppUi::kSetupSlots] = {-1, -1, -1, -1};
     GpuSetup slotSetup_[AppUi::kSetupSlots];

@@ -13,6 +13,12 @@ Version 1.1.3 remembers closed messages across restarts; 1.1.4 provides a Restor
 - Real-game quality comparisons against in-game DLSS, FSR and XeSS are pending synchronized captures.
   The Helldivers 2 replay uses aligned area downsampling of the native recording for repeatable
   regression checks. Differences in the original camera paths limit comparisons across takes.
+- The per-pixel two-tone seed (opt-in) loses 0.133 dB and adds 1.0 level of error
+  flicker on the synthetic thin_pan 2x area sequence; it gains
+  on raw-render capture sets and is neutral on game TAA input.
+- The default temporal path (2026-11-28) loses 0.03-0.10 dB and adds 0.9-1.6 levels of error flicker on aliased thin lines.
+- HUD edges can still show faint dark halos while the camera moves (reduced 2026-11-28; still-camera case fixed).
+- On 720p TAA input MoonSR trails bicubic by 0.15-0.25 dB with more error flicker (three scenes).
 
 ## Smart parallax (experimental)
 
@@ -329,3 +335,10 @@ Still open:
   were not clicked through live with the new filter, and the debug views were not looked at in a running pipeline.
 - The live engine was exercised on a 1280x720 -> 1080p test pattern: 485 frames, AA active at 0.12 ms, no drops,
   clean stop. Real-game validation is still the owner's A/B.
+
+- **Windowed games can be squeezed by Windows before capture (2026-11-29).** Cyberpunk 2077 at 1280x720 windowed has a
+  1280x709 visible client area, which blurs the input vertically and adds 8-pixel output bars. MoonSR always corrects this when scaling starts (no setting, owner's
+  decision 2026-11-29): it enlarges the window with SetWindowPos; MoonSR does not shrink it again afterwards. Tested on test
+  windows only (moonsr_window_size_smoke, 17 checks); on 2026-11-29 the owner confirmed
+  it in Cyberpunk 2077 and its client area then measured 1280x720. The squeeze signature fell from 22.9 to 0.03 times noise. See
+  BENCHMARK_FRAMEWORK.md, "Cyberpunk 2077 owner captures".

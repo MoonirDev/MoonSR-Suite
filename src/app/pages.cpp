@@ -57,6 +57,7 @@ constexpr wchar_t kIconSharpening = 0xE8FE; // Scan
 constexpr wchar_t kIconReliefNav = ui::kGlyphReliefLayers;  // vector stacked-layers glyph (Canvas::ReliefLayersGlyph)
 constexpr wchar_t kIconAaNav = ui::kGlyphAntiAlias;          // vector stepped/smooth edge glyph (Canvas::AntiAliasGlyph)
 constexpr wchar_t kIconCompare = 0xE8A9;    // ViewAll (A/B split view)
+constexpr wchar_t kIconBenchmark = 0xE9D9;  // BarChart
 
 using ui::ComboBox;
 using ui::Slider;
@@ -549,6 +550,80 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddFree(u.orderExplain, -1.0f, -1.0f);
         p->AddSection(L"Addons");
         p->AddFree(u.addonsEmpty, -1.0f, -1.0f);
+    }
+
+    // ---------------------------------------------------------------- Benchmark
+    {
+        ui::Page* p = view.AddPage(L"Benchmark", kIconBenchmark, L"Benchmark");
+        u.benchSet = p->Make<ComboBox>();
+        u.benchHistory = p->Make<ComboBox>();
+        u.benchRefresh = p->Make<ui::Button>();
+        u.benchRefresh->text = L"Refresh";
+        u.benchQuick = p->Make<ui::Button>();
+        u.benchQuick->text = L"Quick benchmark";
+        u.benchQuick->accent = true;
+        u.benchFull = p->Make<ui::Button>();
+        u.benchFull->text = L"Full benchmark";
+        u.benchCompare = p->Make<ui::Button>();
+        u.benchCompare->text = L"Compare upscalers";
+        u.benchExport = p->Make<ui::Button>();
+        u.benchExport->text = L"Export HTML report";
+        u.benchOpen = p->Make<ui::Button>();
+        u.benchOpen->text = L"Open results folder";
+        u.benchOpenReport = p->Make<ui::Button>();
+        u.benchOpenReport->text = L"Open analysis report";
+        u.benchArtifact = p->Make<ui::ComboBox>();
+        u.benchOpenArtifact = p->Make<ui::Button>();
+        u.benchOpenArtifact->text = L"Open artifact";
+        u.benchOpenFrame = p->Make<ui::Button>();
+        u.benchOpenFrame->text = L"Open full frame";
+        u.benchArtifactInfo = p->Make<ui::InfoBar>();
+        u.benchArtifactInfo->Set(ui::InfoBar::Severity::Info,
+                                 L"Worst frames and regions are read from the analysis CSVs.");
+        u.benchArtifactInfo->visible = false;
+        u.benchStatus = p->Make<ui::InfoBar>();
+        u.benchStatus->Set(ui::InfoBar::Severity::Info,
+                           L"Select a capture set and run the existing capture-set scorer.");
+        u.benchDev = p->Make<ui::InfoBar>();
+        u.benchDev->Set(ui::InfoBar::Severity::Warning,
+                        L"Benchmark tools were not found. Build moonsr_bench.exe or run the scripts from a "
+                        L"developer checkout; the rest of MoonSR is unaffected.");
+        u.benchDev->visible = false;
+
+        p->AddSection(L"Run");
+        ui::Card& run = p->AddCard();
+        p->AddRow(run, kIconBenchmark, L"Capture set",
+                  L"An existing native/input/<method> frame set from SR_Compare or MoonSR capture.",
+                  {{u.benchSet, 500.0f}, {u.benchRefresh, 100.0f}});
+        p->AddRow(run, kIconPlay, L"Quick and full benchmark",
+                  L"Quick scores PSNR/SSIM/flicker. Full adds FLIP, MS-SSIM, LPIPS, heatmaps and worst-frame reports.",
+                  {{u.benchQuick, 190.0f}, {u.benchFull, 190.0f}});
+        p->AddRow(run, kIconCompare, L"Compare upscalers",
+                  L"Loads the matching saved comparison CSV, including FLIP, MS-SSIM and LPIPS when present.",
+                  {{u.benchCompare, 190.0f}, {u.benchOpen, 190.0f}});
+        p->AddInfo(u.benchStatus);
+        p->AddInfo(u.benchDev);
+
+        p->AddSection(L"Comparison");
+        std::vector<std::wstring> variantLabels;
+        for (int i = 0; i < 12; ++i) variantLabels.push_back(L"Variant " + std::to_wstring(i + 1));
+        u.benchVariants = p->AddDetails(std::move(variantLabels));
+        for (size_t i = 0; i < u.benchVariants->labels.size(); ++i) u.benchVariants->hidden[i] = 1;
+        u.benchSummary = p->AddDetails({L"Capture set", L"Result", L"Variants", L"Best PSNR",
+                                        L"MoonSR PSNR", L"MoonSR SSIM", L"MoonSR FLIP", L"MoonSR LPIPS"});
+
+        p->AddSection(L"History and export");
+        ui::Card& history = p->AddCard();
+        p->AddRow(history, kIconFolder, L"Saved result",
+                  L"Comparison CSVs already in benchmarks/output/results, newest first.",
+                  {{u.benchHistory, 620.0f}});
+        p->AddRow(history, kIconDocument, L"Artifact report",
+                  L"Per-frame FLIP/LPIPS heatmaps, worst frames and worst regions from the full run.",
+                  {{u.benchOpenReport, 190.0f}, {u.benchExport, 190.0f}});
+        p->AddRow(history, kIconDocument, L"Worst artifact",
+                  L"Open a worst-frame heatmap or worst-region crop, or the full output frame behind it.",
+                  {{u.benchArtifact, 400.0f}, {u.benchOpenArtifact, 140.0f}, {u.benchOpenFrame, 160.0f}});
+        p->AddInfo(u.benchArtifactInfo);
     }
 
     // ---------------------------------------------------------------- Settings (formerly Diagnostics)

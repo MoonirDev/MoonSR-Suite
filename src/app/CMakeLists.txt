@@ -1,5 +1,7 @@
 # Owner: ui-engineer
 add_executable(MoonSR WIN32
+    benchmark.cpp
+    benchmark.h
     main.cpp
     main_window.cpp
     main_window.h

@@ -49,6 +49,7 @@
 #include "g_ps_alsr_motion_affine_pixel.h"
 #include "g_cs_alsr_cellrefine.h"
 #include "g_ps_alsr_motion.h"
+#include "g_ps_alsr_depth_gate.h"
 #include "g_ps_alsr_reproject.h"
 #include "g_ps_alsr_reproject_fast.h"
 #include "g_ps_alsr_reproject_robust.h"
@@ -98,6 +99,8 @@
 #include "g_ps_alsr_seedblend_directional.h"
 #include "g_ps_alsr_seed_covariance.h"
 #include "g_ps_alsr_seedblend_covariance.h"
+#include "g_ps_alsr_seed_hybrid.h"
+#include "g_ps_alsr_seedblend_hybrid.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -119,15 +122,19 @@ struct AlsrConstants {
     uint32_t u1[4];
     float p4[4];
     uint32_t u2[4];
+    float p7[4]; // high-frequency fallback: x reserved, strength, detail lo, detail hi
+    float p8[4]; // Category B depth gate: near, far, relative threshold, inverted flag
+    float p9[4]; // high-frequency fallback: motion limit, reserved, reserved, reserved
 };
-static_assert(sizeof(AlsrConstants) == 192);
+static_assert(sizeof(AlsrConstants) == 240);
 
 // Mirror of `cbuffer SeedConstants` (b1) in shaders/upscale/alsr_seed.hlsli.
 struct SeedConstants {
     float src[4];
     float dst[4];
+    float tune[4]; // x = hybrid covariance blend
 };
-static_assert(sizeof(SeedConstants) == 32);
+static_assert(sizeof(SeedConstants) == 48);
 
 // Algorithm parameters. Defaults are the values chosen by measurement (see the report / BENCHMARKS.md).
 struct Tune {
@@ -144,9 +151,23 @@ struct Tune {
     float agree = 0.5f;        // per-pixel motion agreement for bilinear motion, source px (alsr_reproject)
     float velMin = 0.15f, velLo = 0.5f, velHi = 1.5f; // velocity filter (alsr_cellrefine)
     float margin = 0.25f;      // hull margin (fraction of the 3x3 range) for the clip and the anti-ringing clamp
+    float detailTrust = 1.0f; // high-frequency fallback: history trust multiplier (0 = off)
+    float detailLo = 0.10f, detailHi = 0.45f; // 3x3 luma range ramp for the fallback
+    float detailMid = 0.45f, detailHigh = 0.80f; // upper edge of the detail band (high > mid)
+    float detailMotion = 8.0f; // fallback only below this source-pixel motion (0 = no limit)
+    float detailSceneMotion = 8.0f; // disable fallback above this frame-mean motion (0 = no scene gate)
+    float detailSceneFade = 2.0f;   // smooth fade width below detailSceneMotion
+    // Frame-level seed selection: covariance wins on sparse text, spatial on dense patterns.
+    float seedTexturedMax = 0.0f; // opt-in (0.15): adds about 0.04 ms Render on UI; use the covariance seed below this textured-cell fraction (0 = off)
+    float seedMotionMax = 6.0f;    // only below this frame-mean motion, frame px
+    float seedBlend = 0.70f;       // hybrid covariance blend (0 = spatial, 1 = covariance)
+    // Per-pixel two-tone ramp of the hybrid (alsr_seed.hlsli). When hi > lo the hybrid runs on every frame and picks
+    // covariance per pixel; hi <= lo restores the frame-level sparse-text gate above with a constant blend.
+    float seedFitLo = 0.0f, seedFitHi = 0.0f; // off: no gain on TAA-resolved input
+    float seedFlatRange = 0.06f; // hybrid: patches with a smaller luma range keep the Spatial seed
     uint32_t lkIters = 2; // Gauss-Newton steps of the cell refinement (alsr_cellrefine_cs); 4 measured equal within +-0.11 dB
     uint32_t linear = 1; // accumulate in linear light (measured better than gamma on both input kinds)
-    uint32_t variant = 0; // development flags (bits), see the shaders: 1, 4, 8, 16, 32, 64, 128, 256, 1024
+    uint32_t variant = 4096 + 524288 + 128; // no layer-separated seed; no overshoot margin on still pixels; sharper history on smooth input (0 = none). Development flags (bits), see the shaders: 1, 4, 8, 16, 32, 64, 128, 256, 1024
 };
 
 Tune ReadTune() {
@@ -184,6 +205,20 @@ Tune ReadTune() {
         else if (k == "velLo") t.velLo = v;
         else if (k == "velHi") t.velHi = v;
         else if (k == "margin") t.margin = v;
+        else if (k == "detailTrust") t.detailTrust = v;
+        else if (k == "detailLo") t.detailLo = v;
+        else if (k == "detailHi") t.detailHi = v;
+        else if (k == "detailMid") t.detailMid = v;
+        else if (k == "detailHigh") t.detailHigh = v;
+        else if (k == "detailMotion") t.detailMotion = v;
+        else if (k == "detailSceneMotion") t.detailSceneMotion = v;
+        else if (k == "detailSceneFade") t.detailSceneFade = v;
+        else if (k == "seedTexturedMax") t.seedTexturedMax = v;
+        else if (k == "seedMotionMax") t.seedMotionMax = v;
+        else if (k == "seedBlend") t.seedBlend = v;
+        else if (k == "seedFitLo") t.seedFitLo = v;
+        else if (k == "seedFitHi") t.seedFitHi = v;
+        else if (k == "seedFlatRange") t.seedFlatRange = v;
         else if (k == "lkIters") t.lkIters = static_cast<uint32_t>(v);
         else if (k == "linear") t.linear = v != 0.0f ? 1u : 0u;
         else if (k == "variant") t.variant = static_cast<uint32_t>(v);
@@ -230,6 +265,7 @@ public:
             {g_ps_alsr_motion_affine, sizeof(g_ps_alsr_motion_affine), &psMotionAffine_, L"affine motion"},
             {g_ps_alsr_prep, sizeof(g_ps_alsr_prep), &psPrep_, L"prep"},
             {g_ps_alsr_motion, sizeof(g_ps_alsr_motion), &psMotion_, L"motion"},
+            {g_ps_alsr_depth_gate, sizeof(g_ps_alsr_depth_gate), &psDepthGate_, L"depth gate"},
             {g_ps_alsr_reproject, sizeof(g_ps_alsr_reproject), &psReproject_, L"reproject"},
             {g_ps_alsr_reproject_fast, sizeof(g_ps_alsr_reproject_fast), &psReprojectFast_, L"fast reproject"},
             {g_ps_alsr_reproject_robust, sizeof(g_ps_alsr_reproject_robust), &psReprojectRobust_, L"robust reproject"},
@@ -345,7 +381,8 @@ public:
     }
 
     bool Render(const FrameGenerator& motion, ID3D11RenderTargetView* dst, Size outputSize,
-                const AlsrSettings& settings, AlsrPassObserver observer, void* user) override {
+                const AlsrSettings& settings, AlsrPassObserver observer, void* user,
+                const AlsrDepthInput* depth) override {
         seedArgsValid_ = false;
         if (!dst || outputSize.Empty()) return false;
         ID3D11Texture2D* curr = motion.RealFrame(0);
@@ -356,6 +393,7 @@ public:
             return false;
         }
         const bool direct = !(settings.sharpness > 0.0f) && debugView_ == AlsrDebugView::None;
+        const bool depthActive = depth && depth->current && depth->previous;
         const bool adaptivePadded = settings.accumulation == AlsrAccumulation::AdaptivePadded && !settings.robustHistory;
         const bool cachedHull = settings.accumulation == AlsrAccumulation::CachedHull && !settings.robustHistory;
         const bool paddedArea = settings.accumulation == AlsrAccumulation::PaddedArea || adaptivePadded || cachedHull;
@@ -368,6 +406,27 @@ public:
         if (!currSrv) return false;
 
         const MotionFieldView mv = motion.MotionField();
+        const FramePairInfo pairInfo = motion.PairInfo();
+        if (pairInfo.valid && pairInfo.statsValid && std::isfinite(pairInfo.meanMotionPx) &&
+            pairInfo.meanMotionPx > 0.0f) {
+            if (sceneMotionAvg_ < 0.0f) sceneMotionAvg_ = pairInfo.meanMotionPx;
+            else sceneMotionAvg_ += 0.125f * (pairInfo.meanMotionPx - sceneMotionAvg_);
+            ++sceneMotionSamples_;
+        }
+        if (pairInfo.valid && pairInfo.statsValid && std::isfinite(pairInfo.texturedFraction)) {
+            if (texturedFracAvg_ < 0.0f) texturedFracAvg_ = pairInfo.texturedFraction;
+            else texturedFracAvg_ += 0.125f * (pairInfo.texturedFraction - texturedFracAvg_);
+            ++texturedFracSamples_;
+        }
+        // Sparse-text frames (UI, HUDs) reconstruct better with the covariance seed; dense pattern frames
+        // (the lab chart, foliage) do not. The gate is smoothed over pairs, so a frame cannot flip between seeds.
+        // The per-pixel hybrid starts after four measured pairs, like the frame gate: both averages
+        // must be measured first. The warm-up does not change the thin_pan 2x area loss (-0.133 dB either way).
+        textSeed_ = (tune_.seedFitHi > tune_.seedFitLo && settings.seed == AlsrSeed::Spatial &&
+                     texturedFracSamples_ >= 4 && sceneMotionSamples_ >= 4) ||
+                    (tune_.seedTexturedMax > 0.0f && texturedFracSamples_ >= 4 && sceneMotionSamples_ >= 4 &&
+                    sceneMotionAvg_ >= 0.0f && sceneMotionAvg_ < tune_.seedMotionMax &&
+                    texturedFracAvg_ >= 0.0f && texturedFracAvg_ < tune_.seedTexturedMax);
         // The previous frame itself is not read: its blurred luma is kept from the last Render (work_[prev]).
         const bool historyValid = histValid_ && mv.valid && motion.RealFrame(1) && mv.flow && !mv.cells.Empty() &&
                                   EnsureCells(mv.cells);
@@ -377,14 +436,18 @@ public:
         const uint32_t cc = cellCur_ ^ 1u, pc = cellCur_;
         if (historyValid) cellCur_ = cc;
 
-        if (!WriteConstants(settings, &mv, historyValid, false, frame, outputSize)) return false;
+        if (!WriteConstants(settings, &mv, historyValid, false, frame, outputSize, depth,
+                            sceneMotionSamples_ >= 4 ? sceneMotionAvg_ : -1.0f)) return false;
         const bool staticFocus = settings.accumulation == AlsrAccumulation::StaticFocus && !settings.robustHistory;
         const bool autoSampling = (UsesSamplingModel(settings.accumulation) && !settings.robustHistory) ||
                                   staticFocus;
 
         const bool adaptiveSeed = UsesAdaptiveSeed(settings.accumulation) && autoSampling;
         const bool adaptiveFootprint = UsesAdaptiveFootprint(settings.accumulation) && autoSampling;
-        auto* seedBlend = SeedShader(adaptiveSeed ? AlsrSeed::Spatial : settings.seed, true);
+        const AlsrSeed renderSeed =
+            adaptiveSeed ? AlsrSeed::Spatial : (textSeed_ ? AlsrSeed::Hybrid : settings.seed);
+        activeSeed_ = renderSeed;
+        auto* seedBlend = SeedShader(renderSeed, true);
         if (!seedBlend || !WriteSeedConstants(frame, outputSize)) return false;
         auto* pointSeed = adaptiveSeed ? SeedShader(AlsrSeed::Covariance, true) : nullptr;
         if (adaptiveSeed && (!pointSeed || !EnsureSeedArgs())) return false;
@@ -442,15 +505,27 @@ public:
             Draw(motionShader, cb_.Get(), rt, 2, s, 7, frame);
             if (observer) observer(user, AlsrPass::Motion, false);
         }
+        // 2b. Category B depth gate: zero confidence where the reprojected previous depth
+        // belongs to a different surface. Reproject consumes this copy.
+        if (depthActive) {
+            if (!(depthGateSize_ == frame) || !depthGate_.tex) {
+                if (!CreateRt(depthGate_, frame, DXGI_FORMAT_R16G16B16A16_FLOAT, L"depth-gated motion")) return false;
+                depthGateSize_ = frame;
+            }
+            ID3D11RenderTargetView* rt[1] = {depthGate_.rtv.Get()};
+            ID3D11ShaderResourceView* s[3] = {motion_.srv.Get(), depth->current, depth->previous};
+            Draw(psDepthGate_.Get(), cb_.Get(), rt, 1, s, 3, frame);
+        }
+        ID3D11ShaderResourceView* motionView = depthActive ? depthGate_.srv.Get() : motion_.srv.Get();
         // 3. reprojection + single-frame reconstruction where needed (output res)
         {
             ID3D11RenderTargetView* rt[3] = {hw_.rtv.Get(), trust_.rtv.Get(),
                                             settings.robustHistory ? historyState_[cw].rtv.Get() : nullptr};
-            ID3D11ShaderResourceView* s[8] = {hist_.srv.Get(), motion_.srv.Get(), work_[cw].srv.Get(),
+            ID3D11ShaderResourceView* s[8] = {hist_.srv.Get(), motionView, work_[cw].srv.Get(),
                                               settings.robustHistory && historyStateValid_ ? historyState_[pw].srv.Get() :
                                                   (staticFocus && historyValid ? work_[pw].srv.Get() : nullptr),
                                               historyValid ? mv.stats : nullptr, historyValid ? ovl_[cw].srv.Get() : nullptr,
-                                              layer_.srv.Get(), staticFocus ? sampling_[cw].srv.Get() : nullptr};
+                                              layer_.srv.Get(), autoSampling ? sampling_[cw].srv.Get() : nullptr};
             ctx_->OMSetDepthStencilState(dsWrite_.Get(), 0);
             dsv_ = seedMaskDsv_.Get();
             if (observer) observer(user, AlsrPass::Reproject, true);
@@ -458,7 +533,7 @@ public:
             if (settings.robustHistory) reproject = psReprojectRobust_.Get();
             else if (staticFocus) reproject = psReprojectStatic_.Get();
             else if (settings.accumulation == AlsrAccumulation::PooledFootprintFast) reproject = psReprojectFast_.Get();
-            Draw(reproject, cb_.Get(), rt, settings.robustHistory ? 3 : 2, s, staticFocus ? 8 : 7, outputSize);
+            Draw(reproject, cb_.Get(), rt, settings.robustHistory ? 3 : 2, s, autoSampling ? 8 : 7, outputSize);
             if (observer) observer(user, AlsrPass::Reproject, false);
         }
         // 3b. single-frame reconstruction where trust < 1, added into Hw (output res)
@@ -613,7 +688,10 @@ public:
         if (!srv) return false;
         const bool adaptive = UsesAdaptiveSeed(settings.accumulation) &&
                               !settings.robustHistory && seedArgsValid_ && fs == inSize_;
-        auto* seed = SeedShader(adaptive ? AlsrSeed::Spatial : settings.seed, false);
+        const AlsrSeed singleSeed =
+            adaptive ? AlsrSeed::Spatial : (textSeed_ ? AlsrSeed::Hybrid : settings.seed);
+        activeSeed_ = singleSeed;
+        auto* seed = SeedShader(singleSeed, false);
         auto* pointSeed = adaptive ? SeedShader(AlsrSeed::Covariance, false) : nullptr;
         if (!seed || (adaptive && !pointSeed) || !WriteSeedConstants(fs, outputSize)) return false;
         if (!(settings.sharpness > 0.0f)) {
@@ -701,9 +779,17 @@ public:
         histValid_ = false;
         historyStateValid_ = false;
         prevWorkValid_ = false;
+        sceneMotionAvg_ = -1.0f;
+        sceneMotionSamples_ = 0;
+        texturedFracAvg_ = -1.0f;
+        texturedFracSamples_ = 0;
+        textSeed_ = false;
+        activeSeed_ = AlsrSeed::Spatial;
     }
 
     void SetDebugView(AlsrDebugView view) override { debugView_ = view; }
+
+    AlsrSeed ActiveSeed() const override { return activeSeed_; }
 
 private:
     ID3D11PixelShader* SeedShader(AlsrSeed seed, bool blend) {
@@ -716,7 +802,9 @@ private:
             {{g_ps_alsr_seed_directional, sizeof(g_ps_alsr_seed_directional)},
              {g_ps_alsr_seedblend_directional, sizeof(g_ps_alsr_seedblend_directional)}},
             {{g_ps_alsr_seed_covariance, sizeof(g_ps_alsr_seed_covariance)},
-             {g_ps_alsr_seedblend_covariance, sizeof(g_ps_alsr_seedblend_covariance)}}
+             {g_ps_alsr_seedblend_covariance, sizeof(g_ps_alsr_seedblend_covariance)}},
+            {{g_ps_alsr_seed_hybrid, sizeof(g_ps_alsr_seed_hybrid)},
+             {g_ps_alsr_seedblend_hybrid, sizeof(g_ps_alsr_seedblend_hybrid)}}
         };
         const size_t index = static_cast<size_t>(seed) - 1;
         if (index >= std::size(variants)) {
@@ -753,6 +841,10 @@ private:
         c.dst[1] = static_cast<float>(outSize.height);
         c.dst[2] = std::min(c.dst[0] / c.src[0], c.dst[1] / c.src[1]);
         c.dst[3] = 0.0f; // must be 0: exact compiler barrier in AlsrSeed (alsr_seed.hlsli)
+        c.tune[0] = std::clamp(tune_.seedBlend, 0.0f, 1.0f);
+        c.tune[1] = tune_.seedFitLo;
+        c.tune[2] = tune_.seedFitHi;
+        c.tune[3] = tune_.seedFlatRange;
         memcpy(map.pData, &c, sizeof(c));
         ctx_->Unmap(cbSeed_.Get(), 0);
         return true;
@@ -946,7 +1038,7 @@ private:
     }
 
     bool WriteConstants(const AlsrSettings& s, const MotionFieldView* mv, bool historyValid, bool inputGamma, Size in,
-                        Size out) {
+                        Size out, const AlsrDepthInput* depth = nullptr, float frameMeanMotion = -1.0f) {
         D3D11_MAPPED_SUBRESOURCE map;
         const HRESULT hr = ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
         if (FAILED(hr)) {
@@ -999,6 +1091,8 @@ private:
         c.u1[1] = (historyValid && mv && mv->stats) ? 1u : 0u;
         c.u1[2] = inputGamma ? 1u : 0u;
         c.u1[3] = tune_.variant;
+        // The sharper history kernel needs the gate of the pooled sampling detector.
+        if (s.robustHistory || s.accumulation != AlsrAccumulation::PooledFootprintFast) c.u1[3] &= ~128u;
         if (UsesSamplingModel(s.accumulation) && !s.robustHistory) c.u1[3] |= (1u << 18);
         if (!s.robustHistory && (s.accumulation == AlsrAccumulation::AdaptiveGuarded ||
                                  UsesAdaptiveSeed(s.accumulation))) c.u1[3] |= (1u << 20);
@@ -1012,6 +1106,35 @@ private:
         c.u2[1] = prevWorkValid_ ? 1u : 0u;
         c.u2[2] = (mv && mv->valid && mv->staticMask) ? 1u : 0u;
         c.u2[3] = tune_.lkIters;
+        float detailStrength = tune_.detailTrust;
+        if (detailStrength > 0.0f && tune_.detailSceneMotion > 0.0f) {
+            if (frameMeanMotion < 0.0f) {
+                detailStrength = 0.0f;
+            } else {
+                const float fadeIn = std::max(0.0f, tune_.detailSceneMotion - std::max(0.0f, tune_.detailSceneFade));
+                const float fadeOut = std::max(fadeIn + 1e-4f, tune_.detailSceneMotion);
+                const float t = std::clamp((frameMeanMotion - fadeIn) / (fadeOut - fadeIn), 0.0f, 1.0f);
+                detailStrength *= 1.0f - t * t * (3.0f - 2.0f * t);
+            }
+        }
+        c.p7[0] = 0.0f;
+        c.p7[1] = detailStrength;
+        c.p7[2] = tune_.detailLo;
+        c.p7[3] = tune_.detailHi;
+        c.p9[0] = tune_.detailMotion;
+        c.p9[1] = tune_.detailMid;
+        c.p9[2] = tune_.detailHigh;
+        if (depth) {
+            c.p8[0] = depth->nearPlane;
+            c.p8[1] = depth->farPlane;
+            c.p8[2] = depth->relativeThreshold;
+            c.p8[3] = depth->inverted ? 1.0f : 0.0f;
+        } else {
+            c.p8[0] = 0.1f;
+            c.p8[1] = 1000.0f;
+            c.p8[2] = 0.0f;
+            c.p8[3] = 0.0f;
+        }
         memcpy(map.pData, &c, sizeof(c));
         ctx_->Unmap(cb_.Get(), 0);
         return true;
@@ -1110,11 +1233,14 @@ private:
     bool liteValid_ = false;
     ComPtr<ID3D11PixelShader> psPrepHud_, psMotionAffine_, psMotionPixel_, psMotionAffinePixel_;
     ComPtr<ID3D11PixelShader> psPrep_, psMotion_, psReproject_, psResidual_, psUpdate_, psUpdateDirect_, psFinal_, psRef_, psRefY_;
+    ComPtr<ID3D11PixelShader> psDepthGate_;
     ComPtr<ID3D11Buffer> cb_;
     ComPtr<ID3D11SamplerState> linear_, point_;
     ComPtr<ID3D11RasterizerState> raster_;
 
     RtTex motion_, residual_, ref_, refY_, layer_;       // source resolution
+    RtTex depthGate_;                                    // source resolution, Category B gated motion
+    Size depthGateSize_{};
     std::array<RtTex, 2> work_;                   // source resolution, current / previous (ping-pong)
     std::array<RtTex, 2> ovl_;                    // persistent overlay mask, ping-pong with work_
     bool prevWorkValid_ = false;
@@ -1131,7 +1257,7 @@ private:
 
     // single-frame reconstruction (seed) and the depth-masked seed blend
     ComPtr<ID3D11PixelShader> psSeed_, psSeedBlend_;
-    ComPtr<ID3D11PixelShader> psSeedVariants_[3][2];
+    ComPtr<ID3D11PixelShader> psSeedVariants_[4][2];
     ComPtr<ID3D11BlendState> blendAdd_;
     ComPtr<ID3D11DepthStencilState> dsWrite_, dsTest_;
     ComPtr<ID3D11Texture2D> seedMask_;              // D16 output res: 1 = trust < 1 (alsr_seedblend runs), 0 = not
@@ -1152,6 +1278,12 @@ private:
     ComPtr<ID3D11UnorderedAccessView> seedArgsUav_;
     bool seedArgsValid_ = false;
     bool warnedNoFrame_ = false;
+    float sceneMotionAvg_ = -1.0f;
+    uint32_t sceneMotionSamples_ = 0;
+    float texturedFracAvg_ = -1.0f;
+    uint32_t texturedFracSamples_ = 0;
+    bool textSeed_ = false;
+    AlsrSeed activeSeed_ = AlsrSeed::Spatial;
 };
 
 } // namespace

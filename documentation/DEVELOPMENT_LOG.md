@@ -125,6 +125,37 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 - Next: T3c edge-only per-pixel motion refinement and an unmasked moving 1-px railing plus real-capture owner review.
 
 ---
+## 2026-11-29: window correction and sharper history kernel
+
+- A windowed game that Windows squeezes below a standard size is now corrected when scaling starts (always on, no setting).
+- MoonSR temporal resamples its history with a sharper kernel on smooth input by default (owner approved). Results,
+  including a mixed Helldivers 2 replay: BENCHMARK_FRAMEWORK.md. The XeSS 2 / FSR 4 target is not met.
+
+## 2026-11-28 - MoonSR temporal: Fast footprint and no layer-separated seed are the default
+
+- Owner's decision. HUD region +0.72 to +1.60 dB, synthetic mean +0.159 dB, Render lower in 30 of 30 paired runs
+  (RTX 5060). Aliased thin_pan loses 0.03 / 0.10 dB and flicker rises 0.9 / 1.6 levels. Owner verdict on the test build:
+  "Looks better" (game, settings and thin-line content not recorded; no screenshots yet).
+- Still below bicubic on TAA input; XeSS 2 / FSR 4 parity unmeasured. Not versioned, merged or released.
+
+## 2026-11-28 - MoonSR temporal: per-pixel two-tone seed selection
+
+- Continued from the uncommitted frame-level sparse-text seed gate (hybrid 70 % covariance / 30 %
+  Spatial on frames with textured fraction < 0.15 and motion < 6 px), which is included here.
+- The hybrid seed now weights covariance per pixel by a two-tone measure of the 4x4 source patch
+  (`alsr_seed.hlsli`), skips the covariance solve on flat patches and runs on every frame after four
+  measured pairs. Tune keys: `seedFitLo`, `seedFitHi`, `seedFlatRange` (0.05 / 0.2 / 0.06).
+- Rejected: weighting by the covariance fit's R^2 (normal and inverted); it does not separate text
+  from the lab chart.
+- Offline capture sets: UI +0.253 dB, particles +0.092, boxes +0.123, night +0.072, exterior +0.046,
+  lab chart unchanged; flicker equal or lower. Synthetic matrix: aliased mean +0.107 dB (thin_pan
+  +0.94 dB, flicker -3.7 levels); area mean -0.012 dB, worst thin_pan 2x area -0.133 dB.
+  The first timing was invalid (the gate never opened in the timing pass). Re-measured: Render +0.041 ms
+  (frame gate) and +0.017 ms (per-pixel) on UI, so both selectors are opt-in. Tuned without held-out scenes. Details and commands:
+  BENCHMARK_FRAMEWORK.md, "Per-pixel two-tone seed selection".
+- Reverted to opt-in the same day: +0.001 dB on the game-realistic TAA replay, where MoonSR also
+  trails bicubic by 0.15-0.25 dB.
+- Self-tests pass. Not yet rerun on the production WGC capture path.
 
 ## 2026-11-27 - Temporal AA T3a: motion input, history, engine wiring, moving gates
 

@@ -44,8 +44,15 @@ constexpr UINT WM_APP_TEST_LATE = WM_APP + 1;
 constexpr UINT WM_APP_MODELS_DONE = WM_APP + 2;
 constexpr UINT WM_APP_AMDCHECK_DONE = WM_APP + 5;   // background AMDNR load check finished
 constexpr UINT WM_APP_IMPORT_PROGRESS = WM_APP + 6; // runtime import: new progress line in importProgress_
+constexpr UINT WM_APP_BENCHMARK_PROGRESS = WM_APP + 7; // benchmark worker: status text changed
+constexpr UINT WM_APP_BENCHMARK_DONE = WM_APP + 8;     // benchmark worker finished
 
 using Severity = ui::InfoBar::Severity;
+
+std::wstring LowerText(std::wstring value) {
+    for (wchar_t& c : value) c = static_cast<wchar_t>(std::towlower(c));
+    return value;
+}
 
 const wchar_t* StateName(EngineState s) {
     switch (s) {
@@ -259,6 +266,12 @@ TestOptions ParseTestOptions() {
         else if (a == L"--test-order") t.order = next();
         else if (a == L"--test-close-to-tray") t.closeToTray = _wtoi(next().c_str()) != 0 ? 1 : 0;
         else if (a == L"--test-scaler") t.scaler = next();
+        else if (a == L"--test-cursor") t.cursor = _wtoi(next().c_str()) != 0 ? 1 : 0;
+        else if (a == L"--test-counter") t.counter = _wtoi(next().c_str()) != 0 ? 1 : 0;
+        else if (a == L"--test-sharpness") t.sharpness = std::clamp(_wtoi(next().c_str()), 0, 100);
+        else if (a == L"--test-record") t.recordDir = next();
+        else if (a == L"--test-record-frames") t.recordFrames = std::clamp(_wtoi(next().c_str()), 1, 240);
+        else if (a == L"--test-benchmark") t.benchmarkRun = next();
         else if (a == L"--test-effects") t.effects = _wtoi(next().c_str()) != 0 ? 1 : 0;
         else if (a == L"--test-scroll") t.scroll = std::max(0, _wtoi(next().c_str()));
         else if (a == L"--test-themes-dir") t.themesDir = next();
@@ -307,6 +320,7 @@ TestOptions ParseTestOptions() {
 MainWindow::MainWindow() : view_(gfx_) {}
 
 MainWindow::~MainWindow() {
+    if (benchmarkThread_.joinable()) benchmarkThread_.join();
     if (worker_.joinable()) worker_.join();
     if (amdCheckThread_.joinable()) amdCheckThread_.join();
 }
@@ -535,6 +549,12 @@ LRESULT MainWindow::Dispatch(UINT msg, WPARAM wp, LPARAM lp) {
         if (importing_ && !line.empty()) SetSetupMessage(L"Importing: " + line + L"...", Severity::Info);
         return 0;
     }
+    case WM_APP_BENCHMARK_PROGRESS:
+        OnBenchmarkProgress();
+        return 0;
+    case WM_APP_BENCHMARK_DONE:
+        OnBenchmarkDone();
+        return 0;
     case WM_APP_TEST_LATE:
         ApplyTestOptionsLate();
         return 0;
@@ -846,7 +866,9 @@ void MainWindow::OnCreate() {
     ApplyTestOptionsEarly();
     RefreshModels();
     RefreshOrderUi();
+    PopulateBenchmarkSets();
     WireHandlers();
+    RefreshBenchmarkHistory();
     ApplyDpiAndSize(nullptr);
 
     hotkeyOk_ = RegisterHotKey(hwnd_, IDHOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S') != FALSE;
@@ -899,6 +921,24 @@ void MainWindow::WireHandlers() {
     ui_.start->onChange = [this] { ToggleFromButton(); };
     ui_.refresh->onChange = [this] { PopulateWindows(); };
     ui_.record->onChange = [this] { StartRecording(); };
+    ui_.benchQuick->onChange = [this] { StartBenchmark(false); };
+    ui_.benchFull->onChange = [this] { StartBenchmark(true); };
+    ui_.benchCompare->onChange = [this] { OnBenchmarkCompare(); };
+    ui_.benchOpen->onChange = [this] { OpenBenchmarkResults(); };
+    ui_.benchOpenReport->onChange = [this] { OpenBenchmarkAnalysis(); };
+    ui_.benchOpenArtifact->onChange = [this] { OpenBenchmarkArtifact(); };
+    ui_.benchOpenFrame->onChange = [this] { OpenBenchmarkFrame(); };
+    ui_.benchExport->onChange = [this] { ExportBenchmarkReport(); };
+    ui_.benchSet->onChange = [this] { UpdateBenchmarkUi(); };
+    ui_.benchRefresh->onChange = [this] {
+        PopulateBenchmarkSets();
+        RefreshBenchmarkHistory();
+    };
+    ui_.benchHistory->onChange = [this] {
+        const int index = ui_.benchHistory->Selected();
+        if (index >= 0 && static_cast<size_t>(index) < benchmarkHistory_.size())
+            LoadBenchmarkResult(benchmarkHistory_[static_cast<size_t>(index)]);
+    };
     ui_.themePicker->onChange = [this] { OnThemeChosen(); };
     ui_.resetNotices->onChange = [this] {
         ui::InfoBar::ResetDismissals();
@@ -1115,6 +1155,375 @@ void MainWindow::PopulateScalers() {
     for (size_t i = 0; i < scalers_.size(); ++i) ui_.scaler->AddItem(scalers_[i].name, static_cast<long long>(i));
     if (scalers_.empty()) ui_.scaler->AddItem(L"(none available)", -1);
     ui_.scaler->SetSelected(0);
+}
+
+void MainWindow::PopulateBenchmarkSets() {
+    benchmarkSets_ = ListBenchmarkSets();
+    ui_.benchSet->Clear();
+    for (size_t i = 0; i < benchmarkSets_.size(); ++i)
+        ui_.benchSet->AddItem(benchmarkSets_[i].name, static_cast<long long>(i));
+    if (!benchmarkSets_.empty()) ui_.benchSet->SetSelected(0);
+    UpdateBenchmarkUi();
+}
+
+void MainWindow::RefreshBenchmarkHistory() {
+    benchmarkHistory_ = ListBenchmarkResults();
+    ui_.benchHistory->Clear();
+    for (size_t i = 0; i < benchmarkHistory_.size(); ++i)
+        ui_.benchHistory->AddItem(benchmarkHistory_[i].filename().wstring(), static_cast<long long>(i));
+    if (!benchmarkHistory_.empty()) {
+        ui_.benchHistory->SetSelected(0);
+        LoadBenchmarkResult(benchmarkHistory_.front());
+    } else {
+        UpdateBenchmarkUi();
+    }
+}
+
+void MainWindow::UpdateBenchmarkUi() {
+    const bool running = benchmarkRunning_.load();
+    const bool hasSets = !benchmarkSets_.empty();
+    const bool hasTools = !BenchmarkExecutable().empty();
+    const bool hasResult = !benchmarkCurrent_.variants.empty();
+    const bool hasArtifacts = !benchmarkArtifacts_.empty();
+    std::error_code analysisEc;
+    const bool hasAnalysis = !benchmarkCurrent_.tag.empty() &&
+        std::filesystem::is_regular_file(BenchmarkReportsDir() /
+            (L"analysis_" + benchmarkCurrent_.tag + L".html"), analysisEc);
+    ui_.benchRefresh->SetEnabled(!running);
+    ui_.benchQuick->SetEnabled(hasSets && hasTools && !running);
+    ui_.benchFull->SetEnabled(hasSets && hasTools && !running);
+    ui_.benchCompare->SetEnabled(!running && (!benchmarkHistory_.empty() || hasResult));
+    ui_.benchExport->SetEnabled(!running && hasResult);
+    ui_.benchOpenReport->SetEnabled(!running && hasAnalysis);
+    ui_.benchArtifact->SetEnabled(!running && hasArtifacts);
+    ui_.benchOpenArtifact->SetEnabled(!running && hasArtifacts);
+    ui_.benchOpenFrame->SetEnabled(!running && hasArtifacts);
+    ui_.benchOpen->SetEnabled(true);
+    ui_.benchSet->SetEnabled(!running && hasSets);
+    ui_.benchHistory->SetEnabled(!running && !benchmarkHistory_.empty());
+
+    if (!hasTools) {
+        ui_.benchDev->Set(Severity::Warning,
+                          L"moonsr_bench.exe was not found. Build the benchmark target or run MoonSR from a "
+                          L"developer checkout; the upscaler and capture path are unaffected.");
+        ui_.benchDev->visible = true;
+    } else if (!hasSets) {
+        ui_.benchDev->Set(Severity::Warning,
+                          L"No capture sets found under benchmarks/output. Run run_vendor_matrix.ps1 or "
+                          L"run_capture_benchmark.ps1 first.");
+        ui_.benchDev->visible = true;
+    } else {
+        ui_.benchDev->visible = false;
+    }
+}
+
+void MainWindow::ShowBenchmarkResult() {
+    if (benchmarkCurrent_.variants.empty()) {
+        RefreshBenchmarkArtifacts();
+        UpdateBenchmarkUi();
+        return;
+    }
+    const auto& result = benchmarkCurrent_;
+    const size_t rows = std::min(result.variants.size(), ui_.benchVariants->labels.size());
+    for (size_t i = 0; i < ui_.benchVariants->labels.size(); ++i) ui_.benchVariants->SetVisible(i, false);
+    for (size_t i = 0; i < rows; ++i) {
+        const BenchmarkVariant& v = result.variants[i];
+        ui_.benchVariants->labels[i] = v.name;
+        std::wstring text;
+        const auto add = [&text](const wchar_t* label, bool has, const std::wstring& value) {
+            if (!has) return;
+            if (!text.empty()) text += L"   ";
+            text += label;
+            text += L" ";
+            text += value;
+        };
+        add(L"PSNR", v.hasPsnr, std::format(L"{:.2f} dB", v.psnr));
+        add(L"SSIM", v.hasSsim, std::format(L"{:.5f}", v.ssim));
+        add(L"Flicker", v.hasFlicker, std::format(L"{:.3f}", v.flicker));
+        add(L"FLIP", v.hasFlip, std::format(L"{:.5f}", v.flip));
+        add(L"MS-SSIM", v.hasMsssim, std::format(L"{:.6f}", v.msssim));
+        add(L"LPIPS", v.hasLpips, std::format(L"{:.5f}", v.lpips));
+        ui_.benchVariants->values[i] = text.empty() ? L"-" : text;
+        ui_.benchVariants->SetVisible(i, true);
+    }
+
+    const BenchmarkVariant* best = nullptr;
+    const BenchmarkVariant* moonsr = nullptr;
+    for (const BenchmarkVariant& v : result.variants) {
+        if (v.hasPsnr && (!best || v.psnr > best->psnr)) best = &v;
+        const std::wstring lower = LowerText(v.name);
+        if (lower == L"moonsr") moonsr = &v;
+    }
+    ui_.benchSummary->SetValue(0, result.setName.empty() ? result.tag : result.setName);
+    ui_.benchSummary->SetValue(1, result.source.filename().wstring());
+    ui_.benchSummary->SetValue(2, std::to_wstring(result.variants.size()));
+    ui_.benchSummary->SetValue(3, best ? std::format(L"{} — {:.2f} dB", best->name, best->psnr) : L"-");
+    ui_.benchSummary->SetValue(4, moonsr && moonsr->hasPsnr ? std::format(L"{:.2f} dB", moonsr->psnr) : L"-");
+    ui_.benchSummary->SetValue(5, moonsr && moonsr->hasSsim ? std::format(L"{:.5f}", moonsr->ssim) : L"-");
+    ui_.benchSummary->SetValue(6, moonsr && moonsr->hasFlip ? std::format(L"{:.5f}", moonsr->flip) : L"-");
+    ui_.benchSummary->SetValue(7, moonsr && moonsr->hasLpips ? std::format(L"{:.5f}", moonsr->lpips) : L"-");
+    RefreshBenchmarkArtifacts();
+    UpdateBenchmarkUi();
+}
+
+void MainWindow::LoadBenchmarkResult(const std::filesystem::path& path) {
+    BenchmarkResult result;
+    std::wstring error;
+    if (!moonsr::app::LoadBenchmarkResult(path, result, error)) {
+        ui_.benchStatus->Set(Severity::Error, error);
+        return;
+    }
+    benchmarkCurrent_ = std::move(result);
+    ShowBenchmarkResult();
+    ui_.benchStatus->Set(Severity::Success,
+                         L"Loaded " + benchmarkCurrent_.source.filename().wstring() + L".");
+}
+
+void MainWindow::StartBenchmark(bool full) {
+    if (benchmarkRunning_.load()) return;
+    if (BenchmarkExecutable().empty()) {
+        ui_.benchStatus->Set(Severity::Error, L"moonsr_bench.exe was not found.");
+        return;
+    }
+    std::vector<BenchmarkSet> sets;
+    const int index = ui_.benchSet->Selected();
+    if (index >= 0 && static_cast<size_t>(index) < benchmarkSets_.size())
+        sets.push_back(benchmarkSets_[static_cast<size_t>(index)]);
+    if (sets.empty()) {
+        ui_.benchStatus->Set(Severity::Error, L"No capture set selected.");
+        return;
+    }
+    if (benchmarkThread_.joinable()) benchmarkThread_.join();
+    benchmarkRunning_ = true;
+    {
+        std::lock_guard lock(doneMutex_);
+        benchmarkProgress_ = full ? L"Running full benchmark..." : L"Running quick benchmark...";
+        benchmarkError_.clear();
+        benchmarkResultTag_.clear();
+        benchmarkLastSetName_.clear();
+    }
+    UpdateBenchmarkUi();
+    ui_.benchStatus->Set(Severity::Info, full ? L"Full benchmark running..." : L"Quick benchmark running...");
+
+    const std::wstring baseTag = NewBenchmarkTag(full);
+    try {
+        benchmarkThread_ = std::thread([this, full, sets = std::move(sets), baseTag] {
+            std::wstring lastTag, lastSet, errors;
+            for (size_t i = 0; i < sets.size(); ++i) {
+                const BenchmarkSet& set = sets[i];
+                const std::wstring tag = full ? std::format(L"{}_{:02}", baseTag, i) : baseTag;
+                {
+                    std::lock_guard lock(doneMutex_);
+                    benchmarkProgress_ = (full ? L"Scoring " : L"Scoring ") + set.name + L"...";
+                    benchmarkLastSetName_ = set.name;
+                }
+                PostMessageW(hwnd_, WM_APP_BENCHMARK_PROGRESS, 0, 0);
+
+                std::wstring message;
+                if (!RunBenchmarkSet(set, tag, message)) {
+                    errors += message + L"\n";
+                    continue;
+                }
+                if (full) {
+                    {
+                        std::lock_guard lock(doneMutex_);
+                        benchmarkProgress_ = L"Perceptual metrics: " + set.name + L"...";
+                    }
+                    PostMessageW(hwnd_, WM_APP_BENCHMARK_PROGRESS, 0, 0);
+                    std::wstring perceptual;
+                    if (!RunBenchmarkPerceptual(set, tag, perceptual)) errors += L"Warning: " + perceptual + L"\n";
+                    {
+                        std::lock_guard lock(doneMutex_);
+                        benchmarkProgress_ = L"Heatmaps and worst-frame reports: " + set.name + L"...";
+                    }
+                    PostMessageW(hwnd_, WM_APP_BENCHMARK_PROGRESS, 0, 0);
+                    std::wstring analysis;
+                    if (!RunBenchmarkAnalysis(set, tag, analysis)) errors += L"Warning: " + analysis + L"\n";
+                }
+                lastTag = tag;
+                lastSet = set.name;
+            }
+            {
+                std::lock_guard lock(doneMutex_);
+                benchmarkResultTag_ = lastTag;
+                benchmarkLastSetName_ = lastSet;
+                benchmarkError_ = errors;
+                benchmarkProgress_ = L"Finished";
+            }
+            PostMessageW(hwnd_, WM_APP_BENCHMARK_DONE, 0, 0);
+        });
+    } catch (const std::system_error&) {
+        benchmarkRunning_ = false;
+        ui_.benchStatus->Set(Severity::Error, L"Could not start the benchmark worker.");
+        UpdateBenchmarkUi();
+    }
+}
+
+void MainWindow::OnBenchmarkProgress() {
+    std::wstring progress;
+    {
+        std::lock_guard lock(doneMutex_);
+        progress = benchmarkProgress_;
+    }
+    if (!progress.empty()) ui_.benchStatus->Set(Severity::Info, progress);
+}
+
+void MainWindow::OnBenchmarkDone() {
+    if (benchmarkThread_.joinable()) benchmarkThread_.join();
+    benchmarkRunning_ = false;
+    std::wstring tag, setName, error, progress;
+    {
+        std::lock_guard lock(doneMutex_);
+        tag = benchmarkResultTag_;
+        setName = benchmarkLastSetName_;
+        error = benchmarkError_;
+        progress = benchmarkProgress_;
+    }
+    RefreshBenchmarkHistory();
+    if (!tag.empty()) {
+        const std::filesystem::path results = BenchmarkResultsDir();
+        std::filesystem::path comparison = results / (L"comparison_" + tag + L".csv");
+        std::filesystem::path summary = results / (L"capture_set_" + tag + L"_summary.csv");
+        std::error_code ec;
+        std::filesystem::path chosen;
+        if (std::filesystem::is_regular_file(comparison, ec)) chosen = comparison;
+        else if (std::filesystem::is_regular_file(summary, ec)) chosen = summary;
+        if (!chosen.empty()) {
+            LoadBenchmarkResult(chosen);
+            benchmarkCurrent_.setName = setName;
+            ShowBenchmarkResult();
+        }
+    }
+    if (!error.empty()) {
+        ui_.benchStatus->Set(Severity::Warning, L"Benchmark completed with notes: " + error);
+    } else if (!tag.empty()) {
+        ui_.benchStatus->Set(Severity::Success, std::format(L"Benchmark complete: {}", tag));
+    } else {
+        ui_.benchStatus->Set(Severity::Error, L"Benchmark did not produce a result.");
+    }
+    UpdateBenchmarkUi();
+}
+
+void MainWindow::OnBenchmarkCompare() {
+    if (benchmarkHistory_.empty()) {
+        if (!benchmarkCurrent_.variants.empty()) ShowBenchmarkResult();
+        return;
+    }
+    const int index = ui_.benchSet->Selected();
+    std::wstring token;
+    if (index >= 0 && static_cast<size_t>(index) < benchmarkSets_.size()) {
+        token = LowerText(benchmarkSets_[static_cast<size_t>(index)].name);
+        if (token.rfind(L"captures_", 0) == 0) token = token.substr(9);
+    }
+    if (!token.empty()) {
+        for (const auto& path : benchmarkHistory_) {
+            const std::wstring filename = LowerText(path.filename().wstring());
+            if (filename.rfind(L"comparison_", 0) == 0 && filename.find(token) != std::wstring::npos) {
+                LoadBenchmarkResult(path);
+                return;
+            }
+        }
+    }
+    LoadBenchmarkResult(benchmarkHistory_.front());
+}
+
+void MainWindow::ExportBenchmarkReport() {
+    if (benchmarkCurrent_.variants.empty()) {
+        ui_.benchStatus->Set(Severity::Error, L"Load a benchmark result before exporting.");
+        return;
+    }
+    const std::wstring title = L"MoonSR benchmark — " + benchmarkCurrent_.setName;
+    const std::wstring stamp = NewBenchmarkTag(false);
+    const std::filesystem::path path = BenchmarkReportsDir() /
+        (L"benchmark_" + benchmarkCurrent_.tag + L"_" + stamp + L".html");
+    std::wstring error;
+    if (!ExportBenchmarkHtml(benchmarkCurrent_, title, path, error)) {
+        ui_.benchStatus->Set(Severity::Error, error);
+        return;
+    }
+    ui_.benchStatus->Set(Severity::Success, L"Report written to " + path.wstring());
+    if (!test_.active) ShellExecuteW(hwnd_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void MainWindow::OpenBenchmarkResults() {
+    const std::filesystem::path dir = BenchmarkResultsDir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void MainWindow::OpenBenchmarkAnalysis() {
+    if (benchmarkCurrent_.tag.empty()) {
+        ui_.benchStatus->Set(Severity::Error, L"No benchmark result is loaded.");
+        return;
+    }
+    const std::filesystem::path report =
+        BenchmarkReportsDir() / (L"analysis_" + benchmarkCurrent_.tag + L".html");
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(report, ec)) {
+        ui_.benchStatus->Set(Severity::Warning,
+                             L"No analysis report for this result. Run Full benchmark to generate one.");
+        return;
+    }
+    ShellExecuteW(hwnd_, L"open", report.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void MainWindow::RefreshBenchmarkArtifacts() {
+    benchmarkArtifacts_.clear();
+    ui_.benchArtifact->Clear();
+    if (benchmarkCurrent_.tag.empty()) {
+        ui_.benchArtifactInfo->visible = false;
+        return;
+    }
+    benchmarkArtifacts_ = ListBenchmarkArtifacts(benchmarkCurrent_.tag);
+    for (const BenchmarkArtifact& artifact : benchmarkArtifacts_)
+        ui_.benchArtifact->AddItem(artifact.label);
+    if (benchmarkArtifacts_.empty()) {
+        ui_.benchArtifactInfo->Set(Severity::Warning,
+            L"No worst-frame/region entries for this result. Run Full benchmark with motion data first.");
+        ui_.benchArtifactInfo->visible = true;
+        return;
+    }
+    ui_.benchArtifact->SetSelected(0);
+    ui_.benchArtifactInfo->Set(Severity::Info,
+        std::format(L"{} worst-frame/region artifacts from analysis_{}.",
+                    benchmarkArtifacts_.size(), benchmarkCurrent_.tag));
+    ui_.benchArtifactInfo->visible = true;
+}
+
+void MainWindow::OpenBenchmarkArtifact() {
+    const int index = ui_.benchArtifact->Selected();
+    if (index < 0 || static_cast<size_t>(index) >= benchmarkArtifacts_.size()) {
+        ui_.benchStatus->Set(Severity::Warning, L"No worst-frame/region artifact is selected.");
+        return;
+    }
+    const BenchmarkArtifact& artifact = benchmarkArtifacts_[static_cast<size_t>(index)];
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(artifact.path, ec)) {
+        ui_.benchStatus->Set(Severity::Error, L"Artifact is missing: " + artifact.path.wstring());
+        return;
+    }
+    ShellExecuteW(hwnd_, L"open", artifact.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void MainWindow::OpenBenchmarkFrame() {
+    const int index = ui_.benchArtifact->Selected();
+    if (index < 0 || static_cast<size_t>(index) >= benchmarkArtifacts_.size()) {
+        ui_.benchStatus->Set(Severity::Warning, L"No worst-frame/region artifact is selected.");
+        return;
+    }
+    const BenchmarkArtifact& artifact = benchmarkArtifacts_[static_cast<size_t>(index)];
+    if (artifact.frame.empty()) {
+        ui_.benchStatus->Set(Severity::Warning,
+                             L"No full output frame is mapped for this artifact.");
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(artifact.frame, ec)) {
+        ui_.benchStatus->Set(Severity::Error, L"Frame is missing: " + artifact.frame.wstring());
+        return;
+    }
+    ShellExecuteW(hwnd_, L"open", artifact.frame.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void MainWindow::ApplySettingsToUi() {
@@ -1736,6 +2145,7 @@ void MainWindow::StartScaling(HWND target) {
     UpdateWindow(hwnd_);
 
     MSR_LOG_INFO(L"Starting scaling on window '{}'", targetTitle_);
+    const ClientSizeResult size = Engine::CorrectWindowSize(target);
     std::wstring error;
     const bool ok = engine_.Start(cfg, error);
     inStart_ = false;
@@ -1744,6 +2154,18 @@ void MainWindow::StartScaling(HWND target) {
         engineActive_ = true;
         lastFailed_ = false;
         SetMessage(targetTitle_.empty() ? L"Scaling." : std::format(L"Scaling: {}", targetTitle_));
+        if (size.state != ClientSizeFix::NotNeeded) {
+            const std::wstring from = std::format(L"{}x{}", size.before.width, size.before.height);
+            const std::wstring to = std::format(L"{}x{}", size.wanted.width, size.wanted.height);
+            if (size.state == ClientSizeFix::Fixed)
+                SetMessage(std::format(L"Game window corrected from {} to {}.", from, to));
+            else
+                SetMessage(std::format(L"The game kept its {} window, so the image may be blurred.", from),
+                           Severity::Warning);
+            messageHoldUntil_ = GetTickCount64() + 10000;
+            MSR_LOG_INFO(L"Game window size {} (standard {}): {}", from, to,
+                         size.state == ClientSizeFix::Fixed ? L"corrected" : L"refused");
+        }
         if (cfg.neuralRendering) {
             const std::wstring problem = Fp16Problem();
             if (!problem.empty()) SetNeuralMessage(problem, Severity::Warning);
@@ -2004,6 +2426,9 @@ void MainWindow::ApplyTestOptionsEarly() {
                 break;
             }
     }
+    if (test_.cursor >= 0) ui_.cursor->SetChecked(test_.cursor != 0);
+    if (test_.counter >= 0) ui_.counter->SetChecked(test_.counter != 0);
+    if (test_.sharpness >= 0) ui_.sharpness->SetValue(test_.sharpness);
     if (!test_.order.empty()) SetOrderUi(OrderFromString(test_.order));
     if (!test_.nrGpu.empty()) {
         for (size_t i = 0; i < adapters_.size(); ++i)
@@ -2017,7 +2442,8 @@ void MainWindow::ApplyTestOptionsEarly() {
             {L"home", PageHome}, {L"upscaling", PageUpscaling}, {L"framegen", PageFrameGen},
             {L"settings", PageSettings}, {L"diagnostics", PageSettings}, {L"neural", PageNeural},
             {L"loadorder", PageLoadOrder}, {L"relief", PageRelief}, {L"parallax", PageRelief},
-            {L"aa", PageAa}, {L"antialiasing", PageAa}, {L"anti-aliasing", PageAa}};
+            {L"aa", PageAa}, {L"antialiasing", PageAa}, {L"anti-aliasing", PageAa},
+            {L"benchmark", PageBenchmark}};
         for (const auto& p : kPages)
             if (EqualNoCase(test_.page, p.name)) view_.Navigate(p.page);
     }
@@ -2033,6 +2459,22 @@ void MainWindow::ApplyTestOptionsLate() {
         } else {
             SetMessage(L"Test: the requested source window was not found.", Severity::Error);
             MSR_LOG_ERROR(L"Test autostart: no window matching '{}'", test_.source);
+        }
+    }
+    if (!test_.recordDir.empty()) {
+        if (engineActive_ && engine_.RecordFrames(static_cast<uint32_t>(test_.recordFrames), test_.recordDir))
+            MSR_LOG_INFO(L"Test recording started: {} ({} frames)", test_.recordDir, test_.recordFrames);
+        else
+            MSR_LOG_ERROR(L"Test recording not started; the engine must be running: {}", test_.recordDir);
+    }
+    if (!test_.benchmarkRun.empty()) {
+        view_.Navigate(PageBenchmark);
+        const std::wstring mode = LowerText(test_.benchmarkRun);
+        if (mode == L"export") {
+            RefreshBenchmarkHistory();
+            ExportBenchmarkReport();
+        } else {
+            StartBenchmark(mode == L"full");
         }
     }
     if (!test_.importTheme.empty()) ImportThemeFile(test_.importTheme, ui::ThemeCatalog::ImportMode::Rename);

@@ -22,6 +22,7 @@ moonsr_add_shader(upscale/alsr_motion_ps.hlsl ps_5_0 g_ps_alsr_motion_affine DEF
 moonsr_add_shader(upscale/alsr_prep_ps.hlsl        ps_5_0 g_ps_alsr_prep)
 moonsr_add_shader(upscale/alsr_cellrefine_cs.hlsl  cs_5_0 g_cs_alsr_cellrefine)
 moonsr_add_shader(upscale/alsr_motion_ps.hlsl      ps_5_0 g_ps_alsr_motion)
+moonsr_add_shader(upscale/alsr_depth_gate_ps.hlsl  ps_5_0 g_ps_alsr_depth_gate)
 moonsr_add_shader(upscale/alsr_reproject_ps.hlsl   ps_5_0 g_ps_alsr_reproject)
 moonsr_add_shader(upscale/alsr_reproject_ps.hlsl ps_5_0 g_ps_alsr_reproject_fast DEFINES ALSR_FAST_REPROJECT=1)
 moonsr_add_shader(upscale/alsr_residual_ps.hlsl    ps_5_0 g_ps_alsr_residual)
@@ -71,6 +72,8 @@ moonsr_add_shader(upscale/alsr_seed_ps.hlsl ps_5_0 g_ps_alsr_seed_directional DE
 moonsr_add_shader(upscale/alsr_seedblend_ps.hlsl ps_5_0 g_ps_alsr_seedblend_directional DEFINES ALSR_SEED_VARIANT=2)
 moonsr_add_shader(upscale/alsr_seed_ps.hlsl ps_5_0 g_ps_alsr_seed_covariance DEFINES ALSR_SEED_VARIANT=3)
 moonsr_add_shader(upscale/alsr_seedblend_ps.hlsl ps_5_0 g_ps_alsr_seedblend_covariance DEFINES ALSR_SEED_VARIANT=3)
+moonsr_add_shader(upscale/alsr_seed_ps.hlsl ps_5_0 g_ps_alsr_seed_hybrid DEFINES ALSR_SEED_VARIANT=4)
+moonsr_add_shader(upscale/alsr_seedblend_ps.hlsl ps_5_0 g_ps_alsr_seedblend_hybrid DEFINES ALSR_SEED_VARIANT=4)
 
 # --- upscaling-engineer: Smart parallax (screen-space relief, src/relief) ---
 moonsr_add_shader(relief/relief_luma_cs.hlsl        cs_5_0 g_cs_relief_luma)

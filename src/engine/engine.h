@@ -8,6 +8,7 @@
 
 #include "core/types.h"
 #include "aa/aa_pass.h"
+#include "capture/window_size_fix.h"
 #include "framegen/frame_generator.h"
 #include "models/model_store.h"
 #include "neural/neural_settings.h"
@@ -208,6 +209,8 @@ public:
 
     // Enumeration helpers (callable any time, independent of engine state).
     static std::vector<WindowInfo> ListWindows();
+    // Enlarges a game window that is slightly short of a standard size. Call before Start.
+    static ClientSizeResult CorrectWindowSize(HWND window);
     static std::vector<MonitorInfo> ListMonitors();
     static std::vector<AdapterInfo> ListAdapters();
     static std::vector<ScalerDesc> ListScalers();

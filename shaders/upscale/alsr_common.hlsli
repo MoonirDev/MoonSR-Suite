@@ -21,6 +21,9 @@ cbuffer AlsrConstants : register(b0)
     uint4 gU1;     // scene-cut stats index, stats valid, input is gamma (final pass), variant flags
     float4 gP4;    // velocity filter: minimum measurement weight, full-weight deviation lo, hi (frame px); hull margin
     uint4 gU2;     // previous refined cells valid, previous working copy valid, overlay mask bound, 0
+    float4 gP7;    // high-frequency fallback: x reserved, strength, detail lo, detail hi
+    float4 gP8;    // Category B depth gate: near, far, relative threshold, inverted flag
+    float4 gP9;    // high-frequency fallback: motion limit, reserved, reserved, reserved
 };
 
 SamplerState gLinear : register(s0);

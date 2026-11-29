@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <map>
 #include <numeric>
 #include <sstream>
@@ -34,6 +35,54 @@ std::vector<float> Crop(const std::vector<float>& p, uint32_t w, const HudRect& 
         std::copy_n(p.begin() + static_cast<size_t>(r.y0 + static_cast<int>(y)) * w + static_cast<size_t>(r.x0), cw, o.begin() + static_cast<size_t>(y) * cw);
     return o;
 }
+} // namespace
+
+namespace {
+// Two source-resolution R32F depth textures for the current/previous recorded frame.
+struct DepthUpload {
+    ComPtr<ID3D11Texture2D> currentTex, previousTex;
+    ComPtr<ID3D11ShaderResourceView> currentSrv, previousSrv;
+    uint32_t width = 0, height = 0;
+
+    bool Ensure(ID3D11Device* device, uint32_t w, uint32_t h) {
+        if (width == w && height == h && currentTex && previousTex) return true;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        currentTex.Reset();
+        previousTex.Reset();
+        currentSrv.Reset();
+        previousSrv.Reset();
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &currentTex)) ||
+            FAILED(device->CreateTexture2D(&desc, nullptr, &previousTex)))
+            return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = desc.Format;
+        srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(currentTex.Get(), &srv, &currentSrv)) ||
+            FAILED(device->CreateShaderResourceView(previousTex.Get(), &srv, &previousSrv)))
+            return false;
+        width = w;
+        height = h;
+        return true;
+    }
+
+    bool Upload(ID3D11DeviceContext* context, const DepthSequence& depth, int frame) {
+        if (width == 0 || height == 0 || depth.frames.empty()) return false;
+        const auto& current = depth.frames[static_cast<size_t>(frame)];
+        const auto& previous = depth.frames[static_cast<size_t>(frame > 0 ? frame - 1 : 0)];
+        context->UpdateSubresource(currentTex.Get(), 0, nullptr, current.data(), width * sizeof(float), 0);
+        context->UpdateSubresource(previousTex.Get(), 0, nullptr, previous.data(), width * sizeof(float), 0);
+        return true;
+    }
+};
 } // namespace
 
 SeqScore SeqScorer::Add(const std::vector<float>& gt, const Image& out) {
@@ -193,7 +242,7 @@ bool ScoreRefinedFlow(ID3D11DeviceContext* ctx, ID3D11Texture2D* motion, const S
 } // namespace
 
 bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& inputs, const std::vector<std::vector<float>>& gtLuma,
-               const MethodSpec& m, int keepFrame, RunOut& out, std::string& err) {
+               const MethodSpec& m, int keepFrame, RunOut& out, std::string& err, const FrameSink& onFrame) {
     out = RunOut{};
     if (inputs.empty() || inputs.size() != gtLuma.size()) { err = "bad sequence data"; return false; }
     moonsr::GpuDevice& dev = gpu.Device();
@@ -258,10 +307,33 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
     Image frame;
     frame.Alloc(ow, oh);
 
+    DepthUpload depthUpload;
+    const bool depthEnabled = m.alsr && m.depth && m.depth->width == iw && m.depth->height == ih &&
+                              m.depth->frames.size() == inputs.size();
+    if (depthEnabled && !depthUpload.Ensure(d3d, iw, ih)) {
+        err = "create depth textures failed";
+        return false;
+    }
+
     for (size_t t = 0; t < inputs.size(); ++t) {
         ctx->UpdateSubresource(inTex.Get(), 0, nullptr, inputs[t].px.data(), iw * 4, 0);
+        moonsr::AlsrDepthInput depthInput;
+        if (depthEnabled) {
+            if (!depthUpload.Upload(ctx, *m.depth, static_cast<int>(t))) {
+                err = "upload depth frame failed";
+                return false;
+            }
+            depthInput.current = depthUpload.currentSrv.Get();
+            depthInput.previous = depthUpload.previousSrv.Get();
+            depthInput.nearPlane = m.depth->nearPlane;
+            depthInput.farPlane = m.depth->farPlane;
+            depthInput.relativeThreshold = m.depth->relativeThreshold;
+            depthInput.inverted = m.depth->inverted;
+        }
         bool ok = true;
-        if (m.alsr) ok = fg->PushFrame(inTex.Get(), srcRect, static_cast<int64_t>(t) * (qf.QuadPart / 60)) && alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as);
+        if (m.alsr) ok = fg->PushFrame(inTex.Get(), srcRect, static_cast<int64_t>(t) * (qf.QuadPart / 60)) &&
+                            alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, nullptr, nullptr,
+                                         depthEnabled ? &depthInput : nullptr);
         else if (m.lite) ok = alsr->RenderLite(inTex.Get(), rtv.Get(), moonsr::Size{ow, oh}, as);
         else if (m.single) ok = alsr->RenderSingle(inTex.Get(), rtv.Get(), moonsr::Size{ow, oh}, as);
         else ok = gpu.Pass().Render(inTex.Get(), srcRect, rtv.Get(), moonsr::Size{ow, oh}, ss, nullptr);
@@ -275,6 +347,14 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
         for (size_t i = 3; i < frame.px.size(); i += 4) frame.px[i] = 255;
         hash = Fnv1a(frame.px.data(), frame.px.size(), hash);
         auto score = scorer.Add(gtLuma[t], frame);
+        if (alsr && (m.alsr || m.single)) score.seedModel = static_cast<int>(alsr->ActiveSeed());
+        if (fg) {
+            const moonsr::FramePairInfo pair = fg->PairInfo();
+            if (pair.statsValid) {
+                score.pairTexturedFraction = pair.texturedFraction;
+                score.pairMeanMotionPx = pair.meanMotionPx;
+            }
+        }
         if (fg && seq.HasGroundTruthFlow() && !ScoreFlow(ctx, fg->MotionField(), seq, static_cast<int>(t), iw, ih, flowReadback, score.flowEpe)) {
             err = "flow readback or scoring failed at frame " + std::to_string(t);
             return false;
@@ -304,6 +384,7 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
             ctx->Unmap(samplingReadback.Get(), 0);
         }
         out.scores.push_back(score);
+        if (onFrame) onFrame(static_cast<int>(t), frame);
         if (static_cast<int>(t) != keepFrame) continue;
         out.keptFrame = frame;
         if (moonsr::UsesAdaptiveSeed(m.accumulation)) {
@@ -384,6 +465,10 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
     LARGE_INTEGER qf{};
     QueryPerformanceFrequency(&qf);
     const moonsr::RectI srcRect{0, 0, static_cast<int32_t>(iw), static_cast<int32_t>(ih)};
+    DepthUpload depthUpload;
+    const bool depthEnabled = m.alsr && m.depth && m.depth->width == iw && m.depth->height == ih &&
+                              m.depth->frames.size() == n;
+    if (depthEnabled && !depthUpload.Ensure(d3d, iw, ih)) { err = "create depth textures failed"; return false; }
     for (int attempt = 0; attempt < 3; ++attempt) {
         std::unique_ptr<moonsr::FrameGenerator> fg;
         std::unique_ptr<moonsr::AlsrUpscaler> alsr;
@@ -409,15 +494,33 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
             gpu.Pass().ResetSourceCache();
             ss.scaler = m.kind; ss.fit = moonsr::FitMode::Stretch; ss.sharpness = m.sharpness;
         }
+        ComPtr<ID3D11Query> warmDone;
+        const D3D11_QUERY_DESC warmDesc{D3D11_QUERY_EVENT, 0};
+        if (FAILED(dev.Device()->CreateQuery(&warmDesc, &warmDone))) { err = "create warm-up query failed"; return false; }
+        size_t timedHybrid = 0;
         ctx->Begin(dj.Get());
         for (size_t f = 0; f < submittedFrames; ++f) {
             ID3D11Texture2D* src = in[f % n].Get();
+            moonsr::AlsrDepthInput depthInput;
+            if (depthEnabled) {
+                if (!depthUpload.Upload(ctx, *m.depth, static_cast<int>(f % n))) {
+                    err = "upload depth frame failed";
+                    return false;
+                }
+                depthInput.current = depthUpload.currentSrv.Get();
+                depthInput.previous = depthUpload.previousSrv.Get();
+                depthInput.nearPlane = m.depth->nearPlane;
+                depthInput.farPlane = m.depth->farPlane;
+                depthInput.relativeThreshold = m.depth->relativeThreshold;
+                depthInput.inverted = m.depth->inverted;
+            }
             if (f >= measuredFrames) {
                 const size_t t = f - measuredFrames;
                 issued[t].fill(false);
                 PassTiming timing{ctx, passQueries[t], issued[t]};
                 if (!fg->PushFrame(src, srcRect, static_cast<int64_t>(f) * (qf.QuadPart / 60)) ||
-                    !alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, observe, &timing)) {
+                    !alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, observe, &timing,
+                                  depthEnabled ? &depthInput : nullptr)) {
                     err = "render failed during per-pass timing";
                     return false;
                 }
@@ -428,7 +531,8 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
             if (m.alsr) {
                 ok = fg->PushFrame(src, srcRect, static_cast<int64_t>(f) * (qf.QuadPart / 60));
                 ctx->End(ts[f * 3 + 1].Get());
-                ok = ok && alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as);
+                ok = ok && alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, nullptr, nullptr,
+                                        depthEnabled ? &depthInput : nullptr);
                 ctx->End(ts[f * 3 + 2].Get());
             } else {
                 if (m.lite) ok = alsr->RenderLite(src, rtv.Get(), moonsr::Size{ow, oh}, as);
@@ -437,6 +541,16 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
                 ctx->End(ts[f * 3 + 1].Get());
             }
             if (!ok) { err = "render failed during timing pass"; return false; }
+            if (f >= n && alsr && alsr->ActiveSeed() == moonsr::AlsrSeed::Hybrid) ++timedHybrid;
+            if (f < n && m.alsr) {
+                // Warm-up only: finish each frame so the generator's asynchronous pair statistics arrive, as they do
+                // between real presents. Without this the statistics-driven gates (seed selector, high-frequency
+                // fallback) never open and the timed workload differs from the scored one.
+                ctx->End(warmDone.Get());
+                ctx->Flush();
+                BOOL done = FALSE;
+                if (!WaitQ(ctx, warmDone.Get(), &done, sizeof(done))) { err = "warm-up wait failed"; return false; }
+            }
         }
         ctx->End(dj.Get());
         ctx->Flush();
@@ -448,6 +562,7 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
                 if (!WaitQ(ctx, ts[f * 3 + i].Get(), &v[f * 3 + i], sizeof(UINT64))) { err = "timestamp wait failed"; return false; }
         if (!alsr) gpu.Pass().ResetSourceCache();
         if (djd.Disjoint) continue;
+        if (m.alsr) printf("  timing: hybrid seed on %zu of %zu timed frames\n", timedHybrid, measuredFrames - n);
         const double k = 1000.0 / static_cast<double>(djd.Frequency);
         out.msMain.assign(n, kNaN);
         out.msMotion.assign(n, kNaN);
@@ -659,7 +774,11 @@ int RunTemporalBench(const TemporalOptions& o, const std::vector<std::unique_ptr
             const std::string label = Narrow(s.name);
             if (selected(label)) methods.push_back({label, false, s.kind, sh});
         }
-        if (selected("MoonSR")) methods.push_back({"MoonSR", true, moonsr::ScalerKind::MoonALSR, sh});
+        if (selected("MoonSR"))
+            methods.push_back({"MoonSR", true, moonsr::ScalerKind::MoonALSR, sh, false, moonsr::AlsrSeed::Spatial,
+                               moonsr::AlsrSettings{}.accumulation});
+        // The default before 2026-11-28, with MOONSR_ALSR_TUNE=variant=0.
+        if (selected("Separate history")) methods.push_back({"Separate history", true, moonsr::ScalerKind::MoonALSR, sh});
         using Accumulation = moonsr::AlsrAccumulation;
         for (const char* label : {"Affine motion", "HUD persistence", "Affine + HUD"}) {
             if (!selected(label)) continue;
@@ -725,7 +844,8 @@ int RunTemporalBench(const TemporalOptions& o, const std::vector<std::unique_ptr
     }
     if (methods.empty()) { printf("error: no method selected\n"); return 1; }
     const bool recorded = !o.nativeFrames.empty();
-    std::vector<fs::path> nativeFiles;
+    const bool recordedPoint = recorded && !o.inputFrames.empty();
+    std::vector<fs::path> nativeFiles, inputFiles;
     if (recorded) {
         std::error_code ec;
         for (fs::directory_iterator it(o.nativeFrames, ec), end; !ec && it != end; it.increment(ec)) {
@@ -738,15 +858,28 @@ int RunTemporalBench(const TemporalOptions& o, const std::vector<std::unique_ptr
             printf("error: native frame directory has fewer than %d PNGs\n", o.frames);
             return 1;
         }
+        if (recordedPoint) {
+            for (fs::directory_iterator it(o.inputFrames, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->is_regular_file(ec) && Lower(it->path().extension().string()) == ".png")
+                    inputFiles.push_back(it->path());
+            }
+            if (ec) { printf("error: reading input frame directory: %s\n", ec.message().c_str()); return 1; }
+            std::sort(inputFiles.begin(), inputFiles.end());
+            if (o.frames > 0 && inputFiles.size() < static_cast<size_t>(o.frames)) {
+                printf("error: input frame directory has fewer than %d PNGs\n", o.frames);
+                return 1;
+            }
+        }
     }
     const std::vector<std::string> seqNames = recorded ? std::vector<std::string>{"native_recording"} :
                                                         (o.seqs.empty() ? SequenceNames() : o.seqs);
-    const std::vector<std::string> modes = recorded ? std::vector<std::string>{"recorded_area"} : o.modes;
+    const std::vector<std::string> modes = recordedPoint ? std::vector<std::string>{"recorded_point"} :
+                                            (recorded ? std::vector<std::string>{"recorded_area"} : o.modes);
     if (o.frames < o.warmup + kCutWindow + 4 || o.frames < 24) { printf("error: --frames must be >= %d\n", std::max(24, o.warmup + kCutWindow + 4)); return 1; }
 
     if (recorded) {
-        printf("\nTEMPORAL: %d native recording frames, warm-up %d. Input is an area downsample.\nMethods:",
-               o.frames, o.warmup);
+        printf("\nTEMPORAL: %d native recording frames, warm-up %d. Input is %s.\nMethods:",
+               o.frames, o.warmup, recordedPoint ? "the recorded low-res sequence" : "an area downsample");
     } else {
         printf("\nTEMPORAL: GT %ux%u, %d frames per sequence (warm-up %d frames excluded), GT supersampling %dx%d.\n"
                "Inputs: aliased = point sample of the continuous scene at input pixel centres; area = exact box average of the GT.\n"
@@ -793,10 +926,81 @@ int RunTemporalBench(const TemporalOptions& o, const std::vector<std::unique_ptr
             for (const std::string& mode : modes) {
                 std::vector<Image> inputs(static_cast<size_t>(o.frames));
                 for (int t = 0; t < o.frames; ++t) {
-                    if (mode == "aliased") inputs[static_cast<size_t>(t)] = (seq->IsStatic() && t > 0) ? inputs[0] : seq->InputPoint(t, iw, ih);
+                    if (recordedPoint) {
+                        Image in;
+                        if (!ReadPng(inputFiles[static_cast<size_t>(t)].wstring(), in, err)) {
+                            printf("error: reading input frame %d: %s\n", t, err.c_str());
+                            return 1;
+                        }
+                        if (in.w != iw || in.h != ih) {
+                            printf("error: input frame %d is %ux%u, expected %ux%u\n", t, in.w, in.h, iw, ih);
+                            return 1;
+                        }
+                        inputs[static_cast<size_t>(t)] = std::move(in);
+                    } else if (mode == "aliased") inputs[static_cast<size_t>(t)] = (seq->IsStatic() && t > 0) ? inputs[0] : seq->InputPoint(t, iw, ih);
                     else inputs[static_cast<size_t>(t)] = Sequence::InputArea(gt[static_cast<size_t>(t)], iw, ih);
                 }
+                DepthSequence depthSeq;
+                if (!o.depthFrames.empty()) {
+                    std::vector<fs::path> depthFiles;
+                    std::error_code ec;
+                    for (fs::directory_iterator it(o.depthFrames, ec), end; !ec && it != end; it.increment(ec)) {
+                        if (it->is_regular_file(ec) && Lower(it->path().extension().string()) == ".bin")
+                            depthFiles.push_back(it->path());
+                    }
+                    std::sort(depthFiles.begin(), depthFiles.end());
+                    if (ec || depthFiles.size() < static_cast<size_t>(o.frames)) {
+                        printf("error: depth directory has fewer than %d .bin frames\n", o.frames);
+                        return 1;
+                    }
+                    depthSeq.width = iw;
+                    depthSeq.height = ih;
+                    depthSeq.nearPlane = o.depthNear;
+                    depthSeq.farPlane = o.depthFar;
+                    depthSeq.relativeThreshold = o.depthReject > 0.0f ? o.depthReject : 0.1f;
+                    depthSeq.inverted = o.depthInverted;
+                    for (int t = 0; t < o.frames; ++t) {
+                        std::ifstream in(depthFiles[static_cast<size_t>(t)], std::ios::binary);
+                        std::vector<float> values(static_cast<size_t>(iw) * ih);
+                        in.read(reinterpret_cast<char*>(values.data()),
+                                static_cast<std::streamsize>(values.size() * sizeof(float)));
+                        if (!in) {
+                            printf("error: reading depth frame %d: %s\n", t, depthFiles[static_cast<size_t>(t)].string().c_str());
+                            return 1;
+                        }
+                        depthSeq.frames.push_back(std::move(values));
+                    }
+                    printf("depth: %d frames, %ux%u, near %.3g far %.3g, relative threshold %.3g%s\n",
+                           o.frames, iw, ih, depthSeq.nearPlane, depthSeq.farPlane,
+                           depthSeq.relativeThreshold, depthSeq.inverted ? " (inverted)" : "");
+                }
+                for (MethodSpec& method : methods)
+                    method.depth = depthSeq.frames.empty() ? nullptr : &depthSeq;
                 const auto edges = MeasureEdgeSteps(inputs, static_cast<size_t>(o.warmup));
+                fs::path captureDir;
+                if (o.saveAllFrames) {
+                    captureDir = o.outDir / "captures" / tag / (sn + "_" + G(scale) + "x_" + mode);
+                    std::error_code ec;
+                    fs::create_directories(captureDir / "native", ec);
+                    fs::create_directories(captureDir / "input", ec);
+                    if (ec) {
+                        printf("error: creating capture set %s: %s\n", captureDir.string().c_str(), ec.message().c_str());
+                        return 1;
+                    }
+                    for (int t = 0; t < o.frames; ++t) {
+                        char name[32];
+                        snprintf(name, sizeof(name), "frame_%04d.png", t);
+                        std::string writeError;
+                        if (!WritePng((captureDir / "native" / name).wstring(), gt[static_cast<size_t>(t)], writeError) ||
+                            !WritePng((captureDir / "input" / name).wstring(), inputs[static_cast<size_t>(t)], writeError)) {
+                            printf("error: writing capture reference frame %d: %s\n", t, writeError.c_str());
+                            return 1;
+                        }
+                    }
+                    printf("capture set: %s\n", captureDir.string().c_str());
+                    if (gpus.size() > 1)
+                        printf("warning: --save-all-frames with multiple adapters overwrites method frames\n");
+                }
                 for (const auto& gp : gpus) {
                     std::vector<std::vector<RunOut>> timing(methods.size());
                     if (o.timingSweeps > 1) {
@@ -835,10 +1039,30 @@ int RunTemporalBench(const TemporalOptions& o, const std::vector<std::unique_ptr
                         m.scoreRefinedFlow = o.scoreRefinedFlow;
                         RunOut r;
                         const bool keep = o.saveImages;
-                        if (!RunMethod(*gp, *seq, inputs, gtLuma, m, keep ? o.saveFrame : -1, r, err)) {
+                        std::string frameErr;
+                        FrameSink sink;
+                        if (o.saveAllFrames) {
+                            std::string lab = m.label;
+                            for (char& c : lab) if (!isalnum(static_cast<unsigned char>(c))) c = '_';
+                            const fs::path dir = captureDir / lab;
+                            std::error_code ec;
+                            fs::create_directories(dir, ec);
+                            sink = [dir, &frameErr](int index, const Image& image) {
+                                if (!frameErr.empty()) return;
+                                char name[32];
+                                snprintf(name, sizeof(name), "frame_%04d.png", index);
+                                std::string writeError;
+                                if (!WritePng((dir / name).wstring(), image, writeError)) frameErr = writeError;
+                            };
+                        }
+                        if (!RunMethod(*gp, *seq, inputs, gtLuma, m, keep ? o.saveFrame : -1, r, err, sink)) {
                             printf("error: %s %s %gx %s %s: %s\n", Narrow(gp->Info().name).c_str(), sn.c_str(), scale, mode.c_str(), m.label.c_str(), err.c_str());
                             ++failures;
                             continue;
+                        }
+                        if (!frameErr.empty()) {
+                            printf("error: writing saved output frame: %s\n", frameErr.c_str());
+                            ++failures;
                         }
                         if (o.timingSweeps > 1) {
                             const auto& runs = timing[methodIndex];
@@ -888,6 +1112,9 @@ int RunTemporalBench(const TemporalOptions& o, const std::vector<std::unique_ptr
                             fr.push_back(N("flicker", s.flicker, 4));
                             if (s.hasHud) { fr.push_back(N("hud_psnr_luma_db", s.hudPsnr, 4)); fr.push_back(N("hud_ssim", s.hudSsim, 5)); fr.push_back(N("hud_flicker", s.hudFlicker, 4)); }
                             if (std::isfinite(s.staticBlend)) fr.push_back(N("static_blend", s.staticBlend, 3));
+                            if (std::isfinite(s.pairTexturedFraction)) fr.push_back(N("pair_textured_fraction", s.pairTexturedFraction, 4));
+                            if (s.seedModel >= 0) fr.push_back(I("seed_model", s.seedModel));
+                            if (std::isfinite(s.pairMeanMotionPx)) fr.push_back(N("pair_mean_motion_px", s.pairMeanMotionPx, 4));
                             if (s.samplingModel >= 0) {
                                 fr.push_back(I("sampling_model", s.samplingModel));
                                 fr.push_back(I("sampling_edges", s.samplingEdgeCount));
@@ -1039,14 +1266,30 @@ int ScoreCaptureSet(const fs::path& captures, const fs::path& results, const std
         const auto frames = pngNames(captures / "native");
         if (frames.empty()) return fail("native/ must have PNG frames");
         if (pngNames(captures / "input") != frames) return fail("input/ must match the native frame filenames");
-        std::vector<std::string> variants{"moonsr"};
-        for (const char* vendor : {"dlss", "fsr", "xess"}) {
-            if (fs::exists(captures / vendor)) variants.emplace_back(vendor);
+        // Any other subdirectory is a scored variant, so vendor and MoonSR outputs can share one
+        // metric pass.  motion/ and depth/ are side data, not variants.
+        std::vector<std::string> variants;
+        for (const auto& entry : fs::directory_iterator(captures)) {
+            const std::string name = entry.path().filename().string();
+            if (entry.is_directory() && name != "native" && name != "input" && name != "motion" &&
+                name != "depth")
+                variants.push_back(name);
         }
+        std::sort(variants.begin(), variants.end());
+        if (variants.empty()) return fail("need at least one variant directory (for example moonsr/, fsr1/, xess/)");
         for (const auto& variant : variants) {
             if (pngNames(captures / variant) != frames) return fail(variant + "/ must match the native frame filenames");
         }
+        const std::string parent = captures.parent_path().filename().string();
+        std::string captureLabel = captures.filename().string();
+        if (!parent.empty() && parent != "sr_compare" && parent != "captures")
+            captureLabel = parent + "/" + captureLabel;
 
+        struct VariantStats {
+            std::vector<double> psnr, ssim, flicker;
+            double finalPsnr = kNaN, finalSsim = kNaN;
+        };
+        std::vector<VariantStats> stats(variants.size());
         std::vector<std::unique_ptr<SeqScorer>> scorers;
         std::vector<Record> rows;
         Image native, input, output;
@@ -1072,14 +1315,55 @@ int ScoreCaptureSet(const fs::path& captures, const fs::path& results, const std
                 if (output.w != width || output.h != height)
                     return fail(variant + "/" + frame.string() + " must match native dimensions");
                 const auto score = scorers[i]->Add(luma, output);
-                rows.push_back({S("frame", frame.string()), S("variant", variant), I("input_width", inputWidth),
+                stats[i].psnr.push_back(score.psnr);
+                stats[i].ssim.push_back(score.ssim);
+                if (std::isfinite(score.flicker)) stats[i].flicker.push_back(score.flicker);
+                stats[i].finalPsnr = score.psnr;
+                stats[i].finalSsim = score.ssim;
+                rows.push_back({S("capture_set", captureLabel), S("frame", frame.string()),
+                                S("variant", variant), I("input_width", inputWidth),
                                 I("input_height", inputHeight), I("native_width", width), I("native_height", height),
                                 N("psnr_luma_db", score.psnr, 4), N("ssim", score.ssim, 5), N("flicker", score.flicker, 4)});
             }
         }
         const auto csv = results / ("capture_set_" + tag + ".csv");
         if (!WriteCsv(csv, rows, err)) return fail(err);
-        printf("Scored %zu native frames for %zu variants. Wrote %s\n", frames.size(), variants.size(), csv.string().c_str());
+
+        std::vector<Record> summary;
+        for (size_t i = 0; i < variants.size(); ++i) {
+            const auto mean = [](const std::vector<double>& values) {
+                if (values.empty()) return kNaN;
+                double sum = 0.0;
+                for (double value : values) sum += value;
+                return sum / static_cast<double>(values.size());
+            };
+            const auto minimum = [](const std::vector<double>& values) {
+                return values.empty() ? kNaN : *std::min_element(values.begin(), values.end());
+            };
+            summary.push_back({S("capture_set", captureLabel), S("variant", variants[i]),
+                               I("frames", static_cast<long long>(stats[i].psnr.size())),
+                               N("psnr_luma_db_mean", mean(stats[i].psnr), 4),
+                               N("psnr_luma_db_min", minimum(stats[i].psnr), 4),
+                               N("psnr_luma_db_final", stats[i].finalPsnr, 4),
+                               N("ssim_mean", mean(stats[i].ssim), 5),
+                               N("ssim_final", stats[i].finalSsim, 5),
+                               N("flicker_mean", mean(stats[i].flicker), 4)});
+        }
+        const auto summaryCsv = results / ("capture_set_" + tag + "_summary.csv");
+        if (!WriteCsv(summaryCsv, summary, err)) return fail(err);
+        printf("Scored %zu native frames for %zu variants. Wrote %s and %s\n", frames.size(), variants.size(),
+               csv.string().c_str(), summaryCsv.string().c_str());
+        printf("\n%-16s %6s %10s %10s %10s %9s %9s\n", "variant", "frames", "PSNR mean", "PSNR min",
+               "PSNR final", "SSIM", "flicker");
+        for (size_t i = 0; i < summary.size(); ++i) {
+            const auto value = [&summary, i](const char* key) {
+                for (const auto& field : summary[i]) if (field.key == key) return field.val;
+                return std::string("nan");
+            };
+            printf("%-16s %6s %10s %10s %10s %9s %9s\n", variants[i].c_str(), value("frames").c_str(),
+                   value("psnr_luma_db_mean").c_str(), value("psnr_luma_db_min").c_str(),
+                   value("psnr_luma_db_final").c_str(), value("ssim_mean").c_str(), value("flicker_mean").c_str());
+        }
         return 0;
     } catch (const fs::filesystem_error& error) {
         return fail(error.what());
@@ -1301,6 +1585,26 @@ int RunTemporalSelfTest(GpuRunner* gpu) {
             Check(timed && hasPass(moonsr::AlsrPass::Prep) && hasPass(moonsr::AlsrPass::ReferenceBlur) &&
                       !hasPass(moonsr::AlsrPass::Final),
                   "ALSR pass timing records both ends of the pipeline and omits skipped sharpening", err);
+            // Category B depth gate: alternating near/far frames must reject all history on the far
+            // frame (previous depth nearer), change the output versus no depth, and stay deterministic.
+            DepthSequence depth;
+            depth.width = in[0].w;
+            depth.height = in[0].h;
+            depth.nearPlane = 0.1f;
+            depth.farPlane = 1000.0f;
+            depth.relativeThreshold = 0.05f;
+            for (size_t t = 0; t < in.size(); ++t)
+                depth.frames.push_back(std::vector<float>(static_cast<size_t>(in[0].w) * in[0].h,
+                                                          (t % 2) ? 1.0f : 0.0f));
+            MethodSpec depthMethod = al;
+            depthMethod.depth = &depth;
+            RunOut baseline, depthA, depthB;
+            const bool depthOk = RunMethod(*gpu, *seq, in, gl, al, -1, baseline, err) &&
+                                 RunMethod(*gpu, *seq, in, gl, depthMethod, -1, depthA, err) &&
+                                 RunMethod(*gpu, *seq, in, gl, depthMethod, -1, depthB, err);
+            Check(depthOk && depthA.outHash != baseline.outHash && depthA.outHash == depthB.outHash,
+                  "Category B depth gate rejects history, changes the output and stays deterministic",
+                  depthOk ? ("FNV " + HashHex(depthA.outHash) + " / " + HashHex(baseline.outHash)) : err);
         }
         {
             std::vector<Image> in, gts;

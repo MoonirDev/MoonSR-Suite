@@ -78,6 +78,8 @@ constexpr uint32_t kStatSlots = 16;
 constexpr uint32_t kHistCounters = 144;
 constexpr uint32_t kReadbackDepth = 3;
 // Stats buffer slots, see fg_common.hlsli.
+constexpr uint32_t kStatCount = 2;
+constexpr uint32_t kStatTextured = 3;
 constexpr uint32_t kStatCut = 5;
 constexpr uint32_t kStatHistDist = 6;
 constexpr uint32_t kStatBadFrac = 7;
@@ -306,8 +308,10 @@ public:
         FramePairInfo i = info_;
         if (!i.valid) return i;
         if (statsPairId_ != 0) {
+            i.statsValid = true;
             i.meanConfidence = statsMeanConf_;
             i.meanMotionPx = statsMeanMotion_;
+            i.texturedFraction = statsTexturedFrac_;
             // A cut flag belongs to exactly one pair; never carry it over to a later pair.
             i.sceneCut = statsPairId_ == pairId_ && statsCut_;
         }
@@ -864,6 +868,11 @@ private:
                 statsMeanMotion_ = std::isfinite(f) ? f : 0.0f;
                 statsHistDist_ = v[kStatHistDist] / 1000.0f;
                 statsBadFrac_ = v[kStatBadFrac] / 1000.0f;
+                // kStatTextured counts both directions, kStatCount only direction 0.
+                statsTexturedFrac_ = v[kStatCount] != 0
+                    ? std::min(1.0f, static_cast<float>(v[kStatTextured]) /
+                                          (2.0f * static_cast<float>(v[kStatCount])))
+                    : 0.0f;
             }
             pendingPair_[i] = 0;
         }
@@ -923,6 +932,7 @@ private:
     mutable uint64_t statsPairId_ = 0;
     mutable bool statsCut_ = false;
     mutable float statsMeanConf_ = 0, statsMeanMotion_ = 0, statsHistDist_ = 0, statsBadFrac_ = 0;
+    mutable float statsTexturedFrac_ = 0;
 };
 
 } // namespace

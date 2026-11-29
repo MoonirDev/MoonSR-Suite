@@ -84,11 +84,14 @@ struct SeqScore {
     double flicker = kNaN; // mean |e_t - e_{t-1}| of the luma error e = out - gt, 8-bit levels; NaN for the first frame
     double staticBlend = kNaN;
     int samplingModel = -1;  // GPU classification when enabled
+    int seedModel = -1;      // AlsrSeed used by the latest render (Spatial=0, Covariance=3, Hybrid=4)
     int samplingEdgeCount = 0;
     double samplingConcentration = kNaN, samplingAbruptFraction = kNaN;
     bool samplingPointCandidate = false, samplingRestart = false;
     double refinedFlowEpe = kNaN, movingRefinedFlowEpe = kNaN;
     double flowEpe = kNaN; // shared estimator backward-flow error, in input pixels
+    double pairTexturedFraction = kNaN; // generator's textured-cell fraction for the pair that produced this frame
+    double pairMeanMotionPx = kNaN;     // generator's mean motion for that pair, frame pixels
     bool hasHud = false;
     double hudPsnr = 0, hudSsim = 0, hudFlicker = kNaN; // inside the overlay rectangles only
 };
@@ -120,6 +123,16 @@ struct MethodSpec {
     bool scoreRefinedFlow = false;
     bool persistentHud = false;
     bool lite = false;
+    const struct DepthSequence* depth = nullptr;
+};
+
+// Category B engine depth for a recorded sequence. Source-resolution R32F values in the standard
+// 0..1 projection (or reversed-Z with `inverted`).
+struct DepthSequence {
+    uint32_t width = 0, height = 0;
+    float nearPlane = 0.1f, farPlane = 1000.0f, relativeThreshold = 0.1f;
+    bool inverted = false;
+    std::vector<std::vector<float>> frames;
 };
 
 struct RunOut {
@@ -132,12 +145,15 @@ struct RunOut {
     Image keptFrame;              // output at frame keepFrame, if requested
 };
 
+// Optional per-frame sink: receives the frame index and the reconstructed image before scoring advances.
+using FrameSink = std::function<void(int, const Image&)>;
+
 // Runs one method over a prepared sequence on one GPU. `inputs[t]` is the game-resolution frame, gtLuma[t] the ground
 // truth luma plane. The output size is the ground-truth size. Fresh generator/upscaler state per call.
 bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& inputs, const MethodSpec& method, RunOut& out, std::string& err);
 bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& inputs,
                const std::vector<std::vector<float>>& gtLuma, const MethodSpec& method, int keepFrame, RunOut& out,
-               std::string& err);
+               std::string& err, const FrameSink& onFrame = {});
 
 struct TemporalOptions {
     std::vector<std::string> seqs;      // empty = all
@@ -149,10 +165,15 @@ struct TemporalOptions {
     int frames = 64, warmup = 8, ss = 3;
     int timingSweeps = 1;
     bool saveImages = false;
+    bool saveAllFrames = false; // write native/input/<method> frame sets for this run
     bool scoreRefinedFlow = false;
     int saveFrame = 40;
     std::filesystem::path outDir;
     std::filesystem::path nativeFrames;
+    std::filesystem::path inputFrames; // optional matching low-res sequence
+    std::filesystem::path depthFrames; // optional Category B R32F depth sequence
+    float depthNear = 0.1f, depthFar = 1000.0f, depthReject = 0.0f;
+    bool depthInverted = false;
     std::string tag;
 };
 

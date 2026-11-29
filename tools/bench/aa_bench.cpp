@@ -1003,12 +1003,12 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
                 AaMotionInput m = h.MotionInput(true, false);
                 return h.Apply(&m);
             };
-            const uint32_t a = 16, b = 20, c = 24, generated = 48;
+            const uint32_t a = 16, b = 20, c = 24, generatedOffset = 48;
             Image refOut, testOut, generatedOut, spatialGenerated;
             bool ok = applyReal(ref, a) && applyReal(ref, b) && applyReal(ref, c) && ref.Read(refOut);
             ok = ok && applyReal(withGen, a) && applyReal(withGen, b);
             if (ok) {
-                withGen.Upload(CropPan(base, generated, W, H));
+                withGen.Upload(CropPan(base, generatedOffset, W, H));
                 withGen.UploadMotion(4, 0, false);
                 AaMotionInput g = withGen.MotionInput(false, false);
                 ok = withGen.Apply(&g) && withGen.Read(generatedOut);
@@ -1016,7 +1016,7 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
             const uint32_t afterGenerated = withGen.pass->Stats().historyFrames;
             ok = ok && applyReal(withGen, c) && withGen.Read(testOut);
             const uint32_t afterReal = withGen.pass->Stats().historyFrames;
-            spatialGen.Upload(CropPan(base, generated, W, H));
+            spatialGen.Upload(CropPan(base, generatedOffset, W, H));
             ok = ok && spatialGen.Apply() && spatialGen.Read(spatialGenerated);
             if (ok) {
                 const int realDiff = MaxDifference(refOut, testOut);

@@ -629,7 +629,7 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
         ctx->PSSetShaderResources(4, 1, &motionSrv);
         ctx->PSSetShaderResources(5, 1, &statsSrv);
         ctx->PSSetShaderResources(6, 1, &maskSrv);
-        ID3D11ShaderResourceView* edgeSrv = targets_.edgeSrv.Get();
+        edgeSrv = targets_.edgeSrv.Get();
         ctx->PSSetShaderResources(1, 1, &edgeSrv);
         ctx->Draw(3, 0);
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);

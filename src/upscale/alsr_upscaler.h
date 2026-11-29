@@ -3,11 +3,14 @@
 //
 // The upscaler reconstructs the output-resolution image from the stream of captured frames.
 //
-// Temporal reconstruction. No engine motion vectors, depth or camera jitter exist on the capture path. Motion comes
+// Temporal reconstruction. No engine motion vectors or camera jitter exist on the capture path. Motion comes
 // from the image-based estimator in FrameGenerator (MotionFieldView); sub-pixel sample diversity comes from the
-// scene's own motion. History is rejected where motion is unreliable, on disocclusion and on scene cuts. Where
-// nothing moves there is no new information and the result is the single-frame reconstruction (MoonSR Spatial),
-// kept stable. The single-frame reconstruction is also the seed and fallback wherever the history is not trusted.
+// scene's own motion. History is rejected where motion is unreliable, on disocclusion and on scene cuts. An
+// optional Category B AlsrDepthInput can additionally reject history whose reprojected depth belongs to another
+// surface. On low-motion content, a high-frequency band in the 3x3 luma range rejects history in favour of the
+// single-frame seed (the UI/text and synthetic-chart fallback). Where nothing moves there is no new information
+// and the result is the single-frame reconstruction (MoonSR Spatial), kept stable. The single-frame reconstruction
+// is also the seed and fallback wherever the history is not trusted.
 //
 // There is no online learning and no per-game state on disk: the output depends only on the frames, the motion
 // field and AlsrSettings.
@@ -26,7 +29,7 @@
 namespace moonsr {
 
 // Research controls used by the temporal harness. Values match SeedConstants in the shaders.
-enum class AlsrSeed : uint32_t { Spatial, Lanczos, Directional, Covariance };
+enum class AlsrSeed : uint32_t { Spatial, Lanczos, Directional, Covariance, Hybrid };
 
 enum class AlsrAccumulation {
     Separate, FusedBilinear, FusedCubic, GatedSeparate, PointEvidence, PointResidual, GuardedPoint,
@@ -59,7 +62,7 @@ inline constexpr uint32_t kAlsrSamplingStateWidth = 3;
 struct AlsrSettings {
     float sharpness = 0.0f;  // 0..1, final adaptive sharpening applied inside the upscaler
     float stability = 0.85f; // 0..1, upper bound on how strongly history is trusted
-    AlsrAccumulation accumulation = AlsrAccumulation::Separate;
+    AlsrAccumulation accumulation = AlsrAccumulation::PooledFootprintFast; // default since 2026-11-28
     bool tiledReference = false; // experimental one-dispatch registration reference
     bool pixelRefine = false;
     bool affineMotion = false;
@@ -70,6 +73,18 @@ struct AlsrSettings {
 };
 
 enum class AlsrDebugView : uint32_t { None = 0, HistoryWeight, Rejection, Motion };
+
+// Optional Category B engine depth for history validation. Both views are source-resolution R32_FLOAT
+// depth (standard 0..1 projection; set `inverted` for reversed-Z). When either is null the upscaler
+// uses its image-based visibility test only.
+struct AlsrDepthInput {
+    ID3D11ShaderResourceView* current = nullptr;
+    ID3D11ShaderResourceView* previous = nullptr;
+    float nearPlane = 0.1f;
+    float farPlane = 1000.0f;
+    float relativeThreshold = 0.1f;
+    bool inverted = false;
+};
 
 enum class AlsrPass : uint32_t { Prep, CellRefine, Motion, Reproject, SeedBlend, Residual, Update, Final, ReferenceLuma, ReferenceBlur, Sampling, Count };
 
@@ -86,7 +101,8 @@ public:
     // PushFrame, after it. With no valid pair, on a scene cut, or after Reset(), the history restarts from the
     // single-frame reconstruction. Returns false on a D3D failure. Leaves no RTV / SRV / UAV bound.
     virtual bool Render(const FrameGenerator& motion, ID3D11RenderTargetView* dst, Size outputSize,
-                        const AlsrSettings& settings, AlsrPassObserver observer = nullptr, void* user = nullptr) = 0;
+                        const AlsrSettings& settings, AlsrPassObserver observer = nullptr, void* user = nullptr,
+                        const AlsrDepthInput* depth = nullptr) = 0;
 
     // Upscales an arbitrary frame-sized image (e.g. a GENERATED frame) with the single-frame reconstruction and the
     // same sharpening, without touching the history.
@@ -106,6 +122,9 @@ public:
 
     // Borrowed source-resolution RGBA16F field written by the latest Render.
     virtual ID3D11Texture2D* RefinedMotion() const = 0;
+
+    // Seed used by the latest Render / RenderSingle. Diagnostics only; Hybrid is selected on sparse-text frames.
+    virtual AlsrSeed ActiveSeed() const = 0;
 
     // Drops the temporal history.
     virtual void Reset() = 0;

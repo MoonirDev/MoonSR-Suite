@@ -97,7 +97,12 @@ void main(uint lane : SV_GroupIndex)
     // Evidence for benchmark readback. Only the first texel feeds later passes.
     const uint flags = (restart ? 2u : 0u) | (pointCandidate ? 1u : 0u);
     gDecision[int2(1, 0)] = float4(total.z, score, float(flags));
-    gDecision[int2(2, 0)] = float4(pooled, 0.0);
+    // History resampling kernel (alsr_reproject): -0.5 is Catmull-Rom. With flag 128 a sharper -0.75 undoes resampling
+    // blur on prefiltered or TAA-resolved input; it would amplify the aliasing of point-sampled input, so it fades out
+    // on the pooled edge concentration.
+    const float cubicA = (gU1.w & 128u) == 0 ? -0.5 :
+        lerp(-0.75, -0.5, smoothstep(0.76, 0.79, pooled.x / max(pooled.z, 1.0)));
+    gDecision[int2(2, 0)] = float4(pooled, cubicA);
 #ifdef ALSR_SEED_ARGS
     const uint pointInstances = streak >= 3.0 ? 1u : 0u;
     // DrawInstanced arguments: vertices, instances, first vertex, first instance.

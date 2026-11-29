@@ -38,9 +38,11 @@ struct FrameGenSettings {
 // Result of analysing the newest pair, available after PushFrame.
 struct FramePairInfo {
     bool valid = false;        // two frames of equal size are available and flow was computed
+    bool statsValid = false;   // the readback fields below belong to a completed pair (not the zero default)
     bool sceneCut = false;     // the pair is unrelated (cut / teleport); Interpolate must not blend across it
     float meanConfidence = 0;  // 0..1, average flow confidence over the frame (may lag by one pair if read back async)
     float meanMotionPx = 0;    // average motion magnitude in frame pixels (same remark)
+    float texturedFraction = 0; // 0..1, cells whose source std dev exceeds the textured threshold (same remark)
     int64_t prevQpc = 0;
     int64_t currQpc = 0;
 };

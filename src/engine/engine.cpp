@@ -2734,6 +2734,7 @@ Engine::Engine() : impl_(std::make_unique<Impl>()) {}
 Engine::~Engine() { Stop(); }
 
 std::vector<WindowInfo> Engine::ListWindows() { return EnumerateCaptureWindows(); }
+ClientSizeResult Engine::CorrectWindowSize(HWND window) { return CheckClientSize(window, true); }
 std::vector<MonitorInfo> Engine::ListMonitors() { return EnumerateMonitors(); }
 std::vector<AdapterInfo> Engine::ListAdapters() { return GpuDevice::EnumerateAdapters(); }
 std::vector<ScalerDesc> Engine::ListScalers() {

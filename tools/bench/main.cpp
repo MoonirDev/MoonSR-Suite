@@ -100,7 +100,7 @@ void PrintHelp() {
     printf(R"(moonsr_bench - offline upscaling benchmark (real ScalePass shaders on a real GPU)
 
 Modes (combine freely):
-  --capture-set <dir>    score matched PNGs in input/, native/, moonsr/ and optional dlss/, fsr/, xess/
+  --capture-set <dir>    score matched PNGs in input/, native/, and every other subdirectory as a variant
   --selftest             validate metrics / plumbing; exit code 1 if any check fails
   --gen                  (re)generate the synthetic ground truth into <out>/gt (8-bit sRGB PNG)
   --quality              downsample GT, upscale on the GPU with every available scaler, compute PSNR/SSIM
@@ -148,6 +148,11 @@ Selection:
   --out-dir <dir>        default <repo>/benchmarks/output     --gt-dir <dir>  default <out>/gt
 Temporal mode (--temporal; uses --adapter, --scales (default 1.5,2), --sharpness, --out-dir, --tag, --save-images):
   --native-frames <dir>  use sorted native-resolution PNGs as reference, downsampled in area mode
+  --input-frames <dir>   optional matching low-res PNGs; used instead of the area downsample
+  --depth-frames <dir>   optional Category B R32F depth .bin sequence (with --input-frames)
+  --depth-reject <rel>   relative depth mismatch threshold for history rejection (default 0.1)
+  --depth-near/--depth-far <f>  projection planes for --depth-frames (default 0.1 / 1000)
+  --depth-inverted       depth is reversed-Z (1 = near); default standard 0..1
   --timing-sweeps N     repeat GPU timing in alternating method order (1-12, default 1)
   --refined-flow         score MoonSR refined vectors with analytic flow in synthetic scenes
   --seqs a,b             pan_slow, pan_medium, pan_fast, rot_zoom, hud_pan, scene_cut, thin_pan, particles, still (default suite); start_stop is opt-in
@@ -161,6 +166,7 @@ Temporal mode (--temporal; uses --adapter, --scales (default 1.5,2), --sharpness
                          "point" selects evidence accumulation trials; "auto" selects the GPU sampling detector.
                          "focus" selects stationary reconstruction. "affine", "hud" and "pixel" select motion and overlay trials. "lite" selects the motion-free tier.
   --save-frame N         with --save-images: frame index written as PNG (default 40)
+  --save-all-frames      write native/input/<method> PNGs for FLIP and per-frame scoring
   --tag <name>           result file tag (default: timestamp)
 )");
 }
@@ -217,6 +223,12 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--relief-detail") { if (!(v = need(i))) return false; o.reliefDetail = static_cast<float>(atof(v)); }
         else if (a == "--relief-strengths") { if (!(v = need(i))) return false; for (auto& t : Split(v, ',')) o.reliefStrengths.push_back(static_cast<float>(atof(t.c_str()))); }
         else if (a == "--native-frames") { if (!(v = need(i))) return false; o.tmp.nativeFrames = v; o.temporal = true; }
+        else if (a == "--input-frames") { if (!(v = need(i))) return false; o.tmp.inputFrames = v; o.temporal = true; }
+        else if (a == "--depth-frames") { if (!(v = need(i))) return false; o.tmp.depthFrames = v; o.temporal = true; }
+        else if (a == "--depth-reject") { if (!(v = need(i))) return false; o.tmp.depthReject = static_cast<float>(atof(v)); }
+        else if (a == "--depth-near") { if (!(v = need(i))) return false; o.tmp.depthNear = static_cast<float>(atof(v)); }
+        else if (a == "--depth-far") { if (!(v = need(i))) return false; o.tmp.depthFar = static_cast<float>(atof(v)); }
+        else if (a == "--depth-inverted") { o.tmp.depthInverted = true; }
         else if (a == "--timing-sweeps") {
             if (!(v = need(i))) return false;
             const auto end = v + strlen(v);
@@ -241,6 +253,7 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
             o.tmp.gtW = s.width; o.tmp.gtH = s.height;
         }
         else if (a == "--save-images") o.saveImages = true;
+        else if (a == "--save-all-frames") { o.tmp.saveAllFrames = true; o.temporal = true; }
         else if (a == "--verbose") o.verbose = true;
         else if (a == "--all-adapters") o.allAdapters = true;
         else if (a == "--help" || a == "-h" || a == "/?") o.help = true;

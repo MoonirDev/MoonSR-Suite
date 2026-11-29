@@ -19,6 +19,7 @@ folder and the build files), as GPL-3.0 requires. Distributing MoonSR without th
 | `addons/moonsr_nr_bridge/third_party/eam/real_frame.h` | Addon SDK header of [ls-addon-manager](https://github.com/FriedSnowman/ls-addon-manager) (`manager/sdk/include/eam`), by Echo-Storm on FrankBarretta's [LosslessProxy](https://github.com/FrankBarretta/LosslessProxy); [LICENSE](addons/moonsr_nr_bridge/third_party/eam/LICENSE) |
 | `addons/moonsr_nr_bridge/neural_rendering/third_party/nvof/` | NVIDIA Optical Flow SDK headers, via [video2dlssnr](https://github.com/DaniilSokolyuk/video2dlssnr) at `9e1bbfa`; NVIDIA's MIT notice is in each header; [video2dlssnr MIT](addons/moonsr_nr_bridge/neural_rendering/licenses/video2dlssnr-MIT.txt) |
 | `addons/moonsr_nr_bridge/third_party/amd_nr/` | C ABI headers of lmxxf's AMDNR runtime (Copyright Kien), as used by [AMD-NR---OptiScaler](https://github.com/3zwr1/AMD-NR---OptiScaler); [LICENSE.lmxxf](addons/moonsr_nr_bridge/third_party/amd_nr/LICENSE.lmxxf) |
+| `tools/benchmarks/patches/sr_compare_*.patch` | Changes to [SR_Compare](https://github.com/Tyuwwe/SR_Compare) (Copyright (c) 2026 Tyuwwe), which the benchmark uses as a separate program; the patches quote parts of its source; [MIT](tools/benchmarks/patches/LICENSE.SR_Compare) |
 
 ## Referenced, not included
 

@@ -1,0 +1,291 @@
+﻿diff --git a/compare/CompareApp.cpp b/compare/CompareApp.cpp
+index 1e2dc2d..e107664 100644
+--- a/compare/CompareApp.cpp
++++ b/compare/CompareApp.cpp
+@@ -17,6 +17,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <filesystem>
+ #include <fstream>
+ #include <vector>
+ 
+@@ -251,6 +252,7 @@ bool CompareApp::init(const CompareOptions& opts) {
+     if (!createPipelines()) return false;
+     if (!createSyncResources()) return false;
+     if (!createScreenshotStaging()) return false;
++    if (!opts_.exportDir.empty() && !createExportStaging()) return false;
+ 
+     if (!opts.cameraPath.empty()) {
+         if (!loadCameraPath(opts.cameraPath.c_str(), path_)) {
+@@ -1528,6 +1530,111 @@ void CompareApp::saveScreenshot(const std::string& path) {
+     }
+ }
+ 
++bool CompareApp::createExportStaging() {
++    std::error_code ec;
++    std::filesystem::create_directories(opts_.exportDir, ec);
++    if (ec) {
++        std::fprintf(stderr, "failed to create export dir %s: %s\n", opts_.exportDir.c_str(),
++                     ec.message().c_str());
++        return false;
++    }
++    const VkDeviceSize lrBytes = static_cast<VkDeviceSize>(renderWidth_) * renderHeight_ * 8;
++    const VkDeviceSize gtBytes = static_cast<VkDeviceSize>(opts_.displayWidth) * opts_.displayHeight * 8;
++    const VkDeviceSize depthBytes = static_cast<VkDeviceSize>(renderWidth_) * renderHeight_ * 4;
++    const VkDeviceSize motionBytes = static_cast<VkDeviceSize>(renderWidth_) * renderHeight_ * 4;
++    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    if (createBuffer(ctx_, lrBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, exportLrBuffer_,
++                     exportLrMemory_) != VK_SUCCESS ||
++        createBuffer(ctx_, gtBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, exportGtBuffer_,
++                     exportGtMemory_) != VK_SUCCESS ||
++        createBuffer(ctx_, depthBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, exportDepthBuffer_,
++                     exportDepthMemory_) != VK_SUCCESS ||
++        createBuffer(ctx_, motionBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, exportMotionBuffer_,
++                     exportMotionMemory_) != VK_SUCCESS)
++        return false;
++    vmaMapMemory(ctx_.allocator, exportLrMemory_, &exportLrMapped_);
++    vmaMapMemory(ctx_.allocator, exportGtMemory_, &exportGtMapped_);
++    vmaMapMemory(ctx_.allocator, exportDepthMemory_, &exportDepthMapped_);
++    vmaMapMemory(ctx_.allocator, exportMotionMemory_, &exportMotionMapped_);
++    std::ofstream meta(std::filesystem::path(opts_.exportDir) / "export.json");
++    if (meta) {
++        meta << "{\n  \"renderWidth\": " << renderWidth_ << ",\n  \"renderHeight\": "
++             << renderHeight_ << ",\n  \"displayWidth\": " << opts_.displayWidth
++             << ",\n  \"displayHeight\": " << opts_.displayHeight
++             << ",\n  \"lr\": \"RGBA16F\",\n  \"gt\": \"RGBA16F\","
++             << "\n  \"depth\": \"R32F\",\n  \"motion\": \"RG16F\","
++             << "\n  \"frames\": " << opts_.frames << "\n}\n";
++    }
++    return true;
++}
++
++void CompareApp::exportFrame(uint32_t frameIndex) {
++    if (!exportLrMapped_) return;
++    const VkImageAspectFlags colorAspect = VK_IMAGE_ASPECT_COLOR_BIT;
++    const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
++    const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    const VkAccessFlags2 rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    submitOneShot(ctx_, [&](VkCommandBuffer cmd) {
++        imageBarrier(cmd, gbColor_.image, gbColorLayout_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     all, rw, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, colorAspect);
++        imageBarrier(cmd, gtColor_.image, gtColorLayout_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     all, rw, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, colorAspect);
++        imageBarrier(cmd, gbDepth_.image, gbDepthLayout_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     all, rw, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, depthAspect);
++        imageBarrier(cmd, gbMotion_.image, gbMotionLayout_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     all, rw, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, colorAspect);
++        VkBufferImageCopy lr{};
++        lr.imageSubresource.aspectMask = colorAspect;
++        lr.imageSubresource.layerCount = 1;
++        lr.imageExtent = {renderWidth_, renderHeight_, 1};
++        vkCmdCopyImageToBuffer(cmd, gbColor_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               exportLrBuffer_, 1, &lr);
++        VkBufferImageCopy gt = lr;
++        gt.imageExtent = {opts_.displayWidth, opts_.displayHeight, 1};
++        vkCmdCopyImageToBuffer(cmd, gtColor_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               exportGtBuffer_, 1, &gt);
++        VkBufferImageCopy dep = lr;
++        dep.imageSubresource.aspectMask = depthAspect;
++        vkCmdCopyImageToBuffer(cmd, gbDepth_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               exportDepthBuffer_, 1, &dep);
++        VkBufferImageCopy mot = lr;
++        vkCmdCopyImageToBuffer(cmd, gbMotion_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               exportMotionBuffer_, 1, &mot);
++        imageBarrier(cmd, gbColor_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
++                     VK_ACCESS_2_TRANSFER_READ_BIT, all, rw, colorAspect);
++        imageBarrier(cmd, gtColor_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
++                     VK_ACCESS_2_TRANSFER_READ_BIT, all, rw, colorAspect);
++        imageBarrier(cmd, gbDepth_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
++                     VK_ACCESS_2_TRANSFER_READ_BIT, all, rw, depthAspect);
++        imageBarrier(cmd, gbMotion_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
++                     VK_ACCESS_2_TRANSFER_READ_BIT, all, rw, colorAspect);
++    });
++    gbColorLayout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    gtColorLayout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    gbDepthLayout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    gbMotionLayout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    char name[64];
++    const std::filesystem::path dir(opts_.exportDir);
++    snprintf(name, sizeof(name), "frame_%04u_lr.png", frameIndex);
++    savePngFromHalfRgba((dir / name).string().c_str(), static_cast<const uint8_t*>(exportLrMapped_),
++                        renderWidth_, renderHeight_, lrExposure(), grading_);
++    snprintf(name, sizeof(name), "frame_%04u_gt.png", frameIndex);
++    savePngFromHalfRgba((dir / name).string().c_str(), static_cast<const uint8_t*>(exportGtMapped_),
++                        opts_.displayWidth, opts_.displayHeight, gtExposure(), grading_);
++    snprintf(name, sizeof(name), "frame_%04u_depth.bin", frameIndex);
++    { std::ofstream f(dir / name, std::ios::binary); f.write(static_cast<const char*>(exportDepthMapped_),
++        static_cast<std::streamsize>(static_cast<VkDeviceSize>(renderWidth_) * renderHeight_ * 4)); }
++    snprintf(name, sizeof(name), "frame_%04u_motion.bin", frameIndex);
++    { std::ofstream f(dir / name, std::ios::binary); f.write(static_cast<const char*>(exportMotionMapped_),
++        static_cast<std::streamsize>(static_cast<VkDeviceSize>(renderWidth_) * renderHeight_ * 4)); }
++    std::fprintf(stderr, "export: frame %u -> %s\n", frameIndex, opts_.exportDir.c_str());
++}
++
+ void CompareApp::harvestMetrics(uint32_t slot) {
+     const auto* f = static_cast<const float*>(metricStagingMapped_[slot]);
+     const uint32_t numAlgos = static_cast<uint32_t>(algos_.size());
+@@ -2847,6 +2954,10 @@ void CompareApp::run() {
+             vkWaitForFences(ctx_.device, 1, &frames_[slot].fence, VK_TRUE, UINT64_MAX);
+             saveScreenshot(opts_.screenshotPath);
+         }
++        if (!opts_.exportDir.empty()) {
++            vkDeviceWaitIdle(ctx_.device);
++            exportFrame(frameIndex);
++        }
+ 
+         ++frameIndex;
+     }
+@@ -2893,6 +3004,26 @@ void CompareApp::shutdown() {
+         screenshotStaging_ = VK_NULL_HANDLE;
+         screenshotStagingMemory_ = VK_NULL_HANDLE;
+     }
++    if (exportLrBuffer_) {
++        vmaUnmapMemory(ctx_.allocator, exportLrMemory_);
++        vmaDestroyBuffer(ctx_.allocator, exportLrBuffer_, exportLrMemory_);
++        exportLrBuffer_ = VK_NULL_HANDLE;
++    }
++    if (exportGtBuffer_) {
++        vmaUnmapMemory(ctx_.allocator, exportGtMemory_);
++        vmaDestroyBuffer(ctx_.allocator, exportGtBuffer_, exportGtMemory_);
++        exportGtBuffer_ = VK_NULL_HANDLE;
++    }
++    if (exportDepthBuffer_) {
++        vmaUnmapMemory(ctx_.allocator, exportDepthMemory_);
++        vmaDestroyBuffer(ctx_.allocator, exportDepthBuffer_, exportDepthMemory_);
++        exportDepthBuffer_ = VK_NULL_HANDLE;
++    }
++    if (exportMotionBuffer_) {
++        vmaUnmapMemory(ctx_.allocator, exportMotionMemory_);
++        vmaDestroyBuffer(ctx_.allocator, exportMotionBuffer_, exportMotionMemory_);
++        exportMotionBuffer_ = VK_NULL_HANDLE;
++    }
+ 
+     deferred_.destroyExposureChannel(ctx_, lrExposure_);
+     deferred_.destroyExposureChannel(ctx_, gtExposure_);
+diff --git a/compare/CompareApp.h b/compare/CompareApp.h
+index 4122ca9..634f29f 100644
+--- a/compare/CompareApp.h
++++ b/compare/CompareApp.h
+@@ -37,6 +37,7 @@ struct CompareOptions {
+     int frames = -1;                    // -1 = interactive
+     std::vector<std::string> upscalerNames; // empty = all registered & available
+     std::string screenshotPath;
++    std::string exportDir;              // non-empty: raw LR/GT/depth/motion frame sequence
+     std::string cameraPath;             // empty = orbit (automation) / free-fly
+     std::string scenePath;              // empty = procedural
+     int metricInterval = 15;            // frames between GPU metric readbacks
+@@ -454,6 +455,8 @@ private:
+     bool createFontAtlas();
+     bool createMetricResources();
+     bool createScreenshotStaging();
++    bool createExportStaging();
++    void exportFrame(uint32_t frameIndex);
+     // Auto-exposure channels + sets (needs the descriptor pool; called from
+     // createDescriptors once the pool exists).
+     bool createAutoExposureResources();
+@@ -478,6 +481,18 @@ private:
+     void recordFrame(uint32_t frameIndex, uint32_t swapchainIndex);
+     void captureScreenshotIntoStaging(VkCommandBuffer cmd);
+     void saveScreenshot(const std::string& path);
++    VkBuffer exportLrBuffer_ = VK_NULL_HANDLE;
++    VmaAllocation exportLrMemory_ = VK_NULL_HANDLE;
++    void* exportLrMapped_ = nullptr;
++    VkBuffer exportGtBuffer_ = VK_NULL_HANDLE;
++    VmaAllocation exportGtMemory_ = VK_NULL_HANDLE;
++    void* exportGtMapped_ = nullptr;
++    VkBuffer exportDepthBuffer_ = VK_NULL_HANDLE;
++    VmaAllocation exportDepthMemory_ = VK_NULL_HANDLE;
++    void* exportDepthMapped_ = nullptr;
++    VkBuffer exportMotionBuffer_ = VK_NULL_HANDLE;
++    VmaAllocation exportMotionMemory_ = VK_NULL_HANDLE;
++    void* exportMotionMapped_ = nullptr;
+     void harvestMetrics(uint32_t slot);
+     void refreshOverlayText();
+     bool loadShader(const char* name, VkShaderModule& out);
+diff --git a/compare/CompareMode.cpp b/compare/CompareMode.cpp
+index 6aa87a7..59fec8e 100644
+--- a/compare/CompareMode.cpp
++++ b/compare/CompareMode.cpp
+@@ -25,6 +25,7 @@ void printCompareUsage() {
+                  "  --camera-path <json>           fixed camera path\n"
+                  "  --frames <N>                   render N frames then exit\n"
+                  "  --screenshot <out.png>         save the final frame as PNG\n"
++                 "  --export-frames <dir>          export raw LR/GT PNG + depth/motion .bin per frame\n"
+                  "  --metric-interval <N>          frames between metric readbacks (default 15)\n"
+                  "  --gt-ssaa                      GT rendered at 2x, downsampled to output res\n"
+                  "  --no-shadows                   disable CSM sun shadows\n"
+@@ -89,6 +90,8 @@ int runCompareMode(int argc, char** argv) {
+             opts.frames = std::atoi(nextArg(i, argc, argv, "--frames"));
+         } else if (a == "--screenshot") {
+             opts.screenshotPath = nextArg(i, argc, argv, "--screenshot");
++        } else if (a == "--export-frames") {
++            opts.exportDir = nextArg(i, argc, argv, "--export-frames");
+         } else if (a == "--metric-interval") {
+             opts.metricInterval = std::atoi(nextArg(i, argc, argv, "--metric-interval"));
+         } else if (a == "--gt-ssaa") {
+diff --git a/gui/CMakeLists.txt b/gui/CMakeLists.txt
+index 0d60125..236d18c 100644
+--- a/gui/CMakeLists.txt
++++ b/gui/CMakeLists.txt
+@@ -36,6 +36,11 @@ add_library(gui STATIC GuiApp.cpp BenchRunner.cpp GpuProfilerWindow.cpp RenderGr
+ sr_common_setup(gui)
+ target_compile_definitions(gui PRIVATE SR_SHADER_DIR="${SR_SHADER_OUT_DIR}/")
+ target_link_libraries(gui PUBLIC renderer upscalers imgui imnodes)
++if(SR_WITH_DLSS)
++    target_compile_definitions(gui PRIVATE SR_WITH_DLSS=1)
++else()
++    target_compile_definitions(gui PRIVATE SR_WITH_DLSS=0)
++endif()
+ 
+ # Debug-tab fullscreen texture visualization (patch 0004).
+ sr_compile_shader(GUI_DEBUG_COMPOSE_SPV shaders/debug_compose.frag "${SR_TONE_MAP_GLSL}")
+diff --git a/gui/GuiApp.cpp b/gui/GuiApp.cpp
+index a7bc039..16198dc 100644
+--- a/gui/GuiApp.cpp
++++ b/gui/GuiApp.cpp
+@@ -13,7 +13,9 @@
+ #include "renderer/ibl/ProbeBaker.h"
+ #include "renderer/scene/SceneRegistry.h"
+ #include "upscalers/UpscalerFactory.h"
++#if SR_WITH_DLSS
+ #include "upscalers/dlss/SlContext.h"
++#endif
+ 
+ #include <imgui.h>
+ #include <imgui_impl_sdl3.h>
+@@ -324,6 +326,7 @@ bool GuiApp::init(const GuiOptions& opts) {
+     if (opts_.engineCfg.fullscreen) setFullscreenEnabled(*opts_.engineCfg.fullscreen);
+     if (!ctx_.create(window_)) return false;
+ 
++#if SR_WITH_DLSS
+     // Hold one Streamline reference for the whole GUI session: slInit already
+     // ran inside ctx creation (allPluginsEnabled gate), and per-instance
+     // addRef/release pairs would otherwise slShutdown/slInit on every Apply.
+@@ -331,6 +334,7 @@ bool GuiApp::init(const GuiOptions& opts) {
+         sl_dlss::addRef();
+         slRefHeld_ = true;
+     }
++#endif
+ 
+     refreshUpscalerAvailability();
+ 
+@@ -556,11 +560,13 @@ void GuiApp::shutdown() {
+     deferred_.destroy(ctx_);
+     destroyUiSync();
+     shutdownImGui();
++#if SR_WITH_DLSS
+     // Balance the session SL reference while the device is still alive.
+     if (slRefHeld_) {
+         sl_dlss::release();
+         slRefHeld_ = false;
+     }
++#endif
+     swapchain_.destroy(ctx_);
+     gradingLut_.destroy(ctx_);
+     ctx_.destroy();

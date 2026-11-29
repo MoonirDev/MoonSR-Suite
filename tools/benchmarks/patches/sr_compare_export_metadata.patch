@@ -1,0 +1,15 @@
+﻿diff --git a/compare/CompareApp.cpp b/compare/CompareApp.cpp
+index d0b9f7c..59f9a27 100644
+--- a/compare/CompareApp.cpp
++++ b/compare/CompareApp.cpp
+@@ -1574,7 +1574,9 @@ bool CompareApp::createExportStaging() {
+              << ",\n  \"displayHeight\": " << opts_.displayHeight
+              << ",\n  \"lr\": \"RGBA16F\",\n  \"gt\": \"RGBA16F\","
+              << "\n  \"depth\": \"R32F\",\n  \"motion\": \"RG16F\","
+-             << "\n  \"frames\": " << opts_.frames << "\n}\n";
++             << "\n  \"cameraNear\": " << camera_.nearPlane
++             << ",\n  \"cameraFar\": " << camera_.farPlane
++             << ",\n  \"frames\": " << opts_.frames << "\n}\n";
+     }
+     return true;
+ }

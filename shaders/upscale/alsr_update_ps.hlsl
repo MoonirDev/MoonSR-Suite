@@ -170,7 +170,10 @@ PsOut main(VsOut i)
     const float lock = gCurrentState.Load(int3(int2(i.pos.xy), 0)).x;
     const float3 mr = gP4.w * (hi - lo) + 0.20 * lock;
 #else
-    const float3 mr = gP4.w * (hi - lo);
+    float3 mr = gP4.w * (hi - lo);
+    // Flag 524288: the overshoot margin fades out below 0.25-0.75 source px of motion. A still pixel gets no new subpixel samples,
+    // so repeated back-projection can only over-fit it (dark halos and broken steps on HUD text over a noisy scene).
+    if ((gU1.w & 524288u) != 0) mr *= smoothstep(0.25, 0.75, length(gMotion.Load(int3(xi, 0)).xy));
 #endif
     if ((gU1.w & 256u) == 0) h = clamp(h, lo - mr, hi + mr); // development flag 256: no anti-ringing clamp
     h = saturate(h);

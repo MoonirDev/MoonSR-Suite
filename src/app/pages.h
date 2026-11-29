@@ -1,4 +1,4 @@
-// The MoonSR pages (Home, Upscaling, Frame generation, Neural rendering, Smart parallax, Load order, Settings) and the
+// The MoonSR pages (Home, Upscaling, Frame generation, Neural rendering, Smart parallax, Load order, Benchmark, Settings) and the
 // handles to their controls.
 // Pages only build the visual structure; MainWindow wires behaviour (change handlers, engine calls) to the handles.
 // Threading: UI thread only.
@@ -10,7 +10,8 @@
 
 namespace moonsr::app {
 
-enum PageIndex { PageHome = 0, PageUpscaling, PageFrameGen, PageNeural, PageAa, PageRelief, PageLoadOrder, PageSettings };
+enum PageIndex { PageHome = 0, PageUpscaling, PageFrameGen, PageNeural, PageAa, PageRelief, PageLoadOrder,
+                 PageBenchmark, PageSettings };
 
 struct AppUi {
     // Home
@@ -112,6 +113,16 @@ struct AppUi {
     ui::Button *record = nullptr, *openRecordings = nullptr, *openLog = nullptr;
     ui::InfoBar* hotkeyNote = nullptr;
     ui::Row *hotkeyToggleRow = nullptr, *hotkeyRecordRow = nullptr;
+    // Benchmark: existing capture sets, the shared metric CSVs, history and export.
+    ui::InfoBar *benchDev = nullptr, *benchStatus = nullptr;
+    ui::ComboBox *benchSet = nullptr, *benchHistory = nullptr;
+    ui::Button *benchRefresh = nullptr, *benchQuick = nullptr, *benchFull = nullptr, *benchCompare = nullptr;
+    ui::Button *benchExport = nullptr, *benchOpen = nullptr, *benchOpenReport = nullptr;
+    ui::ComboBox* benchArtifact = nullptr;
+    ui::Button* benchOpenArtifact = nullptr;
+    ui::Button* benchOpenFrame = nullptr;
+    ui::InfoBar* benchArtifactInfo = nullptr;
+    ui::Details *benchSummary = nullptr, *benchVariants = nullptr;
 };
 
 // Detail rows on the Home page, in display order.

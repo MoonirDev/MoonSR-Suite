@@ -1,0 +1,818 @@
+diff --git a/README.md b/README.md
+index f25531b..287fc29 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,9 @@ upscaling algorithms, running the same scene under the same camera path.
+ | Algorithm | Type | Source / License |
+ |---|---|---|
+ | TAA (own baseline) | temporal | this repo |
+-| FSR 1 / 2 / 3.1 | spatial / temporal | AMD FidelityFX SDK 1.1.4 (MIT) |
++| FSR 1 / 2 | spatial / temporal | AMD FidelityFX SDK 1.1.4 (MIT) |
++| FSR 3.1.6 | temporal | AMD FidelityFX SDK 2.4.0 `ffx_upscale` provider (MIT headers, signed Vulkan DLL) |
++| FSR 3.1.4 legacy | temporal | AMD FidelityFX SDK 1.1.4 host components (MIT) |
+ | Intel XeSS | ML (DP4a) | intel/xess (closed DLL, Intel Simplified License) |
+ | NVIDIA DLSS 4.5 (Preset K / L / M) | ML (Transformer) | Streamline SDK (framework MIT; nvngx_dlss.dll closed, needs an NVIDIA Developer applicationId) |
+ | Arm NSS v1.0.1 (high/mid_low int8) | ML (mobile) | arm/neural-graphics-sdk-for-game-engines (MIT) + HF models (Arm AI Model Community License) |
+@@ -19,6 +21,16 @@ upscaling algorithms, running the same scene under the same camera path.
+ Arm NSS runs on PC through the Vulkan ML Emulation Layer (software inference);
+ its performance numbers are not representative of real hardware.
+ 
++FSR 3.1.6 is registered as `fsr3` and is the current benchmark column. It
++loads the signed SDK 2.4.0 `amd_fidelityfx_upscaler_vk.dll` through
++`amd_fidelityfx_loader_vk.dll` and pins the provider to FSR 3.1.6 (the same
++package also contains FSR 4.1.2, which is not used on the RTX 5060 reference).
++FSR 1 and FSR 2 remain on the 1.1.4 host components. The old 1.1.4 FSR 3.1.4
++implementation is still registered as `fsr3legacy` for regression comparisons.
++Fetch the 2.4.0 headers and DLLs with `python scripts/fetch_sdks.py --only fsr_api`;
++they are extracted to `third_party/fidelityfx_api` and copied next to the
++executable by the build.
++
+ ## Renderer
+ 
+ - Deferred PBR: Heitz height-correlated GGX + Hammon 2017 diffuse (no Lambert),
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index fc7938c..7f54379 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -47,6 +47,22 @@ add_custom_command(TARGET sr_compare POST_BUILD
+         "${SR_THIRD_PARTY_DIR}/sdl3/lib/x64/SDL3.dll"
+         "${SR_EXE_DIR}/SDL3.dll")
+ 
++# FidelityFX SDK 2.4.0 runtime for the fsr3 (ffx_api) plugin.  The loader
++# resolves amd_fidelityfx_upscaler_vk.dll from the executable folder, so both
++# signed DLLs must sit next to sr_compare.exe.
++set(FFX_API_LOADER_DLL "${SR_THIRD_PARTY_DIR}/fidelityfx_api/signedbin/amd_fidelityfx_loader_vk.dll")
++set(FFX_API_UPSCALER_DLL "${SR_THIRD_PARTY_DIR}/fidelityfx_api/signedbin/amd_fidelityfx_upscaler_vk.dll")
++if(EXISTS "${FFX_API_LOADER_DLL}" AND EXISTS "${FFX_API_UPSCALER_DLL}")
++    add_custom_command(TARGET sr_compare POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different
++            "${FFX_API_LOADER_DLL}" "${FFX_API_UPSCALER_DLL}" "${SR_EXE_DIR}/")
++else()
++    message(WARNING
++        "FidelityFX SDK 2.4.0 Vulkan DLLs not found; fsr3 (ffx_api) will fail "
++        "to initialize at runtime. Fetch them with:\n"
++        "  python scripts/fetch_sdks.py --only fsr_api")
++endif()
++
+ if(EXISTS "${SR_THIRD_PARTY_DIR}/arm-nss/prebuilt_binaries/ngsdk_windows_x64.dll")
+     add_custom_command(TARGET sr_compare POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E copy_if_different
+diff --git a/renderer/core/VulkanContext.cpp b/renderer/core/VulkanContext.cpp
+index 44317f3..6b03f12 100644
+--- a/renderer/core/VulkanContext.cpp
++++ b/renderer/core/VulkanContext.cpp
+@@ -241,6 +241,19 @@ bool VulkanContext::create(Window& window) {
+     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
+     minUniformBufferOffsetAlignment = properties.limits.minUniformBufferOffsetAlignment;
+ 
++    // Query the optional shader features needed by FSR 3.1.6's signed Vulkan
++    // provider.  They are enabled below only when the device reports support.
++    VkPhysicalDeviceShaderFloat16Int8Features shaderFloat16Int8 = {};
++    shaderFloat16Int8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
++    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR computeDerivatives = {};
++    computeDerivatives.sType =
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
++    VkPhysicalDeviceFeatures2 featureQuery = {};
++    featureQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++    featureQuery.pNext = &shaderFloat16Int8;
++    shaderFloat16Int8.pNext = &computeDerivatives;
++    vkGetPhysicalDeviceFeatures2(physicalDevice, &featureQuery);
++
+     // Query memory budget (VK_EXT_memory_budget) if supported, and remember
+     // the full supported-extension list for plugin requirement filtering.
+     std::vector<VkExtensionProperties> supportedExts;
+@@ -264,6 +277,15 @@ bool VulkanContext::create(Window& window) {
+ 
+     // Feature chain root: VkPhysicalDeviceFeatures2 (so pEnabledFeatures can
+     // stay nullptr — required once any feature struct appears in pNext).
++    bool hasShaderFloat16Int8 = false;
++    bool hasComputeShaderDerivatives = false;
++    for (const auto& e : supportedExts) {
++        if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0)
++            hasShaderFloat16Int8 = true;
++        if (std::strcmp(e.extensionName, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) == 0)
++            hasComputeShaderDerivatives = true;
++    }
++
+     VkPhysicalDeviceFeatures2 features2 = {};
+     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+     features2.features.samplerAnisotropy = features.samplerAnisotropy;
+@@ -276,12 +298,17 @@ bool VulkanContext::create(Window& window) {
+     // since 1.0 and near-universal; when absent, maxDrawIndirectCount is 1 and
+     // the recorder emits single-draw calls, which are legal without it.
+     features2.features.multiDrawIndirect = features.multiDrawIndirect;
++    // FSR 3.1.6 SPIR-V uses Int16 in its Fp16 permutation.
++    features2.features.shaderInt16 = features.shaderInt16;
+ 
+     // Vulkan 1.2 features shared by plugins (each sType may appear only once
+     // in the chain, so plugins must not add their own v12/v13 nodes).
+     VkPhysicalDeviceVulkan12Features v12 = {};
+     v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+     v12.shaderInt8 = VK_TRUE;                      // XeSS DP4a, Arm NSS int8 graph
++    v12.shaderFloat16 = hasShaderFloat16Int8 && shaderFloat16Int8.shaderFloat16
++                            ? VK_TRUE
++                            : VK_FALSE;            // FSR 3.1.6 Fp16 permutation
+     v12.vulkanMemoryModel = VK_TRUE;               // Arm NSS SDK shaders
+     v12.vulkanMemoryModelDeviceScope = VK_TRUE;    // Arm NSS device-scope atomics
+ 
+@@ -296,13 +323,31 @@ bool VulkanContext::create(Window& window) {
+     features2.pNext = &v12;
+     v12.pNext = &v13;
+ 
++    // FSR 3.1.6's SPD/derivative shaders use the KHR compute derivative
++    // capability.  Keep the feature struct in this stack frame until
++    // vkCreateDevice, and chain it behind v13 before plugin-owned chains.
++    if (hasComputeShaderDerivatives && computeDerivatives.computeDerivativeGroupLinear) {
++        v13.pNext = &computeDerivatives;
++    }
++
+     std::vector<const char*> deviceExt = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+     if (hasMemoryBudget) deviceExt.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+ 
++    // FSR 3.1.6's signed provider uses SPV_KHR_compute_shader_derivatives and
++    // can select an FP16 shader permutation.  The provider checks the enabled
++    // extension list (not just physical-device support) and otherwise picks
++    // FP32 shaders against its FP16 internal resources, which produces
++    // validation format-mismatch warnings.
++    if (hasShaderFloat16Int8)
++        deviceExt.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
++    if (hasComputeShaderDerivatives)
++        deviceExt.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
++
+     // Plugin-declared device requirements (registered via
+     // SR_REGISTER_VULKAN_DEVICE_NEEDS): extra extensions (skipped with a
+     // warning when unsupported) and pNext feature chains.
+     VkBaseOutStructure* featureTail = reinterpret_cast<VkBaseOutStructure*>(&v13);
++    if (v13.pNext) featureTail = reinterpret_cast<VkBaseOutStructure*>(v13.pNext);
+     for (const sr::VulkanDeviceNeeds& needs : sr::collectVulkanDeviceNeeds()) {
+         if (needs.appendExtensions) {
+             std::vector<const char*> wanted;
+diff --git a/scripts/fetch_sdks.py b/scripts/fetch_sdks.py
+index d40ecba..eaea72d 100644
+--- a/scripts/fetch_sdks.py
++++ b/scripts/fetch_sdks.py
+@@ -31,7 +31,7 @@ TMP = THIRD_PARTY / ".tmp"
+ 
+ UA = {"User-Agent": "sr_compare-fetch-sdks/1.0 (python-urllib)"}
+ 
+-ALL_TASKS = ["fsr", "xess", "streamline", "sgsr", "nss", "sponza", "sdl3", "imgui", "cgltf", "stb"]
++ALL_TASKS = ["fsr", "fsr_api", "xess", "streamline", "sgsr", "nss", "sponza", "sdl3", "imgui", "cgltf", "stb"]
+ 
+ # --------------------------------------------------------------------------- #
+ # pinned versions
+@@ -42,7 +42,12 @@ ALL_TASKS = ["fsr", "xess", "streamline", "sgsr", "nss", "sponza", "sdl3", "imgu
+ # fetched third_party/ trees on 2026-08-18 unless noted otherwise):
+ #   XESS_TAG          intel/xess latest release tag (GitHub API /releases/latest
+ #                     on 2026-08-20; the SDK zip ships no version header).
+-#   STREAMLINE_TAG    NVIDIA-RTX/Streamline, matches include/sl_version.h 2.12.0.
++#   STREAMLINE_TAG    NVIDIA-RTX/Streamline, matches include/sl_version.h 2.14.16.
++#   FSR_API_TAG       AMD FidelityFX SDK with the ffx_upscale provider API
++#                     (FSR Upscaling 4.1.2 / FSR 3.1.6 / FSR 2) and signed
++#                     Vulkan DLLs. Kept separate from the 1.1.4 host tree so
++#                     FSR1/FSR2 continue to build.
++FSR_API_TAG = "v2.4.0"
+ #   SGSR_REF          SnapdragonGameStudios/snapdragon-gsr origin/main commit
+ #                     (.git/shallow; README version history says 2.0.0).
+ #   NSS_SDK_REF       arm/neural-graphics-sdk-for-game-engines origin/main
+@@ -51,7 +56,7 @@ ALL_TASKS = ["fsr", "xess", "streamline", "sgsr", "nss", "sponza", "sdl3", "imgu
+ #   NSS_EMULATION_REF arm/ai-ml-emulation-layer-for-vulkan origin/main
+ #                     (.git/shallow).
+ XESS_TAG = "v3.0.2"
+-STREAMLINE_TAG = "v2.12.0"
++STREAMLINE_TAG = "v2.14.16"
+ SGSR_REF = "d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e"
+ NSS_SDK_REF = "aba0d109ffcfb97e380ac0a68fb11683e5561c6e"
+ NSS_MODELS_REF = "3dd6c4f054827a3d018330d5dfcd0b92e7d37974"
+@@ -373,6 +378,58 @@ def task_fsr(force: bool = False) -> dict:
+     return _done("fsr", dest, tag, "ok", n_files=n)
+ 
+ 
++def task_fsr_api(force: bool = False) -> dict:
++    """Fetch the SDK 2.4.0 public API headers and signed Vulkan effect DLLs.
++
++    This tree intentionally lives beside (not over) third_party/fidelityfx:
++    the 1.1.4 host components still provide FSR1/FSR2 and the legacy FSR3.1.4
++    column, while the new ffx_upscale provider is FSR 3.1.6.
++    """
++    dest = THIRD_PARTY / "fidelityfx_api"
++    marker = dest / "upscalers" / "include" / "ffx_upscale.h"
++    loader = dest / "signedbin" / "amd_fidelityfx_loader_vk.dll"
++    upscaler = dest / "signedbin" / "amd_fidelityfx_upscaler_vk.dll"
++    if marker.exists() and loader.exists() and upscaler.exists() and not force:
++        log("[fsr_api] already present, skip")
++        return _done("fsr_api", dest, FSR_API_TAG, "skipped (present)")
++
++    url = (
++        "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/"
++        f"archive/refs/tags/{FSR_API_TAG}.zip"
++    )
++    zip_path = TMP / "fidelityfx_api.zip"
++    log(f"[fsr_api] downloading {url}")
++    download(url, zip_path)
++    log("[fsr_api] extracting public API headers + signed Vulkan DLLs ...")
++    n = extract_zip_selected(
++        zip_path,
++        dest,
++        include_res=[
++            r"^Kits/FidelityFX/api/include/",
++            r"^Kits/FidelityFX/upscalers/include/",
++            r"^Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk\.dll$",
++            r"^Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk\.dll$",
++            r"^Kits/FidelityFX/docs/getting-started/ffx-api\.md$",
++            r"^Kits/FidelityFX/license\.md$",
++        ],
++        strip_prefix="Kits/FidelityFX/",
++    )
++    zip_path.unlink(missing_ok=True)
++    log(f"[fsr_api] extracted {n} files")
++    report_verify(
++        "fsr_api",
++        dest,
++        [
++            "api/include/ffx_api.h",
++            "api/include/vk/ffx_api_vk.h",
++            "upscalers/include/ffx_upscale.h",
++            "signedbin/amd_fidelityfx_loader_vk.dll",
++            "signedbin/amd_fidelityfx_upscaler_vk.dll",
++        ],
++    )
++    return _done("fsr_api", dest, FSR_API_TAG, "ok", n_files=n)
++
++
+ def task_xess(force: bool = False) -> dict:
+     dest = THIRD_PARTY / "xess"
+     marker = dest / "bin"
+@@ -416,7 +473,8 @@ def task_streamline(force: bool = False) -> dict:
+         return _done("streamline", dest, STREAMLINE_TAG, "skipped (present)")
+ 
+     repo = "NVIDIA-RTX/Streamline"
+-    tag, asset = find_asset(repo, tag=STREAMLINE_TAG, name_regex=r"streamline-sdk.*\.zip")
++    tag, asset = find_asset(repo, tag=STREAMLINE_TAG,
++                            name_regex=rf"streamline-sdk-{re.escape(STREAMLINE_TAG)}\.zip")
+     zip_path = TMP / "streamline.zip"
+     log(f"[streamline] downloading {asset['name']} ({human(asset['size'])}) from {repo} {tag}")
+     download(asset["browser_download_url"], zip_path)
+@@ -700,6 +758,7 @@ def main() -> int:
+         try:
+             fn = {
+                 "fsr": task_fsr,
++                "fsr_api": task_fsr_api,
+                 "xess": task_xess,
+                 "streamline": task_streamline,
+                 "sgsr": task_sgsr,
+diff --git a/upscalers/CMakeLists.txt b/upscalers/CMakeLists.txt
+index af1ebf5..acb8d14 100644
+--- a/upscalers/CMakeLists.txt
++++ b/upscalers/CMakeLists.txt
+@@ -32,6 +32,8 @@ foreach(child ${children})
+     endif()
+     if(enabled)
+         add_subdirectory(${child})
+-        target_link_libraries(upscalers PUBLIC $<LINK_LIBRARY:WHOLE_ARCHIVE,upscaler_${child}>)
++        if(TARGET upscaler_${child})
++            target_link_libraries(upscalers PUBLIC $<LINK_LIBRARY:WHOLE_ARCHIVE,upscaler_${child}>)
++        endif()
+     endif()
+ endforeach()
+diff --git a/upscalers/fsr/FsrUpscaler.cpp b/upscalers/fsr/FsrUpscaler.cpp
+index d9a156a..c9663e6 100644
+--- a/upscalers/fsr/FsrUpscaler.cpp
++++ b/upscalers/fsr/FsrUpscaler.cpp
+@@ -19,10 +19,10 @@
+ //     R16_SFLOAT), the same mask feeds both the reactive and the
+ //     transparencyAndComposition inputs of FSR2/FSR3.
+ //
+-// FP16 permutations are disabled by wrapping fpGetDeviceCapabilities: the
+-// renderer's device does not enable shaderFloat16/shaderInt16 (the latter is
+-// a core Vulkan 1.0 feature that cannot be requested through the plugin
+-// device-needs feature chain).
++// FP16 permutations are intentionally disabled for this legacy 1.1.4 build:
++// the FSR 3.1.4 baseline is kept on the FP32 permutation for regression
++// comparison.  The active FSR 3.1.6 plugin in upscalers/fsrapi runs on the
++// SDK 2.4.0 provider and uses the device's Fp16/Int16 features.
+ // ============================================================================
+ #include "upscalers/fsr/FsrUpscaler.h"
+ 
+@@ -102,8 +102,9 @@ struct FfxVkBackend {
+             destroy();
+             return false;
+         }
+-        // Force the FP32 permutation path: the renderer enables neither
+-        // shaderFloat16 nor shaderInt16 on the device.
++        // Force the FP32 permutation path: this legacy plugin is the stable
++        // 3.1.4 regression column, independent of the device features used by
++        // the current fsrapi provider.
+         if (!g_origGetDeviceCaps) g_origGetDeviceCaps = iface.fpGetDeviceCapabilities;
+         iface.fpGetDeviceCapabilities = &getDeviceCapabilitiesFp32;
+         return true;
+@@ -818,7 +819,10 @@ std::unique_ptr<IUpscaler> createFsr3Upscaler() { return std::make_unique<Fsr3Up
+ 
+ SR_REGISTER_UPSCALER("fsr1", &sr::createFsr1Upscaler);
+ SR_REGISTER_UPSCALER("fsr2", &sr::createFsr2Upscaler);
+-SR_REGISTER_UPSCALER("fsr3", &sr::createFsr3Upscaler);
++// The current "fsr3" implementation is the SDK 2.4.0 ffx_upscale provider in
++// upscalers/fsrapi.  Keep the 1.1.4 host-component build registered under an
++// explicit legacy name for regression comparisons.
++SR_REGISTER_UPSCALER("fsr3legacy", &sr::createFsr3Upscaler);
+ 
+ // The FidelityFX VK backend checks *supported* (enumerated) extensions, then
+ // calls extension entry points unconditionally — e.g. the breadcrumbs setup
+diff --git a/upscalers/fsr/FsrUpscaler.h b/upscalers/fsr/FsrUpscaler.h
+index 5d020a0..02e1b88 100644
+--- a/upscalers/fsr/FsrUpscaler.h
++++ b/upscalers/fsr/FsrUpscaler.h
+@@ -1,8 +1,9 @@
+ #pragma once
+ // ============================================================================
+-// AMD FSR1 / FSR2 / FSR3.1 upscalers via the FidelityFX SDK host components
+-// and its Vulkan backend.  Implements sr::IUpscaler; registered as "fsr1",
+-// "fsr2", "fsr3".
++// AMD FSR1 / FSR2 / FSR3.1 legacy upscalers via the FidelityFX SDK 1.1.4 host
++// components and its Vulkan backend.  Implements sr::IUpscaler; registered as
++// "fsr1", "fsr2", and "fsr3legacy".  The current "fsr3" registration lives in
++// upscalers/fsrapi and uses the SDK 2.4.0 ffx_upscale provider API (FSR 3.1.6).
+ // ============================================================================
+ #include "upscalers/IUpscaler.h"
+ 
+diff --git a/upscalers/fsrapi/CMakeLists.txt b/upscalers/fsrapi/CMakeLists.txt
+new file mode 100644
+index 0000000..0c049b2
+--- /dev/null
++++ b/upscalers/fsrapi/CMakeLists.txt
+@@ -0,0 +1,26 @@
++# AMD FSR 3.1.6 via the FidelityFX SDK 2.4.0 ffx_upscale provider API.
++#
++# This module compiles only against the public SDK 2.4.0 headers.  The actual
++# effect is the signed amd_fidelityfx_upscaler_vk.dll, loaded through
++# amd_fidelityfx_loader_vk.dll at runtime; both DLLs are copied next to the
++# application by app/CMakeLists.txt.  The SDK 1.1.4 host components in
++# upscalers/fsr remain the source of FSR1/FSR2 and the legacy FSR3.1.4 column.
++set(FFX_API_DIR ${SR_THIRD_PARTY_DIR}/fidelityfx_api)
++set(FFX_API_UPSCALE_HEADER ${FFX_API_DIR}/upscalers/include/ffx_upscale.h)
++
++if(NOT EXISTS ${FFX_API_UPSCALE_HEADER})
++    message(WARNING
++        "FidelityFX SDK 2.4.0 API headers not found under ${FFX_API_DIR}; "
++        "the fsr3 (ffx_api) plugin is disabled. Fetch them with:\n"
++        "  python scripts/fetch_sdks.py --only fsr_api")
++    return()
++endif()
++
++add_library(upscaler_fsrapi STATIC
++    Fsr3ApiUpscaler.cpp
++)
++sr_common_setup(upscaler_fsrapi)
++
++target_include_directories(upscaler_fsrapi SYSTEM PRIVATE
++    ${FFX_API_DIR}
++)
+diff --git a/upscalers/fsrapi/Fsr3ApiUpscaler.cpp b/upscalers/fsrapi/Fsr3ApiUpscaler.cpp
+new file mode 100644
+index 0000000..27bf344
+--- /dev/null
++++ b/upscalers/fsrapi/Fsr3ApiUpscaler.cpp
+@@ -0,0 +1,400 @@
++// ============================================================================
++// AMD FSR 3.1.6 through the FidelityFX SDK 2.4.0 ffx_upscale provider API.
++//
++// The SDK 2.4.0 archive no longer exposes the 1.1.4 host components
++// (ffx_fsr3upscaler.h / ffx_vk.h).  It ships signed effect DLLs and a small
++// loader DLL instead, with a descriptor-based API.  This plugin loads
++// amd_fidelityfx_loader_vk.dll at runtime, pins the context to the FSR 3.1.6
++// provider, and keeps FSR1/FSR2 on the 1.1.4 host implementation in
++// upscalers/fsr.
++//
++// The API and resource conventions mirror upscalers/fsr/FsrUpscaler.cpp so
++// the two FSR3 columns are directly comparable:
++//   * color is R16G16B16A16_SFLOAT, scene-linear HDR, not pre-exposed;
++//   * motion is R16G16_SFLOAT current->previous UV, y down, no jitter, and
++//     motionVectorScale converts it to render-resolution pixels;
++//   * depth is D32_SFLOAT, non-inverted, with the host's far-plane mode;
++//   * the same translucency coverage mask feeds reactive and TC;
++//   * preExposure stays 1.0 because the input is not pre-exposed.
++//
++// The command buffer is recorded by the caller.  The IUpscaler contract
++// leaves color/depth/motion in SHADER_READ_ONLY and output in GENERAL, which
++// is what the resource states below declare to the provider.
++// ============================================================================
++#include "upscalers/fsrapi/Fsr3ApiUpscaler.h"
++
++#include "upscalers/InputAdapter.h"
++#include "upscalers/UpscalerFactory.h"
++
++#include <api/include/vk/ffx_api_vk.h>
++#include <upscalers/include/ffx_upscale.h>
++
++#include <cfloat>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++namespace sr {
++namespace {
++
++constexpr float kSharpness = 0.5f;
++
++using CreateContextFn = PfnFfxCreateContext;
++using DestroyContextFn = PfnFfxDestroyContext;
++using ConfigureFn = PfnFfxConfigure;
++using QueryFn = PfnFfxQuery;
++using DispatchFn = PfnFfxDispatch;
++
++struct FfxApi {
++    HMODULE module = nullptr;
++    CreateContextFn createContext = nullptr;
++    DestroyContextFn destroyContext = nullptr;
++    ConfigureFn configure = nullptr;
++    QueryFn query = nullptr;
++    DispatchFn dispatch = nullptr;
++
++    bool load() {
++        if (module) return true;
++
++        // Prefer the DLL next to the process executable.  The loader resolves
++        // the effect DLL from the same folder (documented SDK lookup order),
++        // so a packaged build is self-contained.
++        wchar_t exePath[MAX_PATH] = {};
++        DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
++        if (n > 0 && n < MAX_PATH) {
++            std::wstring dir(exePath, n);
++            size_t slash = dir.find_last_of(L"\\/");
++            if (slash != std::wstring::npos) {
++                dir.resize(slash + 1);
++                std::wstring dll = dir + L"amd_fidelityfx_loader_vk.dll";
++                module = LoadLibraryW(dll.c_str());
++            }
++        }
++        if (!module) {
++            // Fall back to the normal loader search path for developer builds
++            // where the runtime is installed elsewhere.
++            module = LoadLibraryW(L"amd_fidelityfx_loader_vk.dll");
++        }
++        if (!module) {
++            std::fprintf(stderr,
++                         "FSR3.1.6 (ffx_api): amd_fidelityfx_loader_vk.dll not found "
++                         "(GetLastError=%lu)\n",
++                         static_cast<unsigned long>(GetLastError()));
++            return false;
++        }
++
++        createContext = reinterpret_cast<CreateContextFn>(
++            GetProcAddress(module, "ffxCreateContext"));
++        destroyContext = reinterpret_cast<DestroyContextFn>(
++            GetProcAddress(module, "ffxDestroyContext"));
++        configure = reinterpret_cast<ConfigureFn>(
++            GetProcAddress(module, "ffxConfigure"));
++        query = reinterpret_cast<QueryFn>(GetProcAddress(module, "ffxQuery"));
++        dispatch = reinterpret_cast<DispatchFn>(GetProcAddress(module, "ffxDispatch"));
++
++        if (!createContext || !destroyContext || !configure || !query || !dispatch) {
++            std::fprintf(stderr,
++                         "FSR3.1.6 (ffx_api): loader is missing one of the five "
++                         "ffx* exports\n");
++            unload();
++            return false;
++        }
++        return true;
++    }
++
++    void unload() {
++        if (module) {
++            FreeLibrary(module);
++            module = nullptr;
++        }
++        createContext = nullptr;
++        destroyContext = nullptr;
++        configure = nullptr;
++        query = nullptr;
++        dispatch = nullptr;
++    }
++};
++
++void ffxMessage(uint32_t type, const wchar_t* message) {
++    const wchar_t* level = (type == FFX_API_MESSAGE_TYPE_ERROR) ? L"error" : L"warning";
++    std::fwprintf(stderr, L"[FSR3.1.6 ffx_api] %ls: %ls\n", level,
++                  message ? message : L"(null)");
++}
++
++FfxApiResource imageResource(VkImage image, FfxApiSurfaceFormat format, uint32_t width,
++                             uint32_t height, uint32_t usage, uint32_t state) {
++    FfxApiResourceDescription description = {};
++    description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
++    description.format = format;
++    description.width = width;
++    description.height = height;
++    description.depth = 1;
++    description.mipCount = 1;
++    description.flags = FFX_API_RESOURCE_FLAGS_NONE;
++    description.usage = usage;
++
++    FfxApiResource resource = {};
++    resource.resource = reinterpret_cast<void*>(image);
++    resource.description = description;
++    resource.state = state;
++    return resource;
++}
++
++FfxApiResource nullResource(uint32_t state) {
++    FfxApiResource resource = {};
++    resource.state = state;
++    return resource;
++}
++
++} // namespace
++
++struct Fsr3ApiUpscaler::Impl {
++    VulkanEnv env = {};
++    UpscalerDesc desc = {};
++    FfxApi api;
++    ffxContext context = nullptr;
++    bool contextCreated = false;
++    bool warnedDispatch = false;
++    uint64_t memoryBytes = 0;
++    std::string providerVersion;
++    std::string selectedVersion;
++    bool selectedOverride = false;
++};
++
++Fsr3ApiUpscaler::~Fsr3ApiUpscaler() { shutdown(); }
++
++const char* Fsr3ApiUpscaler::name() const { return "FSR3.1"; }
++
++uint32_t Fsr3ApiUpscaler::capabilities() const { return Cap_Temporal; }
++
++bool Fsr3ApiUpscaler::isAvailable(const VulkanEnv& env) {
++    if (env.device == VK_NULL_HANDLE) return false;
++    FfxApi api;
++    if (!api.load()) return false;
++    api.unload();
++    return true;
++}
++
++bool Fsr3ApiUpscaler::init(const VulkanEnv& env, const UpscalerDesc& desc) {
++    shutdown();
++    impl_ = new Impl();
++    impl_->env = env;
++    impl_->desc = desc;
++
++    if (!impl_->api.load()) {
++        shutdown();
++        return false;
++    }
++
++    VkDeviceContext deviceContext = {};
++    deviceContext.vkDevice = env.device;
++    deviceContext.vkPhysicalDevice = env.physicalDevice;
++    deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
++
++    // Pin the benchmark to the FSR 3.1.6 provider.  SDK 2.4.0 also ships
++    // FSR4, which is not available on the reference RTX 5060 and would make
++    // the column mean different algorithms on different machines.  Query the
++    // version list rather than hard-coding an id, as the API documentation
++    // requires.
++    ffxQueryDescGetVersions versions = {};
++    versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++    versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++    versions.device = &deviceContext;
++
++    uint64_t versionCount = 0;
++    uint64_t selectedVersionId = 0;
++    uint64_t fallbackVersionId = 0;
++    std::string fallbackVersion;
++    versions.outputCount = &versionCount;
++    if (impl_->api.query(nullptr, &versions.header) == FFX_API_RETURN_OK &&
++        versionCount > 0) {
++        std::vector<uint64_t> ids(versionCount, 0);
++        std::vector<const char*> names(versionCount, nullptr);
++        versions.versionIds = ids.data();
++        versions.versionNames = names.data();
++        if (impl_->api.query(nullptr, &versions.header) == FFX_API_RETURN_OK) {
++            for (uint64_t i = 0; i < versionCount; ++i) {
++                if (!names[i]) continue;
++                const std::string name(names[i]);
++                if (name.find("3.1.6") == std::string::npos) continue;
++                // Prefer the implementation shipped in the signed SDK over a
++                // driver-provided variant (names carrying a trailing '*').
++                if (name.find('*') == std::string::npos) {
++                    impl_->selectedVersion = name;
++                    impl_->selectedOverride = true;
++                    selectedVersionId = ids[i];
++                    break;
++                }
++                if (fallbackVersionId == 0) {
++                    fallbackVersion = name;
++                    fallbackVersionId = ids[i];
++                }
++            }
++            if (selectedVersionId == 0 && fallbackVersionId != 0) {
++                impl_->selectedVersion = fallbackVersion;
++                impl_->selectedOverride = true;
++                selectedVersionId = fallbackVersionId;
++            }
++        }
++    }
++
++    ffxCreateContextDescUpscale create = {};
++    create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++    create.flags = 0;
++    if (desc.hdr) create.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
++    if (desc.infiniteFarPlane) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
++    if (desc.invertedDepth) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
++    create.maxRenderSize = {desc.renderWidth, desc.renderHeight};
++    create.maxUpscaleSize = {desc.displayWidth, desc.displayHeight};
++    create.fpMessage = &ffxMessage;
++
++    ffxCreateBackendVKDesc backend = {};
++    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++    backend.deviceContext = deviceContext;
++
++    ffxCreateContextDescUpscaleVersion versionHeader = {};
++    versionHeader.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
++    versionHeader.version = FFX_UPSCALER_VERSION;
++
++    ffxOverrideVersion overrideVersion = {};
++    overrideVersion.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
++
++    create.header.pNext = &backend.header;
++    backend.header.pNext = &versionHeader.header;
++    overrideVersion.versionId = selectedVersionId;
++    versionHeader.header.pNext =
++        impl_->selectedOverride && selectedVersionId ? &overrideVersion.header : nullptr;
++    overrideVersion.header.pNext = nullptr;
++
++    ffxReturnCode_t result = impl_->api.createContext(&impl_->context, &create.header, nullptr);
++    if (result != FFX_API_RETURN_OK) {
++        std::fprintf(stderr,
++                     "FSR3.1.6 (ffx_api): ffxCreateContext failed (%u), selected='%s'\n",
++                     static_cast<unsigned>(result), impl_->selectedVersion.c_str());
++        shutdown();
++        return false;
++    }
++    impl_->contextCreated = true;
++
++    ffxQueryGetProviderVersion provider = {};
++    provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++    if (impl_->api.query(&impl_->context, &provider.header) == FFX_API_RETURN_OK &&
++        provider.versionName) {
++        impl_->providerVersion = provider.versionName;
++    } else {
++        impl_->providerVersion = "unknown";
++    }
++
++    FfxApiEffectMemoryUsage usage = {};
++    ffxQueryDescUpscaleGetGPUMemoryUsage memoryQuery = {};
++    memoryQuery.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
++    memoryQuery.gpuMemoryUsageUpscaler = &usage;
++    if (impl_->api.query(&impl_->context, &memoryQuery.header) == FFX_API_RETURN_OK) {
++        impl_->memoryBytes = usage.totalUsageInBytes;
++    }
++
++    std::printf("FSR3.1.6 (ffx_api): provider='%s' override=%s memory=%.1f MiB\n",
++                impl_->providerVersion.c_str(), impl_->selectedOverride ? "yes" : "no",
++                static_cast<double>(impl_->memoryBytes) / (1024.0 * 1024.0));
++
++    return true;
++}
++
++void Fsr3ApiUpscaler::dispatch(VkCommandBuffer cmd, const UpscalerResources& res,
++                               const CameraParams& cam, const FrameParams& frame) {
++    if (!impl_ || !impl_->contextCreated) return;
++
++    const uint32_t rw = impl_->desc.renderWidth;
++    const uint32_t rh = impl_->desc.renderHeight;
++    const uint32_t dw = impl_->desc.displayWidth;
++    const uint32_t dh = impl_->desc.displayHeight;
++
++    ffxDispatchDescUpscale dd = {};
++    dd.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
++    dd.commandList = reinterpret_cast<void*>(cmd);
++    dd.color = imageResource(res.color, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, rw, rh,
++                             FFX_API_RESOURCE_USAGE_READ_ONLY,
++                             FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++    dd.depth = imageResource(res.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT, rw, rh,
++                             FFX_API_RESOURCE_USAGE_READ_ONLY |
++                                 FFX_API_RESOURCE_USAGE_DEPTHTARGET,
++                             FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++    dd.motionVectors = imageResource(res.motion, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, rw, rh,
++                                     FFX_API_RESOURCE_USAGE_READ_ONLY,
++                                     FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++    dd.exposure = nullResource(FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++    if (res.reactive != VK_NULL_HANDLE) {
++        dd.reactive = imageResource(res.reactive, FFX_API_SURFACE_FORMAT_R16_FLOAT, rw, rh,
++                                    FFX_API_RESOURCE_USAGE_READ_ONLY,
++                                    FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++        dd.transparencyAndComposition = dd.reactive;
++    } else {
++        dd.reactive = nullResource(FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++        dd.transparencyAndComposition = nullResource(FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++    }
++    dd.output = imageResource(res.output, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, dw, dh,
++                              FFX_API_RESOURCE_USAGE_UAV,
++                              FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++
++    dd.jitterOffset = {cam.jitterX, cam.jitterY};
++    const MotionScale motionScale = fsrMotionVectorScale(rw, rh);
++    dd.motionVectorScale = {motionScale.x, motionScale.y};
++    dd.renderSize = {rw, rh};
++    dd.upscaleSize = {dw, dh};
++    dd.enableSharpening = true;
++    dd.sharpness = kSharpness;
++    dd.frameTimeDelta = frame.deltaTime * 1000.f;  // milliseconds
++    dd.preExposure = 1.f;  // input is not pre-exposed, see the header comment
++    dd.reset = frame.resetHistory;
++    dd.cameraNear = cam.cameraNear;
++    dd.cameraFar = impl_->desc.infiniteFarPlane ? FLT_MAX : cam.cameraFar;
++    dd.cameraFovAngleVertical = cam.fovY;
++    dd.viewSpaceToMetersFactor = 1.f;
++    dd.flags = 0;
++
++    ffxReturnCode_t result = impl_->api.dispatch(&impl_->context, &dd.header);
++    if (result != FFX_API_RETURN_OK && !impl_->warnedDispatch) {
++        impl_->warnedDispatch = true;
++        std::fprintf(stderr, "FSR3.1.6 (ffx_api): ffxDispatch failed (%u)\n",
++                     static_cast<unsigned>(result));
++    }
++}
++
++void Fsr3ApiUpscaler::shutdown() {
++    if (!impl_) return;
++    if (impl_->contextCreated) {
++        impl_->api.destroyContext(&impl_->context, nullptr);
++        impl_->contextCreated = false;
++        impl_->context = nullptr;
++    }
++    impl_->api.unload();
++    delete impl_;
++    impl_ = nullptr;
++}
++
++uint64_t Fsr3ApiUpscaler::gpuMemoryBytes() const {
++    return impl_ ? impl_->memoryBytes : 0;
++}
++
++uint32_t Fsr3ApiUpscaler::debugViewCount() const { return 0; }
++
++bool Fsr3ApiUpscaler::debugViewInfo(uint32_t, UpscalerDebugViewInfo&) const { return false; }
++
++void Fsr3ApiUpscaler::setDebugView(int32_t) {}
++
++std::unique_ptr<IUpscaler> createFsr3ApiUpscaler() {
++    return std::make_unique<Fsr3ApiUpscaler>();
++}
++
++} // namespace sr
++
++SR_REGISTER_UPSCALER("fsr3", &sr::createFsr3ApiUpscaler);
+diff --git a/upscalers/fsrapi/Fsr3ApiUpscaler.h b/upscalers/fsrapi/Fsr3ApiUpscaler.h
+new file mode 100644
+index 0000000..161e7ee
+--- /dev/null
++++ b/upscalers/fsrapi/Fsr3ApiUpscaler.h
+@@ -0,0 +1,38 @@
++#pragma once
++// ============================================================================
++// AMD FSR 3.1.6 through the FidelityFX SDK 2.4.0 ffx_upscale provider API.
++//
++// This is deliberately a separate plugin from upscalers/fsr: that module
++// compiles the SDK 1.1.4 host components (FSR1 / FSR2 / FSR3.1.4) directly,
++// while this one loads the signed amd_fidelityfx_upscaler_vk.dll at runtime
++// through amd_fidelityfx_loader_vk.dll and asks for the FSR 3.1.6 provider.
++// Registered as "fsr3"; the 1.1.4 implementation remains available as
++// "fsr3legacy" for regression comparisons.
++// ============================================================================
++#include "upscalers/IUpscaler.h"
++
++namespace sr {
++
++class Fsr3ApiUpscaler : public IUpscaler {
++public:
++    Fsr3ApiUpscaler() = default;
++    ~Fsr3ApiUpscaler() override;
++
++    const char* name() const override;
++    uint32_t capabilities() const override;
++    bool isAvailable(const VulkanEnv& env) override;
++    bool init(const VulkanEnv& env, const UpscalerDesc& desc) override;
++    void dispatch(VkCommandBuffer cmd, const UpscalerResources& res, const CameraParams& cam,
++                  const FrameParams& frame) override;
++    void shutdown() override;
++    uint64_t gpuMemoryBytes() const override;
++    uint32_t debugViewCount() const override;
++    bool debugViewInfo(uint32_t index, UpscalerDebugViewInfo& out) const override;
++    void setDebugView(int32_t index) override;
++
++private:
++    struct Impl;
++    Impl* impl_ = nullptr;
++};
++
++} // namespace sr
