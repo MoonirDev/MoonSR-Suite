@@ -16,9 +16,7 @@ It is an experimental personal project. Quality and speed claims come only from 
 
 - **Notices:** closed notices and warnings stay dismissed across restarts. Restore them with the Restore notices button in Settings.
 
-- **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software. When scaling starts, MoonSR
-  corrects a windowed game that Windows squeezes slightly below its resolution (for example 1280x709 instead of
-  1280x720), which would otherwise blur the picture.
+- **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software.
 - **Upscaling:** Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial (edge-adaptive) and MoonSR v2
   (temporal reconstruction from estimated motion), plus sharpening.
 - **Frame generation:** Fixed mode (2X to 20X) or Auto mode (type a target frame rate; MoonSR generates as many
