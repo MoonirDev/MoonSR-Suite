@@ -19,6 +19,7 @@
 #include "framegen/frame_generator.h"
 
 #include "core/log.h"
+#include "framegen/matrix_refine.h"
 #ifdef MOONSR_EXPERIMENTAL_HARDWARE_FLOW
 #include "hardware_flow_analysis.h"
 #endif
@@ -40,6 +41,7 @@
 #include "g_cs_fg_search_r4_fast.h"
 #include "g_cs_fg_regularize.h"
 #include "g_cs_fg_refine.h"
+#include "g_cs_fg_refine_shared.h"
 #include "g_cs_fg_cross_splat.h"
 #include "g_cs_fg_cross.h"
 #include "g_cs_fg_consistency.h"
@@ -51,6 +53,8 @@
 #include "g_ps_fg_interpolate.h"
 #include "g_cs_fg_pixsel.h"
 #include "g_ps_fg_aa.h"
+#include "g_cs_fg_packmotion.h"
+#include "g_cs_fg_unpackstats.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -100,7 +104,7 @@ struct TierParams {
     uint32_t radius0;          // search radius at level 0 (0 = radius)
 };
 
-TierParams Tier(FrameGenQuality q) {
+TierParams BaseTier(FrameGenQuality q) {
     switch (q) {
     case FrameGenQuality::Performance: return {0, 2, 6, false, 4, 0, 4, false, 0, 0, 0};
     // The parent prediction covers large motion; a radius of 2 at the finest level avoids 81-way searches
@@ -109,6 +113,18 @@ TierParams Tier(FrameGenQuality q) {
     case FrameGenQuality::Balanced:
     default: return {0, 3, 8, true, 4, 1, 4, true, 0, 0, 1};
     }
+}
+
+// FrameGenSettings::fastSearch: the finest search is about 45% of the shader time at 70% flow. Held-out real and rendered
+// frames are equal or slightly better, repeating synthetic patterns up to 0.7 dB worse (measured 2026-11-29).
+TierParams Tier(const FrameGenSettings& s) {
+    TierParams t = BaseTier(s.quality);
+    if (s.fastSearch && s.quality == FrameGenQuality::Performance && s.flowScale > 0.5f) {
+        t.finestLevel = 1;
+        t.refineCandidates = 9;
+        t.subpixelSteps = 1;
+    }
+    return t;
 }
 
 uint32_t DivUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
@@ -147,6 +163,7 @@ struct Buf {
 class FrameGeneratorImpl final : public FrameGenerator {
 public:
     bool Init(GpuDevice& device, std::wstring& error) {
+        device_ = &device;
         dev_ = device.Device();
         ctx_ = device.Context();
         if (dev_->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
@@ -161,6 +178,8 @@ public:
         };
         const CsDesc cs[] = {
             {g_cs_fg_luma, sizeof(g_cs_fg_luma), &csLuma_, L"luma"},
+            {g_cs_fg_packmotion, sizeof(g_cs_fg_packmotion), &csPackMotion_, L"pack motion"},
+            {g_cs_fg_unpackstats, sizeof(g_cs_fg_unpackstats), &csUnpackStats_, L"unpack stats"},
             {g_cs_fg_downsample, sizeof(g_cs_fg_downsample), &csDownsample_, L"downsample"},
             {g_cs_fg_histogram, sizeof(g_cs_fg_histogram), &csHistogram_, L"histogram"},
             {g_cs_fg_search, sizeof(g_cs_fg_search), &csSearch_, L"search"},
@@ -169,6 +188,7 @@ public:
             {g_cs_fg_search_r4_fast, sizeof(g_cs_fg_search_r4_fast), &csSearchR4Fast_, L"search r4 fast"},
             {g_cs_fg_regularize, sizeof(g_cs_fg_regularize), &csRegularize_, L"regularize"},
             {g_cs_fg_refine, sizeof(g_cs_fg_refine), &csRefine_, L"refine"},
+            {g_cs_fg_refine_shared, sizeof(g_cs_fg_refine_shared), &csRefineShared_, L"refine shared"},
             {g_cs_fg_cross_splat, sizeof(g_cs_fg_cross_splat), &csCrossSplat_, L"cross splat"},
             {g_cs_fg_cross, sizeof(g_cs_fg_cross), &csCross_, L"cross"},
             {g_cs_fg_consistency, sizeof(g_cs_fg_consistency), &csConsistency_, L"consistency"},
@@ -239,13 +259,61 @@ public:
         s.flowScale = std::isfinite(s.flowScale) ? std::clamp(s.flowScale, 0.25f, 1.0f) : 0.5f;
         if (s == settings_) return;
         const bool flowChanged = s.quality != settings_.quality || s.flowScale != settings_.flowScale ||
-                                 s.preciseMotion != settings_.preciseMotion;
+                                 s.preciseMotion != settings_.preciseMotion || s.fastSearch != settings_.fastSearch;
         settings_ = s;
         if (flowChanged) flowDirty_ = true;
+        if (!settings_.hardwareAcceleration) matrixRan_ = false;
         if (!settings_.hudProtection) ClearHud(); // the flow passes weight by the mask: keep it neutral
     }
 
-    bool PushFrame(ID3D11Texture2D* src, const RectI& srcRectIn, int64_t qpc) override {
+    bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override { return Push(src, srcRect, qpc, true); }
+
+    bool PushFrameOnly(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override {
+        return Push(src, srcRect, qpc, false);
+    }
+
+    bool ExportMotion(MotionPacket& packet) override {
+        packet = {};
+        if (histCount_ < 2 || !info_.valid) return false;
+        const Size size{cells_.width, cells_.height * 2 + 1};
+        if (!packed_.tex || packedSize_ != size) {
+            packedSize_ = {};
+            if (!CreateTex(packed_, size, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, true, false, L"motion packet")) return false;
+            packedSize_ = size;
+        }
+        RunCS(csPackMotion_.Get(), cbCross_.Get(), {final_[finalCur_].srv.Get(), stats_.srv.Get()}, {packed_.uav.Get()},
+              DivUp(cells_.width, 8), DivUp(cells_.height, 8), 2);
+        packet.field = packed_.tex.Get();
+        packet.mask = settings_.hudProtection ? hud_.tex.Get() : nullptr;
+        return true;
+    }
+
+    bool ImportMotion(const MotionPacket& packet) override {
+        if (histCount_ < 2 || !packet.field || (settings_.hudProtection && !packet.mask)) return false;
+        D3D11_TEXTURE2D_DESC fd, md{};
+        packet.field->GetDesc(&fd);
+        if (packet.mask) packet.mask->GetDesc(&md);
+        if (fd.Format != DXGI_FORMAT_R32G32B32A32_FLOAT || fd.Width != cells_.width || fd.Height != cells_.height * 2 + 1 ||
+            (packet.mask && (md.Format != DXGI_FORMAT_R8_UNORM || md.Width != frameSize_.width || md.Height != frameSize_.height)))
+            return false;
+        if (!cutTexel_.tex && !CreateTex(cutTexel_, Size{1, 1}, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, false, false, L"cut flag"))
+            return false;
+        const D3D11_BOX flag{0, cells_.height * 2, 0, 1, cells_.height * 2 + 1, 1};
+        ctx_->CopySubresourceRegion(cutTexel_.tex.Get(), 0, 0, 0, 0, packet.field, 0, &flag);
+        finalCur_ ^= 1u;
+        for (UINT slice = 0; slice < 2; ++slice) {
+            const D3D11_BOX box{0, slice * cells_.height, 0, cells_.width, (slice + 1) * cells_.height, 1};
+            ctx_->CopySubresourceRegion(final_[finalCur_].tex.Get(), slice, 0, 0, 0, packet.field, 0, &box);
+        }
+        RunCS(csUnpackStats_.Get(), cbCross_.Get(), {nullptr, nullptr, cutTexel_.srv.Get()}, {nullptr, stats_.uav.Get()}, 1, 1, 1);
+        if (packet.mask) ctx_->CopyResource(hud_.tex.Get(), packet.mask);
+        info_.valid = true;
+        return true;
+    }
+
+private:
+    bool Push(ID3D11Texture2D* src, const RectI& srcRectIn, int64_t qpc, bool analyse) {
+        matrixRan_ = false;
         if (!src) return false;
         D3D11_TEXTURE2D_DESC sd;
         src->GetDesc(&sd);
@@ -262,6 +330,7 @@ public:
         const Size size{static_cast<uint32_t>(rect.Width()), static_cast<uint32_t>(rect.Height())};
 
         if (size != frameSize_) {
+            DetachMatrix();
             ResetHistory();
             if (!AllocateFrameResources(size)) {
                 frameSize_ = {};
@@ -271,6 +340,7 @@ public:
             flowDirty_ = true;
         }
         if (flowDirty_) {
+            StopMatrix(); // not only detached: the HUD mask lives on
             if (!AllocateFlowResources()) {
                 frameSize_ = {};
                 ResetHistory();
@@ -279,16 +349,17 @@ public:
             flowDirty_ = false;
             prevFinalValid_ = false;
             // The current newest frame becomes the previous one: rebuild its pyramid once for the new configuration.
-            if (histCount_ >= 1) BuildPyramid(cur_);
+            if (histCount_ >= 1) BuildPyramid(cur_, analyse);
             if (histCount_ >= 2) histCount_ = 1;
         }
+        if (analyse) UpdateMatrix();
 
         cur_ ^= 1u;
         D3D11_BOX box{static_cast<UINT>(rect.left), static_cast<UINT>(rect.top), 0, static_cast<UINT>(rect.right),
                       static_cast<UINT>(rect.bottom), 1};
         ctx_->CopySubresourceRegion(frames_[cur_].tex.Get(), 0, 0, 0, 0, src, 0, &box);
         qpc_[cur_] = qpc;
-        BuildPyramid(cur_);
+        BuildPyramid(cur_, analyse);
         histCount_ = std::min(2u, histCount_ + 1);
         ++pairId_;
 
@@ -296,10 +367,13 @@ public:
         info_.currQpc = qpc;
         if (histCount_ < 2) return true;
         info_.prevQpc = qpc_[cur_ ^ 1u];
+        if (!analyse) return true; // valid once ImportMotion has delivered the pair's motion
         if (!Analyse()) return false;
         info_.valid = true;
         return true;
     }
+
+public:
 
     void Reset() override { ResetHistory(); }
 
@@ -318,6 +392,10 @@ public:
         return i;
     }
 
+    FrameGenAcceleration Acceleration() const override {
+        return matrixRan_ && matrix_ && matrix_->Healthy() ? MatrixHardwareOf(device_->Info().vendor) : FrameGenAcceleration::None;
+    }
+
     ID3D11Texture2D* RealFrame(uint32_t index) const override {
         if (index >= histCount_ || index > 1) return nullptr;
         return frames_[index == 0 ? cur_ : (cur_ ^ 1u)].tex.Get();
@@ -329,7 +407,7 @@ public:
         if (selection) *selection = nullptr;
         if (!dst || histCount_ < 2 || !info_.valid) return false;
         t = std::clamp(t, 0.0f, 1.0f);
-        const TierParams tp = Tier(settings_.quality);
+        const TierParams tp = Tier(settings_);
 
         D3D11_MAPPED_SUBRESOURCE map;
         HRESULT hr = ctx_->Map(cbInterp_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
@@ -456,6 +534,7 @@ private:
         hardwareFlow_.reset();
 #endif
         ClearHud();
+        matrixRan_ = false;
         histCount_ = 0;
         info_ = {};
         prevFinalValid_ = false;
@@ -488,7 +567,7 @@ private:
         return true;
     }
 
-    bool CreateTex(Tex& t, Size s, DXGI_FORMAT fmt, uint32_t slices, bool uav, bool rtv, const wchar_t* name) {
+    bool CreateTex(Tex& t, Size s, DXGI_FORMAT fmt, uint32_t slices, bool uav, bool rtv, const wchar_t* name, UINT misc = 0) {
         t.Reset();
         D3D11_TEXTURE2D_DESC td{};
         td.Width = s.width;
@@ -499,6 +578,7 @@ private:
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0) | (rtv ? D3D11_BIND_RENDER_TARGET : 0);
+        td.MiscFlags = misc;
         HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t.tex);
         if (SUCCEEDED(hr)) hr = dev_->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv);
         if (SUCCEEDED(hr) && uav) hr = dev_->CreateUnorderedAccessView(t.tex.Get(), nullptr, &t.uav);
@@ -542,8 +622,8 @@ private:
     }
 
     bool AllocateFlowResources() {
-        TierParams tp = Tier(settings_.quality);
-        if (settings_.quality == FrameGenQuality::Performance && settings_.preciseMotion) tp.subpixelSteps = 1;
+        TierParams tp = Tier(settings_);
+        if (settings_.quality == FrameGenQuality::Performance && settings_.preciseMotion) ++tp.subpixelSteps; // one step more than the tier
         const float s = settings_.flowScale;
         activeFlowScale_ = s;
         const Size l0{std::max(16u, static_cast<uint32_t>(std::lround(frameSize_.width * s))),
@@ -660,6 +740,8 @@ private:
         c.u0[2] = 1u + finest; // log2(cells per parent block)
         c.u1[0] = 1;
         c.u1[1] = 1; // skip per-sample reference weights away from the overlay (see fg_refine_cs)
+        refineConstants_ = c;
+        finest_ = finest;
         if (!CreateImmutableCb(c, cbRefine_)) return false;
 
         c = {};
@@ -713,6 +795,77 @@ private:
         return true;
     }
 
+    // ---- matrix hardware (matrix_refine.h) ----
+
+    // Textures the pass shares with Vulkan; `keep` = contents that outlive a pair or are needed within one.
+    struct SharedTex {
+        Tex* tex;
+        bool keep;
+    };
+    std::array<SharedTex, 5> MatrixTextures() {
+        return {{{&pyr_[0][0], true}, {&pyr_[1][0], true}, {&fieldB_[finest_], true}, {&hud_, true}, {&refined_, false}}};
+    }
+
+    // Replaces the five textures by copies with other sharing flags. `prepare` is called between the creation and the copies.
+    // Nothing changes if a texture cannot be created or `prepare` fails.
+    template <class Prepare>
+    bool ReplaceMatrixTextures(UINT misc, Prepare&& prepare) {
+        std::array<Tex, 5> fresh;
+        const auto old = MatrixTextures();
+        for (size_t i = 0; i < old.size(); ++i) {
+            D3D11_TEXTURE2D_DESC d;
+            old[i].tex->tex->GetDesc(&d);
+            if (!CreateTex(fresh[i], Size{d.Width, d.Height}, d.Format, d.ArraySize, true, false, L"refinement", misc)) return false;
+        }
+        if (!prepare(fresh)) return false;
+        for (size_t i = 0; i < old.size(); ++i) {
+            if (old[i].keep) ctx_->CopyResource(fresh[i].tex.Get(), old[i].tex->tex.Get());
+            *old[i].tex = std::move(fresh[i]);
+        }
+        return true;
+    }
+
+    // Waits for the pass to finish and forgets the textures (they stay usable as ordinary ones).
+    void DetachMatrix() {
+        if (matrix_ && matrixAttached_) matrix_->Detach();
+        matrixAttached_ = false;
+    }
+
+    // Back to ordinary textures, so that nothing the pass may still be doing can touch the next pairs.
+    void StopMatrix() {
+        if (!matrixAttached_) return;
+        DetachMatrix();
+        if (!ReplaceMatrixTextures(0, [](std::array<Tex, 5>&) { return true; }))
+            MSR_LOG_WARN(L"FrameGenerator: the shared textures stay in use");
+    }
+
+    void MatrixFailed(const std::wstring& why) {
+        // A GPU without matrix hardware is nothing unusual; losing it is.
+        Log(matrix_ ? LogLevel::Warn : LogLevel::Info, L"FrameGenerator: matrix hardware is not used on '{}' (shaders instead): {}",
+            device_->Info().name, why);
+        if (matrix_ && !matrix_->Healthy()) prevFinalValid_ = false; // the last pair may have been released unfinished
+        StopMatrix();
+        matrix_.reset();
+        matrixFailed_ = true;
+        matrixRan_ = false;
+    }
+
+    // Follows the setting before a pair is analysed. After a failure this generator stays with the shaders.
+    void UpdateMatrix() {
+        if (matrix_ && !matrix_->Healthy()) return MatrixFailed(L"its work did not finish");
+        if (!settings_.hardwareAcceleration) return StopMatrix();
+        if (matrixFailed_ || matrixAttached_) return;
+        std::wstring error;
+        if (!matrix_) matrix_ = MatrixRefine::Create(*device_, error);
+        if (!matrix_) return MatrixFailed(error);
+        const bool ok = ReplaceMatrixTextures(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE, [&](std::array<Tex, 5>& t) {
+            const MatrixRefineTextures shared{{t[0].tex.Get(), t[1].tex.Get()}, t[2].tex.Get(), t[3].tex.Get(), t[4].tex.Get()};
+            return matrix_->Attach(shared, &refineConstants_, refineConstants_.u0[2], cells_, error);
+        });
+        if (!ok) return MatrixFailed(error.empty() ? std::wstring(L"shared textures cannot be created") : error);
+        matrixAttached_ = true;
+    }
+
     // ---- passes ----
 
     void RunCS(ID3D11ComputeShader* cs, ID3D11Buffer* cb, std::initializer_list<ID3D11ShaderResourceView*> srvs,
@@ -733,13 +886,14 @@ private:
         ctx_->CSSetUnorderedAccessViews(0, static_cast<UINT>(u.size()), u.data(), nullptr);
     }
 
-    void BuildPyramid(uint32_t slot) {
+    void BuildPyramid(uint32_t slot, bool histogram) {
         auto& p = pyr_[slot];
         RunCS(csLuma_.Get(), cbLuma_.Get(), {frames_[slot].srv.Get()}, {p[0].uav.Get()}, DivUp(levelSize_[0].width, 8),
               DivUp(levelSize_[0].height, 8), 1);
         for (uint32_t l = 0; l + 1 < levels_; ++l)
             RunCS(csDownsample_.Get(), cbDown_[l].Get(), {p[l].srv.Get()}, {p[l + 1].uav.Get()},
                   DivUp(levelSize_[l + 1].width, 8), DivUp(levelSize_[l + 1].height, 8), 1);
+        if (!histogram) return; // only Analyse (scene cut) reads it
         const UINT zero[4] = {0, 0, 0, 0};
         ctx_->ClearUnorderedAccessViewUint(hist_[slot].uav.Get(), zero);
         RunCS(csHistogram_.Get(), cbHist_.Get(), {p[histLevel_].srv.Get()}, {hist_[slot].uav.Get()},
@@ -747,7 +901,7 @@ private:
     }
 
     bool Analyse() {
-        const TierParams tp = Tier(settings_.quality);
+        const TierParams tp = Tier(settings_);
         const uint32_t prev = cur_ ^ 1u;
         auto& pp = pyr_[prev];
         auto& pc = pyr_[cur_];
@@ -804,8 +958,14 @@ private:
             }
         }
         const UINT gx = DivUp(cells_.width, 8), gy = DivUp(cells_.height, 8);
-        RunCS(csRefine_.Get(), cbRefine_.Get(), {pp[0].srv.Get(), pc[0].srv.Get(), fieldB_[finest].srv.Get(), hud_.srv.Get()},
-              {refined_.uav.Get()}, gx, gy, 2);
+        // Fast tier only (fastSearch): one group per 16x16 parent block instead of per 8x8 cells.
+        const bool sharedRefine = finest == 1 && tp.refineCandidates == 9;
+        std::wstring error;
+        matrixRan_ = matrixAttached_ && matrix_->Run(cur_, error);
+        if (matrixAttached_ && !matrixRan_) MatrixFailed(error);
+        if (!matrixRan_) RunCS(sharedRefine ? csRefineShared_.Get() : csRefine_.Get(), cbRefine_.Get(),
+              {pp[0].srv.Get(), pc[0].srv.Get(), fieldB_[finest].srv.Get(), hud_.srv.Get()}, {refined_.uav.Get()},
+              sharedRefine ? DivUp(cells_.width, 4) : gx, sharedRefine ? DivUp(cells_.height, 4) : gy, 2);
         const UINT zero[4] = {0, 0, 0, 0};
         // Cross-direction candidates (see fg_cross_cs.hlsl).
         ctx_->ClearUnorderedAccessViewUint(crossKeys_.uav.Get(), zero);
@@ -878,11 +1038,12 @@ private:
         }
     }
 
+    GpuDevice* device_ = nullptr;
     ID3D11Device1* dev_ = nullptr;
     ID3D11DeviceContext1* ctx_ = nullptr;
 
-    ComPtr<ID3D11ComputeShader> csCrossSplat_, csCross_;
-    ComPtr<ID3D11ComputeShader> csLuma_, csDownsample_, csHistogram_, csSearch_, csSearchR4_, csSearchFast_, csSearchR4Fast_, csRegularize_, csRefine_, csConsistency_,
+    ComPtr<ID3D11ComputeShader> csCrossSplat_, csCross_, csPackMotion_, csUnpackStats_;
+    ComPtr<ID3D11ComputeShader> csLuma_, csDownsample_, csHistogram_, csSearch_, csSearchR4_, csSearchFast_, csSearchR4Fast_, csRegularize_, csRefine_, csRefineShared_, csConsistency_,
         csMotionFrac_, csHudMask_, csSceneCut_, csSplat_, csResolve_, csPixsel_;
     ComPtr<ID3D11VertexShader> vs_;
     ComPtr<ID3D11PixelShader> psInterp_, psAa_;
@@ -901,6 +1062,9 @@ private:
     Tex sel_, selAux_, gen_, guide_; // per generated frame: hypothesis selection (half res), colour + AA guide
     Size selSize_{};
     std::array<Tex, 2> final_;
+    Tex packed_; // ExportMotion
+    Tex cutTexel_; // ImportMotion
+    Size packedSize_{};
     Buf stats_;
     std::array<Buf, kReadbackDepth> staging_;
     std::array<ComPtr<ID3D11Query>, kReadbackDepth> stagingDone_;
@@ -911,6 +1075,13 @@ private:
     bool flowDirty_ = true;
     float activeFlowScale_ = 0.5f;
     bool formatWarned_ = false;
+
+    std::unique_ptr<MatrixRefine> matrix_; // created on first use; null or unused = shaders
+    bool matrixAttached_ = false;          // the five textures are shared with it
+    bool matrixFailed_ = false;            // never tried again by this generator
+    bool matrixRan_ = false;               // for the newest pair
+    FgConstants refineConstants_{};
+    uint32_t finest_ = 0; // level of the parent field of the refinement
 
     Size frameSize_{};
     std::array<Size, kMaxLevels> levelSize_{}, blocks_{};

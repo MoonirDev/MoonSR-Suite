@@ -474,8 +474,8 @@ void ThemeCatalog::Reload() {
     };
     builtin(L"light", L"Windows 11 Light", L"Bright surfaces, rounded controls", ThemeId::Light);
     builtin(L"dark", L"Windows 11 Dark", L"Navy surfaces, cyan accent", ThemeId::Dark);
-    builtin(L"retro", L"Retro", L"Green on black console, monospace", ThemeId::Retro);
-    builtin(L"retro-amber", L"Retro Amber", L"Amber phosphor console, monospace", ThemeId::RetroAmber);
+    builtin(L"retro", L"Terminal", L"Green on black console, monospace", ThemeId::Retro);
+    builtin(L"retro-amber", L"Amber Terminal", L"Amber phosphor console, monospace", ThemeId::RetroAmber);
     if (dir_.empty()) return;
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((dir_ + L"\\*.moontheme").c_str(), &fd);
@@ -706,15 +706,15 @@ int RunThemeSelfTest(const std::wstring& scratch, std::wstring& report) {
         ThemeCatalog cat(dir);
         check(cat.entries().size() == 4 && cat.Find(L"light") && cat.Find(L"dark") && cat.Find(L"retro") && cat.Find(L"retro-amber") &&
                   cat.Find(L"retro-amber")->builtin && cat.Find(L"retro-amber")->palette.retro,
-              L"catalog starts with the four included themes (Retro Amber included)");
+              L"catalog starts with the four included themes (Amber Terminal included)");
         {
             const Palette& am = cat.Find(L"retro-amber")->palette;
             const Palette& gr = cat.Find(L"retro")->palette;
             check(am.promptHeaders && am.scanlines && am.glow && am.backdrop == Backdrop::Acrylic && am.accent.r > 0.9f && am.accent.g < 0.7f &&
                       am.accent.b < 0.2f && gr.accent.g > gr.accent.r,
-                  L"Retro Amber copies Retro (console, glow, scanlines, acrylic) with an orange accent");
+                  L"Amber Terminal copies Terminal (console, glow, scanlines, acrylic) with an orange accent");
             const float dw = std::abs(am.warning.icon.b - am.accent.b) + std::abs(am.warning.icon.g - am.accent.g);
-            check(dw > 0.4f && am.error.icon.r > 0.9f && am.error.icon.g < 0.4f, L"Retro Amber warning and error colours differ from the accent");
+            check(dw > 0.4f && am.error.icon.r > 0.9f && am.error.icon.g < 0.4f, L"Amber Terminal warning and error colours differ from the accent");
         }
         const std::wstring f1 = src + L"\\a.moontheme";
         WriteFileUtf8(f1, "name = Sunset\nbase = dark\naccent = #FF8040\n");
@@ -745,10 +745,10 @@ int RunThemeSelfTest(const std::wstring& scratch, std::wstring& report) {
         check(st == ThemeCatalog::ImportStatus::Invalid, L"oversized file on disk is rejected before reading: " + err);
         st = cat.Import(src + L"\\missing.moontheme", ThemeCatalog::ImportMode::Ask, err, key);
         check(st == ThemeCatalog::ImportStatus::Invalid, L"missing file is rejected: " + err);
-        WriteFileUtf8(f2, "name = Retro\naccent = #FF0000\n");
+        WriteFileUtf8(f2, "name = Terminal\naccent = #FF0000\n");
         st = cat.Import(f2, ThemeCatalog::ImportMode::Ask, err, key);
         check(st == ThemeCatalog::ImportStatus::Imported && cat.Find(key) && !cat.Find(key)->builtin && cat.Find(L"retro")->builtin &&
-                  cat.Find(key)->name != L"Retro",
+                  cat.Find(key)->name != L"Terminal",
               L"a theme named like an included one is kept without replacing it");
         const bool removedBuiltin = cat.Remove(L"dark", err);
         check(!removedBuiltin && cat.Find(L"dark"), L"included themes cannot be removed: " + err);

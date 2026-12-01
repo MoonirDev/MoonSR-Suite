@@ -1,0 +1,377 @@
+// Sub-block refinement of fg_refine_shared_cs on matrix hardware (VK_KHR_cooperative_matrix, see src/framegen/
+// matrix_refine.h): the same candidates, HUD weights, Lucas-Kanade steps and output. One group handles 4x4 cells (16x16 px)
+// and one direction.
+//   TIER 2 (gU0.z = 2): one 16x16 parent block, nine vectors, 9x9 sums ("slabs") of 2x2 px per vector.
+//   TIER 1 (gU0.z = 1): four 8x8 parent blocks, up to nine vectors each, 5x5 slabs per vector.
+// Window sums = membership (16 cells x slabs, 0 or 1) times slab sums (slabs x 2 or 3 columns per vector: d, d^2, and for
+// cells near the overlay w, w d, w d^2). Differences are scaled by 1/16 so that the half sums stay in range.
+//   M x 16 x N: dimensions the device offers.   RESULT: float or float16_t, the type of the product.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(constant_id = 0) const int M = 16;
+layout(constant_id = 1) const int N = 16;
+
+#if TIER == 2
+#define SLABS 81   // 9x9
+#define ROWS 96
+#define GRID 9
+#define PARENTS 1
+#else
+#define SLABS 100  // 4 parents x 5x5
+#define ROWS 112
+#define GRID 5
+#define PARENTS 4
+#endif
+#define NT 128
+#define W 32        // columns of the slab matrix
+#define SRCW 20     // source window: the block, 1 px the cell windows reach beyond it, 1 px for the gradients
+#define LK 9        // values per thread of a sub-pixel step
+
+layout(local_size_x = NT) in;
+
+// FgConstants (fg_common.hlsli)
+layout(push_constant, std430) uniform Constants {
+    ivec2 gSrcSize, gDstSize, gFieldSize, gAuxSize;
+    vec4 gP0, gP1;
+    uvec4 gU0, gU1;
+};
+layout(set = 0, binding = 0) uniform sampler2D gLumPrev;
+layout(set = 0, binding = 1) uniform sampler2D gLumCurr;
+layout(set = 0, binding = 2) uniform texture2DArray gField;
+layout(set = 0, binding = 3) uniform sampler2D gHud;
+layout(set = 0, binding = 4, rgba32f) uniform writeonly image2DArray gOut;
+layout(set = 0, binding = 5, std430) readonly buffer Membership { float16_t gMembership[]; };
+
+// Little shared memory keeps more groups in flight.
+shared float16_t sLum[SRCW * SRCW]; // luma / 16
+shared float16_t sWt[SRCW * SRCW];  // 1 - HUD mask
+shared vec2 sV[9 * PARENTS];        // distinct candidates per parent, the parent first
+shared uint sUse[9 * PARENTS];      // cells of the parent that consider it
+shared uint sCount[PARENTS];
+shared vec2 sRaw[9 * PARENTS];      // all nine candidates per parent
+shared uint sSame[9 * PARENTS];     // first equal one
+shared uint sFirst[PARENTS];        // bit per candidate: no earlier one is equal
+shared uint sWeighted;              // bit per cell: weighted sums
+shared vec2 sCellInfo[16];          // weight sum, source std dev
+shared float16_t sSlab[ROWS * W];
+shared RESULT sSum[16 * W];
+shared vec3 sBest[16];              // vector, mean squared difference
+shared vec2 sNew[16];
+shared float sPart[NT * LK];
+
+float Ref(uint dir, vec2 p) // p in px
+{
+    const vec2 uv = p * (1.0 / vec2(gSrcSize));
+    return dir == 0 ? textureLod(gLumCurr, uv, 0.0).r : textureLod(gLumPrev, uv, 0.0).r;
+}
+
+float Hud(vec2 p) { return textureLod(gHud, p * (1.0 / vec2(gSrcSize)), 0.0).r; }
+
+ivec2 CellPx(uint cell) { return ivec2(cell & 3, cell >> 2) * 4; }
+
+// Weighted zero-mean SSD per unit weight from (w, w d, w d^2).
+float Ssd(vec3 s, float wsum)
+{
+    if (s.x < 0.25 * wsum) return 1e8;
+    return max(s.z - s.y * s.y / s.x, 0.0) / s.x;
+}
+
+uint ParentOf(uint cell)
+{
+#if TIER == 2
+    return 0;
+#else
+    return ((cell >> 1) & 1) | ((cell >> 3) << 1);
+#endif
+}
+
+// Bit of the cell in sUse.
+uint BitOf(uint cell)
+{
+#if TIER == 2
+    return cell;
+#else
+    return (cell & 1) | (((cell >> 2) & 1) << 1);
+#endif
+}
+
+// Candidate k of parent p: the parent itself, then its neighbours row by row.
+ivec2 Offset(uint k) { const int j = k == 0 ? 4 : int(k <= 4 ? k - 1 : k); return ivec2(j % 3, j / 3) - 1; }
+
+// Cells of the parent that consider candidate k: all, or with four candidates those on its side.
+uint Users(uint k)
+{
+    const int side = TIER == 2 ? 4 : 2;
+    uint use = (1u << (side * side)) - 1u;
+    if (gU0.x != 9) {
+        const ivec2 off = Offset(k);
+        use = 0;
+        [[unroll]] for (int c = 0; c < side * side; ++c) {
+            const ivec2 s = ivec2(c % side >= side / 2 ? 1 : -1, c / side >= side / 2 ? 1 : -1);
+            if ((off.x == 0 || off.x == s.x) && (off.y == 0 || off.y == s.y)) use |= 1u << c;
+        }
+    }
+    return use;
+}
+
+// The 2x2 px sums of every candidate. weighted = false: d, d^2; true: w, w d, w d^2 (source weight x reference weight).
+void Slabs(uint dir, ivec2 o, uint id, uint count, bool weighted)
+{
+    const uint total = count * SLABS;
+    for (uint i = id; i < total; i += NT) {
+        const uint k = i / SLABS, row = i - k * SLABS;
+        const uint p = row / (GRID * GRID), t = row - p * (GRID * GRID);
+        const ivec2 s = ivec2(t % GRID, t / GRID);
+        bool needed = k < sCount[p];
+#if TIER == 1
+        const uint xbits = s.x < 2 ? 5u : (s.x > 2 ? 10u : 15u), ybits = s.y < 2 ? 3u : (s.y > 2 ? 12u : 15u);
+        needed = needed && (sUse[p * 9 + k] & xbits & ybits) != 0;
+#endif
+        vec3 r = vec3(0.0); // the product reads every slab of the column, so the others must be zero
+        if (needed) {
+            const ivec2 q = ivec2(p & 1, p >> 1) * 8 + 2 * s;
+            const vec2 at = vec2(o + q) + 0.5 + sV[p * 9 + k];
+            const int e = (q.y + 1) * SRCW + q.x + 1;
+            const vec4 d = vec4(sLum[e], sLum[e + 1], sLum[e + SRCW], sLum[e + SRCW + 1]) -
+                vec4(Ref(dir, at), Ref(dir, at + vec2(1, 0)), Ref(dir, at + vec2(0, 1)), Ref(dir, at + vec2(1, 1))) * 0.0625;
+            if (weighted) {
+                const vec4 w = vec4(sWt[e], sWt[e + 1], sWt[e + SRCW], sWt[e + SRCW + 1]) *
+                    (1.0 - vec4(Hud(at), Hud(at + vec2(1, 0)), Hud(at + vec2(0, 1)), Hud(at + vec2(1, 1))));
+                r = vec3(dot(w, vec4(1.0)), dot(w, d), dot(w, d * d));
+            } else {
+                r.xy = vec2(dot(d, vec4(1.0)), dot(d, d));
+            }
+        }
+        const uint b = row * W + (weighted ? 3 : 2) * k;
+        sSlab[b] = float16_t(r.x);
+        sSlab[b + 1] = float16_t(r.y);
+        if (weighted) sSlab[b + 2] = float16_t(r.z);
+    }
+}
+
+// sSum = membership x sSlab, first `columns` columns. The subgroups share the M x N blocks of the result.
+void Multiply(uint columns)
+{
+    const uint across = (columns + N - 1) / N, down = 16 / M;
+    for (uint u = gl_SubgroupID; u < across * down; u += gl_NumSubgroups) {
+        const uint r = u / across, c = u - r * across;
+        coopmat<RESULT, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+            coopmat<RESULT, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(RESULT(0.0));
+        [[unroll]] for (uint n = 0; n < ROWS / 16; ++n) {
+            coopmat<float16_t, gl_ScopeSubgroup, M, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, N, gl_MatrixUseB> b;
+            coopMatLoad(a, gMembership, r * M * ROWS + n * 16, ROWS, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sSlab, n * 16 * W + c * N, W, gl_CooperativeMatrixLayoutRowMajor);
+            sum = coopMatMulAdd(a, b, sum);
+        }
+        coopMatStore(sum, sSum, r * M * W + c * N, W, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
+
+// Pixel i of a thread's share of a cell's window (6x6 px over eight threads; i = 4 exists for four of them only).
+ivec2 Pixel(uint part, uint i) { const uint n = min(part + 8 * i, 35u); return ivec2(n % 6, n / 6); }
+int Index(ivec2 px, uint part, uint i) { const ivec2 q = px + Pixel(part, i); return (q.y + 1) * SRCW + q.x + 1; }
+
+void Argmin(uint cell, bool weighted)
+{
+    const uint p = ParentOf(cell), bit = BitOf(cell);
+    float bestCost = 1e30;
+    vec3 best = vec3(0.0);
+    for (uint k = 0; k < sCount[p]; ++k) {
+        if ((sUse[p * 9 + k] >> bit & 1u) == 0) continue;
+        vec3 s = vec3(36.0, 0.0, 0.0);
+        if (weighted) {
+            const uint b = cell * W + 3 * k;
+            s = vec3(sSum[b], sSum[b + 1], sSum[b + 2]);
+        } else {
+            const uint b = cell * W + 2 * k;
+            s.yz = vec2(sSum[b], sSum[b + 1]);
+        }
+        const float ssd = Ssd(s * vec3(1.0, 16.0, 256.0), sCellInfo[cell].x);
+        const float c = sqrt(ssd) + gP0.x * dot(abs(sV[p * 9 + k] - sV[p * 9]), vec2(1.0));
+        if (c < bestCost) {
+            bestCost = c;
+            best = vec3(sV[p * 9 + k], ssd);
+        }
+    }
+    sBest[cell] = best;
+}
+
+void main()
+{
+    const uint dir = gl_WorkGroupID.z, id = gl_LocalInvocationIndex;
+    const ivec2 group = ivec2(gl_WorkGroupID.xy), o = group * 16 - 1;
+    const vec2 inv = 1.0 / vec2(gSrcSize);
+
+    // Source window (a gather at a pixel corner is exactly those four pixels), candidates, padding rows.
+    if (id < 100) {
+        const ivec2 q = 2 * ivec2(id % 10, id / 10);
+        const vec2 uv = vec2(o + q) * inv;
+        const vec4 g = (dir == 0 ? textureGather(gLumPrev, uv) : textureGather(gLumCurr, uv)) * 0.0625;
+        const int e = q.y * SRCW + q.x;
+        sLum[e] = float16_t(g.w);
+        sLum[e + 1] = float16_t(g.z);
+        sLum[e + SRCW] = float16_t(g.x);
+        sLum[e + SRCW + 1] = float16_t(g.y);
+        vec4 w = vec4(1.0);
+        if (gU1.x != 0) {
+            const vec2 at = vec2(o + q) - 0.5;
+            w -= vec4(Hud(at), Hud(at + vec2(1, 0)), Hud(at + vec2(0, 1)), Hud(at + vec2(1, 1)));
+        }
+        sWt[e] = float16_t(w.x);
+        sWt[e + 1] = float16_t(w.y);
+        sWt[e + SRCW] = float16_t(w.z);
+        sWt[e + SRCW + 1] = float16_t(w.w);
+    }
+    // (A thread per fetch: nine dependent fetches in one thread were 0.4 ms slower on an RTX A400.)
+    const uint par = id / 9, kc = id - par * 9;
+    if (par < PARENTS) {
+        const ivec2 block = group * (TIER == 2 ? 1 : 2) + ivec2(par & 1, par >> 1);
+        sRaw[id] = texelFetch(gField, ivec3(clamp(block + Offset(kc), ivec2(0), gFieldSize - 1), int(dir)), 0).xy * float(TIER);
+    }
+    for (uint i = id; i < (ROWS - SLABS) * W; i += NT) sSlab[SLABS * W + i] = float16_t(0.0);
+    if (id == 0) sWeighted = 0;
+    if (id < PARENTS) sFirst[id] = 0;
+    if (id < 9 * PARENTS) sUse[id] = 0;
+    barrier();
+    // Equal candidates become one (an equal later one could never win), in their order.
+    if (par < PARENTS) {
+        const vec2 v = sRaw[id];
+        uint m = kc;
+        [[unroll]] for (uint j = 8; j-- > 0;) m = j < kc && sRaw[par * 9 + j] == v ? j : m;
+        if (m == kc) atomicOr(sFirst[par], 1u << kc);
+        sSame[id] = m;
+    }
+    barrier();
+    if (par < PARENTS) {
+        const uint first = sFirst[par];
+        const uint n = bitCount(first & ((1u << sSame[id]) - 1u));
+        if (sSame[id] == kc) sV[par * 9 + n] = sRaw[id];
+        atomicOr(sUse[par * 9 + n], Users(kc));
+        if (kc == 0) sCount[par] = bitCount(first);
+    }
+    barrier();
+
+    // Plain slab sums; per cell the source statistics and whether its sums are weighted (see fg_refine_cs).
+    uint count = sCount[0];
+    [[unroll]] for (uint p = 1; p < PARENTS; ++p) count = max(count, sCount[p]);
+    Slabs(dir, o, id, count, false);
+    if (id < 16) {
+        const ivec2 c = CellPx(id);
+        float m = 0.0, m2 = 0.0, w = 0.0;
+        for (int i = 0; i < 36; ++i) {
+            const int e = (c.y + i / 6 + 1) * SRCW + c.x + i % 6 + 1;
+            const float s = float(sLum[e]);
+            m += s;
+            m2 += s * s;
+            w += float(sWt[e]);
+        }
+        bool weighted = gU1.x != 0;
+        if (gU1.y != 0 && weighted && w > 36.0 - 0.01) {
+            // Source window without mask and nothing at the corners of the displaced window: no weights.
+            const vec2 c0 = vec2(o + c) + sV[ParentOf(id) * 9], c1 = c0 + 6.0;
+            weighted = Hud(c0) + Hud(vec2(c1.x, c0.y)) + Hud(vec2(c0.x, c1.y)) + Hud(c1) > 0.0;
+        }
+        if (w < 9.0) {
+            w = 36.0;
+            weighted = false;
+        }
+        sCellInfo[id] = vec2(w, 16.0 * sqrt(max(m2 / 36.0 - (m / 36.0) * (m / 36.0), 0.0)));
+        if (weighted) atomicOr(sWeighted, 1u << id);
+    }
+    barrier();
+    Multiply(2 * count);
+    barrier();
+    if (id < 16 && (sWeighted >> id & 1u) == 0) Argmin(id, false);
+    barrier();
+    if (sWeighted != 0) {
+        Slabs(dir, o, id, count, true);
+        barrier();
+        Multiply(3 * count);
+        barrier();
+        if (id < 16 && (sWeighted >> id & 1u) != 0) Argmin(id, true);
+        barrier();
+    }
+
+    // Lucas-Kanade steps: zero-mean normal equations with the source gradients, one step kept only if it lowers the cost.
+    const uint cell = id & 15, part = id >> 4;
+    const bool mine = (sWeighted >> cell & 1u) != 0;
+    const ivec2 px = CellPx(cell);
+    for (uint step = 0; step < gU0.y; ++step) {
+        vec3 a = vec3(0.0), b = vec3(0.0), c = vec3(0.0);
+        {
+            const vec2 at = vec2(o + px) + 0.5 + sBest[cell].xy;
+            float r[5], w[5];
+            [[unroll]] for (uint i = 0; i < 5; ++i) r[i] = Ref(dir, at + vec2(Pixel(part, i)));
+            [[unroll]] for (uint i = 0; i < 5; ++i) w[i] = part + 8 * i < 36 ? 1.0 : 0.0;
+            if (mine) {
+                [[unroll]] for (uint i = 0; i < 5; ++i) w[i] *= float(sWt[Index(px, part, i)]) * (1.0 - Hud(at + vec2(Pixel(part, i))));
+            }
+            [[unroll]] for (uint i = 0; i < 5; ++i) {
+                const int e = Index(px, part, i);
+                const float d = float(sLum[e]) * 16.0 - r[i];
+                const vec2 g = 8.0 * vec2(float(sLum[e + 1]) - float(sLum[e - 1]), float(sLum[e + SRCW]) - float(sLum[e - SRCW]));
+                a += w[i] * vec3(g.x * g.x, g.x * g.y, g.y * g.y);
+                b += w[i] * vec3(g, 1.0);
+                c += w[i] * d * vec3(g, 1.0);
+            }
+        }
+        [[unroll]] for (int j = 0; j < 3; ++j) {
+            sPart[id * LK + j] = a[j];
+            sPart[id * LK + 3 + j] = b[j];
+            sPart[id * LK + 6 + j] = c[j];
+        }
+        barrier();
+        if (id < 16) {
+            a = b = c = vec3(0.0);
+            for (uint n = id; n < NT; n += 16) {
+                [[unroll]] for (int j = 0; j < 3; ++j) {
+                    a[j] += sPart[n * LK + j];
+                    b[j] += sPart[n * LK + 3 + j];
+                    c[j] += sPart[n * LK + 6 + j];
+                }
+            }
+            b.xy /= max(b.z, 1e-3);
+            a += vec3(2.56, 0.0, 2.56) - b.z * vec3(b.x * b.x, b.x * b.y, b.y * b.y);
+            c.xy -= b.xy * c.z;
+            const float det = max(a.x * a.z - a.y * a.y, 1e-4);
+            sNew[id] = sBest[id].xy + clamp(vec2(a.z * c.x - a.y * c.y, a.x * c.y - a.y * c.x) / det, vec2(-1.0), vec2(1.0));
+        }
+        barrier();
+        a = vec3(0.0);
+        {
+            const vec2 at = vec2(o + px) + 0.5 + sNew[cell];
+            float r[5], w[5];
+            [[unroll]] for (uint i = 0; i < 5; ++i) r[i] = Ref(dir, at + vec2(Pixel(part, i)));
+            [[unroll]] for (uint i = 0; i < 5; ++i) w[i] = part + 8 * i < 36 ? 1.0 : 0.0;
+            if (mine) {
+                [[unroll]] for (uint i = 0; i < 5; ++i) w[i] *= float(sWt[Index(px, part, i)]) * (1.0 - Hud(at + vec2(Pixel(part, i))));
+            }
+            [[unroll]] for (uint i = 0; i < 5; ++i) {
+                const float d = float(sLum[Index(px, part, i)]) * 16.0 - r[i];
+                a += w[i] * vec3(1.0, d, d * d);
+            }
+        }
+        [[unroll]] for (int j = 0; j < 3; ++j) sPart[id * LK + j] = a[j];
+        barrier();
+        if (id < 16) {
+            a = vec3(0.0);
+            for (uint n = id; n < NT; n += 16) a += vec3(sPart[n * LK], sPart[n * LK + 1], sPart[n * LK + 2]);
+            const float cost = Ssd(a, sCellInfo[id].x);
+            if (cost <= sBest[id].z) sBest[id] = vec3(sNew[id], cost);
+        }
+        barrier();
+    }
+
+    if (id < 16) {
+        const ivec2 c = group * 4 + ivec2(id & 3, id >> 2);
+        if (all(lessThan(c, gDstSize))) imageStore(gOut, ivec3(c, dir), vec4(sBest[id].xy, sqrt(sBest[id].z), sCellInfo[id].y));
+    }
+}

@@ -28,6 +28,8 @@ add_executable(MoonSR WIN32
     ui/dialog.cpp
     ui/dialog.h
     ui/order_list.cpp
+    ui/result_table.cpp
+    ui/result_table.h
     ui/popup.h
     ui/view.cpp
     ui/view.h

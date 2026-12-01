@@ -219,6 +219,8 @@ int wmain(int argc, wchar_t** argv) {
     int orderSwitchAt = 0;
     int vsyncSwitchAt = 0;
     float flowScale = 0.5f;
+    bool fgHardware = false;
+    int fgHardwareSwitchAt = 0;
     std::wstring fgQuality = L"performance";
     int recordFrames = 0;
     std::wstring recordDir, neuralModel, gpuNr, gpuFg, gpuUp, gpuAa, gpuRelief, orderText;
@@ -267,6 +269,8 @@ int wmain(int argc, wchar_t** argv) {
             recordDir = next();
         }
         else if (a == L"--fgquality") fgQuality = Lower(next());
+        else if (a == L"--fg-hardware") fgHardware = true;
+        else if (a == L"--fg-hardware-switch-at") fgHardwareSwitchAt = _wtoi(next().c_str()); // toggles it every N s
         else if (a == L"--flowscale") flowScale = static_cast<float>(_wtof(next().c_str()));
         else if (a == L"--relief") reliefMode = Lower(next());
         else if (a == L"--relief-strength") reliefStrength = static_cast<float>(_wtof(next().c_str()));
@@ -384,6 +388,7 @@ int wmain(int argc, wchar_t** argv) {
         cfg.neuralSettings.resolutionPercent = 100;
     }
     cfg.frameGen.settings.flowScale = flowScale;
+    cfg.frameGen.settings.hardwareAcceleration = fgHardware;
     cfg.frameGen.settings.quality = fgQuality == L"performance" ? FrameGenQuality::Performance
                                     : fgQuality == L"quality"   ? FrameGenQuality::Quality
                                                                 : FrameGenQuality::Balanced;
@@ -511,6 +516,14 @@ int wmain(int argc, wchar_t** argv) {
                 std::vector<PipelineStage>{PipelineStage::NeuralRendering, PipelineStage::Upscaling, PipelineStage::FrameGeneration};
             engine.SetPipelineOrder(cfg.order);
             wprintf(L"     changed load order\n");
+        }
+        if (fgHardware || fgHardwareSwitchAt) {
+            const wchar_t* names[] = {L"none", L"tensor core", L"matrix core", L"XMX core"};
+            wprintf(L"     hardware acceleration: %s\n", names[static_cast<int>(s.frameGenAcceleration)]);
+        }
+        if (fgHardwareSwitchAt > 0 && tick > 0 && tick % fgHardwareSwitchAt == 0) {
+            cfg.frameGen.settings.hardwareAcceleration = !cfg.frameGen.settings.hardwareAcceleration;
+            engine.SetFrameGen(cfg.frameGen);
         }
         if (tick == vsyncSwitchAt) {
             cfg.vsync = !cfg.vsync;

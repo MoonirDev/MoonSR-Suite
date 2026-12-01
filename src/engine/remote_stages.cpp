@@ -26,9 +26,10 @@ namespace moonsr {
 namespace {
 using Microsoft::WRL::ComPtr;
 
-class RemoteFrameGenerator final : public FrameGenerator {
+// The default: everything on the remote GPU, every generated frame crosses back.
+class RemoteFrameGeneratorFull final : public FrameGenerator {
 public:
-    RemoteFrameGenerator(GpuDevice& main, GpuDevice& remote) : main_(main), remote_(remote) {}
+    RemoteFrameGeneratorFull(GpuDevice& main, GpuDevice& remote) : main_(main), remote_(remote) {}
 
     bool Init(std::wstring& error) {
         inner_ = FrameGenerator::Create(remote_, error);
@@ -42,9 +43,14 @@ public:
         return true;
     }
 
-    void SetSettings(const FrameGenSettings& settings) override { inner_->SetSettings(settings); }
+    void SetSettings(const FrameGenSettings& settings) override {
+        FrameGenSettings s = settings;
+        s.fastSearch = true;
+        inner_->SetSettings(s);
+    }
 
     bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override {
+        pushed_ = false;
         if (!src || srcRect.Empty()) return false;
         const Size size{static_cast<uint32_t>(srcRect.Width()), static_cast<uint32_t>(srcRect.Height())};
         D3D11_TEXTURE2D_DESC sd{};
@@ -61,15 +67,18 @@ public:
                             static_cast<UINT>(srcRect.right), static_cast<UINT>(srcRect.bottom), 1};
         main_.Context()->CopySubresourceRegion(local_[newest_].Get(), 0, 0, 0, 0, src, 0, &box);
         count_ = std::min(count_ + 1u, 2u);
+        pushed_ = true;
         return true;
     }
 
     void Reset() override {
         inner_->Reset();
         count_ = 0;
+        pushed_ = false;
     }
 
     FramePairInfo PairInfo() const override { return inner_->PairInfo(); }
+    FrameGenAcceleration Acceleration() const override { return pushed_ ? inner_->Acceleration() : FrameGenAcceleration::None; }
 
     ID3D11Texture2D* RealFrame(uint32_t index) const override {
         if (index >= count_) return nullptr;
@@ -158,6 +167,139 @@ private:
     ComPtr<ID3D11Texture2D> gen_;
     ComPtr<ID3D11RenderTargetView> genRtv_;
     Size genSize_;
+    bool pushed_ = false; // the newest PushFrame succeeded
+    bool failureLogged_ = false;
+};
+
+// Analysis on the remote GPU, interpolation on the main GPU: only the motion (MotionPacket) crosses back, once per pair,
+// instead of every generated frame. Shorter chain (about 8 instead of 11 ms per pair on an RTX A400 at 1080p, 70% flow)
+// and further generated frames of a pair need no transfer; the main GPU draws them.
+class RemoteFrameGenerator final : public FrameGenerator {
+public:
+    RemoteFrameGenerator(GpuDevice& main, GpuDevice& remote) : main_(main), remote_(remote) {}
+
+    bool Init(std::wstring& error) {
+        inner_ = FrameGenerator::Create(remote_, error);
+        if (!inner_) return false;
+        draw_ = FrameGenerator::Create(main_, error);
+        if (!draw_) return false;
+        up_ = CrossAdapterLink::Create(main_, remote_, error);
+        if (!up_) return false;
+        field_ = CrossAdapterLink::Create(remote_, main_, error);
+        if (!field_) return false;
+        mask_ = CrossAdapterLink::Create(remote_, main_, error);
+        if (!mask_) return false;
+        MSR_LOG_INFO(L"Frame generation: motion analysis on '{}', interpolation on '{}'; data crosses by {}",
+                     remote_.Info().name, main_.Info().name, up_->Method());
+        return true;
+    }
+
+    void SetSettings(const FrameGenSettings& settings) override {
+        FrameGenSettings s = settings;
+        s.fastSearch = true;
+        inner_->SetSettings(s);
+        draw_->SetSettings(s);
+    }
+
+    bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override {
+        imported_ = failed_ = pushed_ = false;
+        if (!src || srcRect.Empty()) return false;
+        D3D11_TEXTURE2D_DESC sd{};
+        src->GetDesc(&sd);
+        if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return Fail(L"frame generation input is not BGRA8");
+        std::wstring error;
+        ID3D11Texture2D* remoteFrame = up_->Transfer(src, srcRect, error);
+        if (!remoteFrame) return Fail(error);
+        // Both sides take every frame: a half-pushed pair would interpolate with the motion of other frames.
+        const bool analysed = inner_->PushFrame(remoteFrame, RectI{0, 0, srcRect.Width(), srcRect.Height()}, qpc);
+        if (!draw_->PushFrameOnly(src, srcRect, qpc)) {
+            Reset();
+            return false;
+        }
+        if (!analysed) {
+            failed_ = true;
+            return false;
+        }
+        // A hand-off that keeps failing: report it as push failures, the engine then turns frame generation off.
+        if (importFailures_ >= kMaxImportFailures) return Fail(L"the motion hand-off keeps failing");
+        remote_.Context()->Flush(); // start the analysis now; the next commands for this GPU may come much later
+        pushed_ = true;
+        return true;
+    }
+
+    void Reset() override {
+        inner_->Reset();
+        draw_->Reset();
+        imported_ = pushed_ = false;
+    }
+
+    FramePairInfo PairInfo() const override { return inner_->PairInfo(); }
+    FrameGenAcceleration Acceleration() const override { return pushed_ ? inner_->Acceleration() : FrameGenAcceleration::None; }
+    ID3D11Texture2D* RealFrame(uint32_t index) const override { return draw_->RealFrame(index); }
+    Size FrameSize() const override { return draw_->FrameSize(); }
+
+    bool Interpolate(float t, ID3D11RenderTargetView* dst, ID3D11ShaderResourceView** selection) override {
+        if (selection) *selection = nullptr; // as before: a remote generator shares no selection
+        if (!dst || failed_) return false;
+        if (!imported_) {
+            MotionPacket packet;
+            if (!inner_->ExportMotion(packet)) {
+                if (inner_->PairInfo().valid) { // not merely "no pair yet"
+                    ++importFailures_;
+                    failed_ = true;
+                }
+                return false;
+            }
+            if (!Import(packet)) {
+                ++importFailures_;
+                failed_ = true; // one attempt per pair
+                return false;
+            }
+            importFailures_ = 0;
+        }
+        return draw_->Interpolate(t, dst);
+    }
+
+    MotionFieldView MotionField() const override { return {}; } // not shared across GPUs (see header)
+
+    void SetDebugView(FrameGenDebugView view) override { draw_->SetDebugView(view); }
+
+private:
+    static constexpr uint32_t kMaxImportFailures = 3;
+
+    bool Import(const MotionPacket& remote) {
+        MotionPacket local;
+        std::wstring error;
+        const auto whole = [](ID3D11Texture2D* t) {
+            D3D11_TEXTURE2D_DESC d;
+            t->GetDesc(&d);
+            return RectI{0, 0, static_cast<int32_t>(d.Width), static_cast<int32_t>(d.Height)};
+        };
+        local.field = field_->Transfer(remote.field, whole(remote.field), error);
+        if (!local.field) return Fail(error);
+        if (remote.mask) {
+            local.mask = mask_->Transfer(remote.mask, whole(remote.mask), error);
+            if (!local.mask) return Fail(error);
+        }
+        if (!draw_->ImportMotion(local)) return Fail(L"the motion of the analysed pair does not fit the interpolating side");
+        imported_ = true;
+        return true;
+    }
+
+    bool Fail(const std::wstring& what) {
+        if (!failureLogged_) {
+            failureLogged_ = true;
+            MSR_LOG_ERROR(L"Frame generation on '{}': {}", remote_.Info().name, what);
+        }
+        return false;
+    }
+
+    GpuDevice& main_;
+    GpuDevice& remote_;
+    std::unique_ptr<FrameGenerator> inner_, draw_; // analysis (remote), interpolation and real frames (main)
+    std::unique_ptr<CrossAdapterLink> up_, field_, mask_;
+    bool imported_ = false, failed_ = false, pushed_ = false;
+    uint32_t importFailures_ = 0;
     bool failureLogged_ = false;
 };
 
@@ -930,10 +1072,24 @@ private:
 };
 } // namespace
 
-std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuDevice& remote, std::wstring& error) {
-    auto g = std::make_unique<RemoteFrameGenerator>(main, remote);
-    if (!g->Init(error)) return nullptr;
-    return g;
+std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuDevice& remote, bool drawOnMain,
+                                                           std::wstring& error, bool* drawsOnMain) {
+    if (drawsOnMain) *drawsOnMain = false;
+    if (drawOnMain) {
+        auto split = std::make_unique<RemoteFrameGenerator>(main, remote);
+        if (split->Init(error)) {
+            MSR_LOG_INFO(L"Frame generation: interpolated frames are drawn on '{}'", main.Info().name);
+            if (drawsOnMain) *drawsOnMain = true;
+            return split;
+        }
+        MSR_LOG_WARN(L"Frame generation cannot draw on '{}' ({}); drawing on '{}' instead", main.Info().name, error,
+                     remote.Info().name);
+        error.clear();
+    }
+    auto full = std::make_unique<RemoteFrameGeneratorFull>(main, remote);
+    if (!full->Init(error)) return nullptr;
+    MSR_LOG_INFO(L"Frame generation: interpolated frames are drawn on '{}'", remote.Info().name);
+    return full;
 }
 
 std::unique_ptr<NeuralBridge> CreateRemoteNeuralBridge(GpuDevice& main, GpuDevice& remote,

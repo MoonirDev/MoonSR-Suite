@@ -1,7 +1,7 @@
 # MoonSR themes
 
-MoonSR ships four themes: **Windows 11 Light**, **Windows 11 Dark** (the default), **Retro** (a green console look) and
-**Retro Amber** (the same console look on an amber monitor). Choose one under **Settings > Themes** (the theme cards scroll in
+MoonSR ships four themes: **Windows 11 Light**, **Windows 11 Dark** (the default), **Terminal** (a green console look) and
+**Amber Terminal** (the same console look on an amber monitor). Choose one under **Settings > Themes** (the theme cards scroll in
 their own region: mouse wheel, scrollbar, or the arrow keys while the list has focus); the change applies immediately and is
 stored in `settings.ini` as `[App] Theme = light | dark | retro | retro-amber | <imported theme key>`. If the selected imported theme file is missing or invalid at
 start-up, MoonSR falls back to Windows 11 Dark.
@@ -60,8 +60,8 @@ and animation. This switch overrides the Windows **Animation effects** and **Tra
 | Theme | With visual effects on |
 |---|---|
 | Windows 11 Dark / Light | Mica window backdrop (Windows 11 22H2 or newer; otherwise the solid background), smooth hover and press fades, eased toggle and slider thumbs, page switch fade and slide, smooth scrolling of the theme cards. Dark: a soft glow behind the logo. |
-| Retro / Retro Amber | Blinking block cursors (page title, number-box caret, `C:\MoonSR>` status line, logo wordmark, Home banner), phosphor glow round accent text and blocks, a short afterglow when hover and selection highlights move, faint scanlines, a slightly translucent (Acrylic) background. |
-| Custom themes | The effects of the base theme (console-style themes: those of Retro). `glow = off` and `scanlines = off` remove those effects. A theme with its own `background` colour is always drawn solid. |
+| Terminal / Amber Terminal | Blinking block cursors (page title, number-box caret, `C:\MoonSR>` status line, logo wordmark, Home banner), phosphor glow round accent text and blocks, a short afterglow when hover and selection highlights move, faint scanlines, a slightly translucent (Acrylic) background. |
+| Custom themes | The effects of the base theme (console-style themes: those of Terminal). `glow = off` and `scanlines = off` remove those effects. A theme with its own `background` colour is always drawn solid. |
 
 With effects off everything is drawn in its final state: no backdrop transparency, glow, scanlines, afterglow or transitions,
 and cursors are steady. Effects never redraw the window continuously: one short animation timer runs only while something

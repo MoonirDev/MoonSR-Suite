@@ -142,6 +142,7 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.sharpness = p->Make<Slider>();
         u.sharpness->Setup(0, 100, 1, L"%");
         u.cursor = p->Make<ToggleSwitch>();
+        u.confine = p->Make<ToggleSwitch>();
         u.fit->AddItem(L"Fit", 0);
         u.fit->AddItem(L"Stretch", 1);
         u.fit->AddItem(L"Integer", 2);
@@ -172,6 +173,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Card& d = p->AddCard();
         p->AddRow(d, kIconCursor, L"Show cursor in scaled image", L"Draws the mouse cursor over the scaled game",
                   {{u.cursor, kToggleW}});
+        p->AddRow(d, kIconShield, L"Keep cursor in the game window",
+                  L"While the game is in front; Alt+Tab or Ctrl+Alt+S frees it", {{u.confine, kToggleW}});
     }
 
     // ---------------------------------------------------------------- Frame generation
@@ -193,6 +196,10 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.fgFlow = p->Make<Slider>();
         u.fgFlow->Setup(25, 100, 5, L"%");
         u.fgHud = p->Make<ToggleSwitch>();
+        u.fgHardware = p->Make<ToggleSwitch>();
+        u.fgHardwareBar = p->Make<ui::InfoBar>();
+        u.fgHardwareBar->visible = false;
+        p->AddInfo(u.fgHardwareBar);
         ui::InfoBar* note = p->Make<ui::InfoBar>();
         note->Set(ui::InfoBar::Severity::Info,
                   L"Generated frames make motion look smoother. They add latency and do not make the game more responsive.");
@@ -209,6 +216,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddRow(c, kIconFlow, L"Flow scale", L"Resolution of the motion analysis", {{u.fgFlow, 300.0f}});
         p->AddRow(c, kIconShield, L"Protect HUD and static overlays", L"Keeps fixed on-screen elements from warping",
                   {{u.fgHud, kToggleW}});
+        p->AddRow(c, kIconFlow, L"Hardware acceleration",
+                  L"Uses tensor, matrix or XMX cores if present", {{u.fgHardware, kToggleW}});
         p->AddInfo(u.fgTargetHelp);
         p->AddInfo(note);
         p->AddSection(L"Presentation");
@@ -590,40 +599,122 @@ void BuildPages(ui::View& view, AppUi& u) {
                         L"developer checkout; the rest of MoonSR is unaffected.");
         u.benchDev->visible = false;
 
-        p->AddSection(L"Run");
+        u.costGpu = p->Make<ComboBox>();
+        u.costFrom = p->Make<ComboBox>();
+        u.costTo = p->Make<ComboBox>();
+        u.costFps = p->Make<ComboBox>();
+        u.costGroup = p->Make<ComboBox>();
+        u.costFlow = p->Make<Slider>();
+        u.costFlow->Setup(25, 100, 5, L"%");
+        u.costFlow->SetValue(50);
+        u.costPasses = p->Make<Slider>();
+        u.costPasses->Setup(1, 20, 1, L"");
+        u.costPasses->SetValue(3);
+        u.costRun = p->Make<ui::Button>();
+        u.costRun->accent = true;
+        u.costRun->text = L"Run test";
+        u.costRun->height = 40.0f;
+        u.costStop = p->Make<ui::Button>();
+        u.costStop->text = L"Stop";
+        u.costStop->height = 40.0f;
+        u.costProgress = p->Make<ui::ProgressBar>();
+        u.costSummary = p->Make<ui::TextBlock>();
+        u.costTable = p->Make<ui::ResultTable>();
+        u.costCopy = p->Make<ui::Button>();
+        u.costCopy->text = L"Copy";
+        u.costSave = p->Make<ui::Button>();
+        u.costSave->text = L"Save";
+        u.costFolder = p->Make<ui::Button>();
+        u.costFolder->text = L"Open folder";
+        u.costProgress->visible = u.costSummary->visible = u.costTable->visible = false;
+
+        p->AddSection(L"Performance");
+        ui::Card& setup = p->AddCard();
+        p->AddRow(setup, kIconMonitor, L"GPU", L"The GPU to test", {{u.costGpu, 300.0f}});
+        p->AddRow(setup, kIconWindow, L"From", L"Resolution of the game", {{u.costFrom, 190.0f}});
+        p->AddRow(setup, kIconFit, L"To", L"Resolution of the scaled image", {{u.costTo, 190.0f}});
+        p->AddRow(setup, kIconCounter, L"Target frame rate", L"The share of the GPU is shown for this many displayed frames per second",
+                  {{u.costFps, 190.0f}});
+        p->AddRow(setup, kIconBenchmark, L"What to test", L"Everything takes about 15 seconds, more with neural rendering",
+                  {{u.costGroup, 190.0f}});
+        p->AddRow(setup, kIconFlow, L"Flow scale", L"Resolution of the motion analysis", {{u.costFlow, 240.0f}});
+        p->AddRow(setup, kIconRepeat, L"Neural rendering passes", L"How many passes to measure. AMD runs up to 3, Intel runs 1.",
+                  {{u.costPasses, 240.0f}});
+        ui::Card& go = p->AddCard();
+        u.costRunRow = &p->AddRow(go, kIconPlay, L"Performance test", L"Ready", {{u.costStop, 72.0f}, {u.costRun, 124.0f}});
+        u.costRunRow->hero = true;
+        u.costRunRow->gate = nullptr;
+        p->AddFree(u.costProgress, -1.0f, -1.0f);
+        u.costResults = p->AddSection(L"Results");
+        *u.costResults = false;
+        p->AddFree(u.costSummary, -1.0f, -1.0f);
+        p->AddFree(u.costTable, -1.0f, -1.0f);
+        ui::Card& done = p->AddCard();
+        u.costCopyRow = &p->AddRow(done, kIconDocument, L"Copy the results", L"As text, to paste anywhere", {{u.costCopy, 88.0f}});
+        u.costActions = &p->AddRow(done, kIconFolder, L"Save the results", L"As a CSV file for a spreadsheet",
+                                   {{u.costFolder, 110.0f}, {u.costSave, 88.0f}});
+        for (ui::Row* r : {u.costCopyRow, u.costActions}) {
+            r->gate = nullptr;
+            r->visible = false;
+        }
+        for (ui::Button* b : {u.costCopy, u.costSave, u.costFolder}) b->visible = false;
+        ui::InfoBar* about = p->Make<ui::InfoBar>();
+        about->Set(ui::InfoBar::Severity::Info,
+                   L"The share is the part of this GPU's time a feature needs at the target frame rate when its clock is up. An idle GPU "
+                   L"is warmed up first. Games use the GPU too: close them while testing, and expect less room while one runs.");
+        p->AddInfo(about);
+
+        ui::Card& advanced = p->AddCard();
+        u.benchToggle = p->Make<ui::Button>();
+        u.benchToggle->text = L"Show";
+        u.benchToggleRow = &p->AddRow(advanced, kIconCompare, L"Image quality tools (advanced)",
+                                      L"Scores and reports for captured frame sets, for developers", {{u.benchToggle, 88.0f}});
+        u.benchToggleRow->visible = false;
+        u.benchToggle->visible = false;
+
+        u.benchSections[0] = p->AddSection(L"Run");
         ui::Card& run = p->AddCard();
-        p->AddRow(run, kIconBenchmark, L"Capture set",
-                  L"An existing native/input/<method> frame set from SR_Compare or MoonSR capture.",
-                  {{u.benchSet, 500.0f}, {u.benchRefresh, 100.0f}});
-        p->AddRow(run, kIconPlay, L"Quick and full benchmark",
-                  L"Quick scores PSNR/SSIM/flicker. Full adds FLIP, MS-SSIM, LPIPS, heatmaps and worst-frame reports.",
-                  {{u.benchQuick, 190.0f}, {u.benchFull, 190.0f}});
-        p->AddRow(run, kIconCompare, L"Compare upscalers",
-                  L"Loads the matching saved comparison CSV, including FLIP, MS-SSIM and LPIPS when present.",
-                  {{u.benchCompare, 190.0f}, {u.benchOpen, 190.0f}});
+        auto row = [&](ui::Card& card, wchar_t icon, const wchar_t* title, const wchar_t* desc,
+                       std::vector<std::pair<ui::Control*, float>> ctrls) {
+            for (const auto& c : ctrls) u.benchControls.push_back(c.first);
+            u.benchRows.push_back(&p->AddRow(card, icon, title, desc, std::move(ctrls)));
+        };
+        row(run, kIconBenchmark, L"Capture set", L"An existing native/input/<method> frame set from SR_Compare or MoonSR capture.",
+            {{u.benchSet, 300.0f}, {u.benchRefresh, 100.0f}});
+        row(run, kIconPlay, L"Quick benchmark", L"Scores PSNR, SSIM and flicker.", {{u.benchQuick, 160.0f}});
+        row(run, kIconPlay, L"Full benchmark", L"Adds FLIP, MS-SSIM, LPIPS, heatmaps and worst-frame reports.", {{u.benchFull, 160.0f}});
+        row(run, kIconCompare, L"Compare upscalers",
+            L"Loads the matching saved comparison CSV, including FLIP, MS-SSIM and LPIPS when present.",
+            {{u.benchCompare, 160.0f}});
+        row(run, kIconFolder, L"Results folder", L"Where the result files are saved", {{u.benchOpen, 180.0f}});
         p->AddInfo(u.benchStatus);
         p->AddInfo(u.benchDev);
 
-        p->AddSection(L"Comparison");
+        u.benchSections[1] = p->AddSection(L"Comparison");
         std::vector<std::wstring> variantLabels;
         for (int i = 0; i < 12; ++i) variantLabels.push_back(L"Variant " + std::to_wstring(i + 1));
         u.benchVariants = p->AddDetails(std::move(variantLabels));
-        for (size_t i = 0; i < u.benchVariants->labels.size(); ++i) u.benchVariants->hidden[i] = 1;
         u.benchSummary = p->AddDetails({L"Capture set", L"Result", L"Variants", L"Best PSNR",
                                         L"MoonSR PSNR", L"MoonSR SSIM", L"MoonSR FLIP", L"MoonSR LPIPS"});
+        for (ui::Details* d : {u.benchVariants, u.benchSummary})
+            for (char& h : d->hidden) h = 1;
 
-        p->AddSection(L"History and export");
+        u.benchSections[2] = p->AddSection(L"History and export");
         ui::Card& history = p->AddCard();
-        p->AddRow(history, kIconFolder, L"Saved result",
-                  L"Comparison CSVs already in benchmarks/output/results, newest first.",
-                  {{u.benchHistory, 620.0f}});
-        p->AddRow(history, kIconDocument, L"Artifact report",
-                  L"Per-frame FLIP/LPIPS heatmaps, worst frames and worst regions from the full run.",
-                  {{u.benchOpenReport, 190.0f}, {u.benchExport, 190.0f}});
-        p->AddRow(history, kIconDocument, L"Worst artifact",
-                  L"Open a worst-frame heatmap or worst-region crop, or the full output frame behind it.",
-                  {{u.benchArtifact, 400.0f}, {u.benchOpenArtifact, 140.0f}, {u.benchOpenFrame, 160.0f}});
+        row(history, kIconFolder, L"Saved result", L"Comparison CSVs already in benchmarks/output/results, newest first.",
+            {{u.benchHistory, 400.0f}});
+        row(history, kIconDocument, L"Analysis report",
+            L"Per-frame FLIP/LPIPS heatmaps, worst frames and worst regions from the full run.", {{u.benchOpenReport, 190.0f}});
+        row(history, kIconDocument, L"HTML report", L"The loaded result as a web page", {{u.benchExport, 190.0f}});
+        row(history, kIconDocument, L"Worst artifact", L"A worst-frame heatmap or worst-region crop", {{u.benchArtifact, 260.0f}});
+        row(history, kIconOpenLocal, L"Open the worst artifact", L"The image, or the full output frame behind it",
+            {{u.benchOpenArtifact, 124.0f}, {u.benchOpenFrame, 138.0f}});
         p->AddInfo(u.benchArtifactInfo);
+        // Collapsed until asked for; the info bars are shown by MainWindow only while it is open.
+        for (bool* section : u.benchSections) *section = false;
+        for (ui::Row* r : u.benchRows) r->visible = false;
+        for (ui::Control* c : u.benchControls) c->visible = false;
+        u.benchStatus->visible = false;
     }
 
     // ---------------------------------------------------------------- Settings (formerly Diagnostics)

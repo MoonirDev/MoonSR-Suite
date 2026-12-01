@@ -18,6 +18,7 @@ struct Row {
     wchar_t icon = 0;
     std::wstring title;
     std::wstring desc;
+    float descH = 0.0f;   // laid out height of the subtext (it wraps)
     // Controls in visual left-to-right order, with their widths (0 = preferred width). Right aligned in the row.
     std::vector<std::pair<Control*, float>> ctrls;
     Control* gate = nullptr;  // row text is dimmed while this control is disabled (default: the first control)
@@ -58,7 +59,8 @@ public:
     }
 
     // Building (in visual order).
-    void AddSection(const std::wstring& text);
+    // Returns the visibility of the title (the items under it have their own); the pointer stays valid with the page.
+    bool* AddSection(const std::wstring& text);
     Card& AddCard();
     Row& AddRow(Card& card, wchar_t icon, const std::wstring& title, const std::wstring& desc,
                 std::vector<std::pair<Control*, float>> ctrls);
@@ -85,6 +87,7 @@ private:
     struct Item {
         enum class Kind { Section, Card, Info, Tiles, Details, Free } kind = Kind::Section;
         std::wstring text;
+        bool sectionVisible = true;
         Card card;
         InfoBar* info = nullptr;
         std::vector<Tile*> tiles;

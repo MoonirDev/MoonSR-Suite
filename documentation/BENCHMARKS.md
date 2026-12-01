@@ -3,6 +3,21 @@
 Rules: every number here was produced by a command that was run on the hardware listed, at the commit listed.
 No estimates, no third-party figures presented as ours. "Not measured" is a valid and expected entry.
 
+## 1.3.0 frame generation on a second GPU
+
+RTX 5060 (main) and RTX A400 (frame generation), driver 621.14 (32.0.16.2114), 1920x1080, 2X, synthetic pan, idle machine, no game.
+`moonsr_remote_fg_bench --flow 0.5,0.7,1.0 --realtime [--precise]`, 1.2.3 (6460806, RelWithDebInfo with the benchmark added) and
+the 1.3.0 Release build in turn, three runs each. Sustained generated frames per second (Auto mode uses the precise settings):
+
+| Flow scale | 1.2.3 | 1.3.0 | 1.2.3 precise | 1.3.0 precise |
+|---|---|---|---|---|
+| 50% | 99.6 / 98.9 / 99.1 | 99.3 / 99.0 / 99.4 | 90.0 / 90.1 / 90.4 | 90.1 / 90.1 / 90.1 |
+| 70% | 64.4 / 71.7 / 64.0 | 97.7 / 97.5 / 97.4 | 59.1 / 56.6 / 56.7 | 93.3 / 93.6 / 93.6 |
+| 100% | 44.0 / 42.7 / 44.1 | 60.2 / 65.6 / 65.7 | 43.9 / 42.5 / 42.5 | 59.5 / 60.1 / 59.2 |
+
+Up to 50% the shaders are unchanged. These are throughput without a display: with V-Sync, pacing on the A400 is choppy above about 35% flow (KNOWN_ISSUES). In games the rate also depends on the game's load on both GPUs; not measured for this build.
+Hardware acceleration (off by default) at 70%: 93.1 / 92.5 / 92.6, precise 84.9 / 88.0 / 87.2 (RelWithDebInfo, three runs).
+
 ## 1.1.3 notice persistence
 
 UI/settings change only; no new performance measurements. Existing rendering measurements below remain unchanged.

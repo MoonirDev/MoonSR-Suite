@@ -1,0 +1,2 @@
+add_executable(moonsr_fg_dump main.cpp)
+target_link_libraries(moonsr_fg_dump PRIVATE moonsr_framegen)

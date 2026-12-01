@@ -2,6 +2,10 @@
 add_library(moonsr_engine STATIC
     engine.cpp
     engine.h
+    cost_benchmark.cpp
+    cost_benchmark.h
+    cost_features.cpp
+    cost_features.h
     remote_stages.cpp
     remote_stages.h
 )

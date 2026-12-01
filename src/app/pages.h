@@ -6,6 +6,7 @@
 
 #include "ui/controls.h"
 #include "ui/page.h"
+#include "ui/result_table.h"
 #include "ui/view.h"
 
 namespace moonsr::app {
@@ -30,7 +31,7 @@ struct AppUi {
     ui::ToggleSwitch* upscaling = nullptr;
     ui::ComboBox *scaler = nullptr, *fit = nullptr;
     ui::Slider* sharpness = nullptr;
-    ui::ToggleSwitch *vsync = nullptr, *cursor = nullptr, *counter = nullptr;
+    ui::ToggleSwitch *vsync = nullptr, *cursor = nullptr, *confine = nullptr, *counter = nullptr;
     ui::ToggleSwitch* closeToTray = nullptr;  // Settings page, "Application" section
     ui::ToggleSwitch* visualEffects = nullptr;
     ui::Button* resetNotices = nullptr;
@@ -47,6 +48,8 @@ struct AppUi {
     ui::InfoBar* fgTargetHelp = nullptr; // Auto: help line + display refresh hint
     ui::Row *fgMultiplierRow = nullptr, *fgTargetRow = nullptr;
     ui::Slider* fgFlow = nullptr;
+    ui::ToggleSwitch* fgHardware = nullptr;
+    ui::InfoBar* fgHardwareBar = nullptr; // shown only while matrix hardware really runs
     // Neural rendering
     static constexpr int kModelRows = 8;  // installed models shown (newest first)
     ui::InfoBar *neuralInfo = nullptr, *neuralDev = nullptr, *neuralNote = nullptr, *neuralMsg = nullptr;
@@ -113,6 +116,21 @@ struct AppUi {
     ui::Button *record = nullptr, *openRecordings = nullptr, *openLog = nullptr;
     ui::InfoBar* hotkeyNote = nullptr;
     ui::Row *hotkeyToggleRow = nullptr, *hotkeyRecordRow = nullptr;
+    // Benchmark, Performance: what each feature costs on a GPU (engine/cost_benchmark.h).
+    ui::ComboBox *costGpu = nullptr, *costFrom = nullptr, *costTo = nullptr, *costFps = nullptr, *costGroup = nullptr;
+    ui::Slider *costFlow = nullptr, *costPasses = nullptr;
+    ui::Button *costRun = nullptr, *costStop = nullptr, *costCopy = nullptr, *costSave = nullptr, *costFolder = nullptr;
+    ui::Row *costRunRow = nullptr, *costCopyRow = nullptr, *costActions = nullptr;
+    ui::ProgressBar* costProgress = nullptr;
+    ui::TextBlock* costSummary = nullptr;
+    ui::ResultTable* costTable = nullptr;
+    bool* costResults = nullptr;          // visibility of the "Results" title
+    // Benchmark, advanced part: hidden without tools and capture sets, collapsed until asked for.
+    ui::Button* benchToggle = nullptr;
+    ui::Row* benchToggleRow = nullptr;
+    bool* benchSections[3] = {};
+    std::vector<ui::Row*> benchRows;
+    std::vector<ui::Control*> benchControls;
     // Benchmark: existing capture sets, the shared metric CSVs, history and export.
     ui::InfoBar *benchDev = nullptr, *benchStatus = nullptr;
     ui::ComboBox *benchSet = nullptr, *benchHistory = nullptr;

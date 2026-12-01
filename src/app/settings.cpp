@@ -140,6 +140,7 @@ AppSettings LoadSettings() {
     s.sharpnessPercent = std::clamp(ReadInt(path, L"Scaling", L"Sharpness", 0), 0, 100);
     s.vsync = ReadInt(path, L"Scaling", L"VSync", 0) != 0;
     s.showCursor = ReadInt(path, L"Scaling", L"ShowCursor", 1) != 0;
+    s.confineCursor = ReadInt(path, L"Scaling", L"ConfineCursor", 1) != 0;
     s.closeToTray = ReadInt(path, L"App", L"CloseToTray", 0) != 0;
     s.neuralSetupCollapsed = ReadInt(path, L"Neural", L"SetupCollapsed", 0) != 0;
     s.visualEffects = ReadInt(path, L"App", L"VisualEffects", 1) != 0;
@@ -186,6 +187,17 @@ AppSettings LoadSettings() {
     s.aaProtectText = ReadSignedInt(path, L"AntiAliasing", L"ProtectText", 1) != 0;
     s.aaProtectHud = ReadSignedInt(path, L"AntiAliasing", L"ProtectHud", 1) != 0;
     s.pipelineOrder = ReadString(path, L"Pipeline", L"Order");
+    s.benchGpu.vendorId = static_cast<unsigned>(ReadInt(path, L"Benchmark", L"GpuVendorId", 0));
+    s.benchGpu.deviceId = static_cast<unsigned>(ReadInt(path, L"Benchmark", L"GpuDeviceId", 0));
+    s.benchGpu.name = ReadString(path, L"Benchmark", L"GpuName");
+    s.benchFromWidth = ReadSignedInt(path, L"Benchmark", L"FromWidth", 1280);
+    s.benchFromHeight = ReadSignedInt(path, L"Benchmark", L"FromHeight", 720);
+    s.benchToWidth = ReadSignedInt(path, L"Benchmark", L"ToWidth", 0);
+    s.benchToHeight = ReadSignedInt(path, L"Benchmark", L"ToHeight", 0);
+    s.benchTargetFps = ReadSignedInt(path, L"Benchmark", L"TargetFps", 0);
+    s.benchFlowPercent = std::clamp(((std::clamp(ReadSignedInt(path, L"Benchmark", L"FlowScalePercent", 50), 25, 100) + 2) / 5) * 5, 25, 100);
+    s.benchPasses = std::clamp(ReadSignedInt(path, L"Benchmark", L"NeuralPasses", 3), 1, 20);
+    s.benchGroup = ReadString(path, L"Benchmark", L"Group");
     s.hasWindowPos = ReadInt(path, L"Window", L"HasPosition", 0) != 0;
     s.windowX = ReadSignedInt(path, L"Window", L"X", 0);
     s.windowY = ReadSignedInt(path, L"Window", L"Y", 0);
@@ -201,6 +213,7 @@ AppSettings LoadSettings() {
     const int flow = std::clamp(ReadSignedInt(path, L"FrameGen", L"FlowScalePercent", 50), 25, 100);
     s.frameGenFlowPercent = std::clamp(((flow + 2) / 5) * 5, 25, 100);
     s.frameGenHudProtection = ReadSignedInt(path, L"FrameGen", L"HudProtection", 1) != 0;
+    s.frameGenHardware = ReadSignedInt(path, L"FrameGen", L"HardwareAcceleration", 0) != 0;
     return s;
 }
 
@@ -229,6 +242,7 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"Scaling", L"Sharpness", s.sharpnessPercent);
     ok &= WriteInt(path, L"Scaling", L"VSync", s.vsync ? 1 : 0);
     ok &= WriteInt(path, L"Scaling", L"ShowCursor", s.showCursor ? 1 : 0);
+    ok &= WriteInt(path, L"Scaling", L"ConfineCursor", s.confineCursor ? 1 : 0);
     ok &= WriteInt(path, L"App", L"CloseToTray", s.closeToTray ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"SetupCollapsed", s.neuralSetupCollapsed ? 1 : 0);
     ok &= WriteInt(path, L"App", L"VisualEffects", s.visualEffects ? 1 : 0);
@@ -241,6 +255,7 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"FrameGen", L"LastMultiplier", s.frameGenLastMultiplier);
     ok &= WriteInt(path, L"FrameGen", L"FlowScalePercent", s.frameGenFlowPercent);
     ok &= WriteInt(path, L"FrameGen", L"HudProtection", s.frameGenHudProtection ? 1 : 0);
+    ok &= WriteInt(path, L"FrameGen", L"HardwareAcceleration", s.frameGenHardware ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"Enabled", s.neuralRendering ? 1 : 0);
     ok &= WriteString(path, L"Neural", L"ModelId", s.neuralModelId);
     const auto& nr = s.neuralSettings;
@@ -281,6 +296,17 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"AntiAliasing", L"ProtectText", s.aaProtectText ? 1 : 0);
     ok &= WriteInt(path, L"AntiAliasing", L"ProtectHud", s.aaProtectHud ? 1 : 0);
     ok &= WriteString(path, L"Pipeline", L"Order", s.pipelineOrder);
+    ok &= WriteInt(path, L"Benchmark", L"GpuVendorId", s.benchGpu.vendorId);
+    ok &= WriteInt(path, L"Benchmark", L"GpuDeviceId", s.benchGpu.deviceId);
+    ok &= WriteString(path, L"Benchmark", L"GpuName", s.benchGpu.name);
+    ok &= WriteInt(path, L"Benchmark", L"FromWidth", s.benchFromWidth);
+    ok &= WriteInt(path, L"Benchmark", L"FromHeight", s.benchFromHeight);
+    ok &= WriteInt(path, L"Benchmark", L"ToWidth", s.benchToWidth);
+    ok &= WriteInt(path, L"Benchmark", L"ToHeight", s.benchToHeight);
+    ok &= WriteInt(path, L"Benchmark", L"TargetFps", s.benchTargetFps);
+    ok &= WriteInt(path, L"Benchmark", L"FlowScalePercent", s.benchFlowPercent);
+    ok &= WriteInt(path, L"Benchmark", L"NeuralPasses", s.benchPasses);
+    ok &= WriteString(path, L"Benchmark", L"Group", s.benchGroup);
     ok &= WriteInt(path, L"Window", L"HasPosition", s.hasWindowPos ? 1 : 0);
     ok &= WriteInt(path, L"Window", L"X", s.windowX);
     ok &= WriteInt(path, L"Window", L"Y", s.windowY);

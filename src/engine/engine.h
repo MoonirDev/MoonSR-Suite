@@ -95,6 +95,7 @@ struct EngineConfig {
     ScaleSettings scale;
     bool vsync = false;
     CursorMode cursor = CursorMode::Software;
+    bool confineCursor = true;     // keep the real cursor inside the game's client area (cursor/cursor_confine.h)
     FrameGenConfig frameGen;
     PipelineOrder order;
     // MoonSR temporal upscaler options, used when scale.scaler == ScalerKind::MoonALSR. `sharpness` here is
@@ -147,6 +148,7 @@ struct EngineStats {
     bool frameGenLimited = false;      // the engine lowered the requested multiplier / target (display refresh with V-Sync on, or GPU)
     FrameGenMode frameGenMode = FrameGenMode::Fixed;
     double frameGenTargetFps = 0.0;    // Auto: the presented rate the engine is aiming for after any cap (0 otherwise)
+    FrameGenAcceleration frameGenAcceleration = FrameGenAcceleration::None; // matrix hardware in use right now
     double frameGenRatio = 1.0;        // measured displayed frames per real frame (fractional in Auto)
     // Plain-language explanation whenever frame generation is requested but not fully active (limited, paused on
     // irregular frames, unavailable). Empty when everything requested is being delivered. Show it to the user.
@@ -224,6 +226,10 @@ public:
     // The folder the neural rendering bridge loads the AMD (amd-nr) or Intel (intel-nr) runtime from, beside
     // MoonSR.exe. Empty for other vendors. The UI imports the user's runtime files there.
     static std::wstring NeuralRuntimeDirectory(Vendor vendor);
+
+    // Call first thing in main. True: this process was started as MoonSR's cursor guard, has done its work and must
+    // return exitCode. An executable that does not call this never confines the cursor.
+    static bool RunHelperProcess(int& exitCode);
 
     // Starts capturing and presenting. Returns false and fills `error` if initialisation fails.
     bool Start(const EngineConfig& config, std::wstring& error);

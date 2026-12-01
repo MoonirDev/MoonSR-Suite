@@ -5,6 +5,7 @@
 
 #include "capture/capture_source.h"
 #include "core/log.h"
+#include "cursor/cursor_confine.h"
 #include "cursor/cursor_overlay.h"
 #include "diag/frame_recorder.h"
 #include "overlay/stats_overlay.h"
@@ -50,6 +51,7 @@ struct Engine::Impl {
     std::thread thread;
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> alive{false};
+    CursorConfine confine; // thread-safe; stopped from the UI thread too, so a busy pipeline cannot delay the release
 
     mutable std::mutex mutex; // guards stats, liveScale, liveVsync
     EngineStats stats;
@@ -100,7 +102,7 @@ struct Engine::Impl {
     // just as Moon ALSR's motion estimator (multiplier 1) it stays on the main device next to ALSR.
     std::unique_ptr<FrameGenerator> CreateGenerator(bool generating, std::wstring& error) {
         fgIsRemote = fgDevice && generating;
-        return fgIsRemote ? CreateRemoteFrameGenerator(*device, *fgDevice, error) : FrameGenerator::Create(*device, error);
+        return fgIsRemote ? CreateRemoteFrameGenerator(*device, *fgDevice, false, error) : FrameGenerator::Create(*device, error);
     }
 
     // The generator whose motion field Moon ALSR reads for this real frame. A remote generator does not share its
@@ -930,6 +932,7 @@ struct Engine::Impl {
     }
 
     void Teardown() {
+        confine.Stop();
         // Order matters: users of the device go first. Destroying the cursor overlay restores the system cursor.
         presentIntervalCount = presentIntervalNext = 0;
         previousPresentQpc = 0;
@@ -1088,6 +1091,9 @@ struct Engine::Impl {
             error = L"Neural rendering could not start: " + error;
             return false;
         }
+
+        if (config.confineCursor && !stopRequested) confine.Start(config.targetWindow, monitor);
+        if (stopRequested) confine.Stop(); // Stop() may have come in between
 
         std::lock_guard lock(mutex);
         stats.adapterName = device->Info().name;
@@ -1776,6 +1782,10 @@ struct Engine::Impl {
                 // Only once the presents still owed have been shown, so the last real frame is not lost.
                 ResetFrameGen();
             }
+            // Matrix hardware only where generated frames are the only user of the motion: MoonSR v2, temporal anti-aliasing and
+            // Smart parallax read a local generator's field, which must not change with it.
+            runtimeFgSettings.hardwareAcceleration = runtimeFgSettings.hardwareAcceleration && fgWanted &&
+                (fgIsRemote || (!wantAlsr && !wantAaTemporal && reliefSettings.tier == ReliefTier::Off));
             if (fg) fg->SetSettings(runtimeFgSettings);
             if (wantAlsr && fg && !alsr) {
                 std::wstring alsrError;
@@ -2593,6 +2603,7 @@ struct Engine::Impl {
                                                    L"resolution, which costs more GPU time than the default order.";
                     }
                 }
+                stats.frameGenAcceleration = fg && fgWanted ? fg->Acceleration() : FrameGenAcceleration::None;
                 stats.alsrActive = pendingAlsr || pendingAlsrAfterNeural || (useAlsr && pendingPreScaled);
                 stats.alsrNote.clear();
                 if (settings.enabled && settings.scaler == ScalerKind::MoonALSR && (alsrFailed || fgCreateFailed))
@@ -2735,6 +2746,7 @@ Engine::~Engine() { Stop(); }
 
 std::vector<WindowInfo> Engine::ListWindows() { return EnumerateCaptureWindows(); }
 ClientSizeResult Engine::CorrectWindowSize(HWND window) { return CheckClientSize(window, true); }
+bool Engine::RunHelperProcess(int& exitCode) { return CursorConfine::RunGuard(exitCode); }
 std::vector<MonitorInfo> Engine::ListMonitors() { return EnumerateMonitors(); }
 std::vector<AdapterInfo> Engine::ListAdapters() { return GpuDevice::EnumerateAdapters(); }
 std::vector<ScalerDesc> Engine::ListScalers() {
@@ -2816,6 +2828,7 @@ bool Engine::Start(const EngineConfig& config, std::wstring& error) {
 
 void Engine::Stop() {
     impl_->stopRequested = true;
+    impl_->confine.Stop();
     if (impl_->thread.joinable()) impl_->thread.join();
 }
 

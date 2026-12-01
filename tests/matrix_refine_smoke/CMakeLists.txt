@@ -1,0 +1,2 @@
+add_executable(moonsr_matrix_refine_smoke main.cpp)
+target_link_libraries(moonsr_matrix_refine_smoke PRIVATE moonsr_framegen)

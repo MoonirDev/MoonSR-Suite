@@ -6,10 +6,11 @@
 // interfaces as the local stage, run the real stage on the other GPU's device, and move frames across with
 // CrossAdapterLink (src/gpu/cross_adapter.h), so the frame loop does not change:
 //
-//  - RemoteFrameGenerator: PushFrame copies the frame to the remote GPU (one copy per real frame). The real frames it
-//    hands back (RealFrame) are kept as local copies on the main device, so they never cross back. Each Interpolate
-//    copies the generated frame back to the main device (one copy per generated frame). MotionField() is not
-//    available across GPUs (valid = false); MoonSR then uses a motion generator on the main device instead.
+//  - Remote frame generator: PushFrame copies the frame to the remote GPU (one copy per real frame), which analyses the
+//    motion. Generated frames are drawn on the remote GPU and each crosses back. The engine always uses that: the
+//    user's GPU choice for the stage covers all of it. `drawOnMain` (tests and benchmarks only) draws on the main GPU: only the motion
+//    crosses back, once per pair. Real frames stay on the main device. MotionField() is not available
+//    across GPUs (valid = false); MoonSR then uses a motion generator on the main device instead.
 //  - RemoteNeuralBridge: each processed frame and its optical-flow guide go to the remote GPU, the result comes back.
 //  - HostedNeuralBridge (NVIDIA neural rendering on a GPU other than the output monitor's): the real bridge runs in a
 //    helper process, MoonSR_NrHost.exe. NVIDIA's NGX creates features only on the adapter of the OLDEST live D3D11 or
@@ -39,8 +40,10 @@ namespace moonsr {
 
 class GpuDevice;
 
-// Both devices must outlive the generator.
-std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuDevice& remote, std::wstring& error);
+// Both devices must outlive the generator. If drawing on the main GPU cannot be set up, it draws on the remote one;
+// `drawsOnMain` (optional) receives which one it is.
+std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuDevice& remote, bool drawOnMain,
+                                                           std::wstring& error, bool* drawsOnMain = nullptr);
 
 // `inner` was created on `remote`. Both devices must outlive the returned bridge.
 std::unique_ptr<NeuralBridge> CreateRemoteNeuralBridge(GpuDevice& main, GpuDevice& remote,

@@ -3,6 +3,7 @@
 
 #define IDI_APPICON 101
 #define IDT_POLL 1
+#define IDT_COST 8
 #define IDT_COUNTDOWN 2
 #define IDT_TESTSTATUS 3
 #define IDT_TESTEXIT 4

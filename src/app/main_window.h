@@ -4,6 +4,7 @@
 #pragma once
 
 #include "benchmark.h"
+#include "engine/cost_benchmark.h"
 #include "engine/engine.h"
 #include "nr_import.h"
 #include "pages.h"
@@ -45,6 +46,7 @@ struct TestOptions {
     int clientWidth = 0;             // --test-size W,H (client size in DIPs)
     int clientHeight = 0;
     bool noMica = false;             // --test-no-mica
+    unsigned long fgBarVendor = 0;   // --test-fg-bar <hex PCI vendor id>: show the acceleration bar of that brand
     int hoverX = -1, hoverY = -1;    // --test-hover x,y (client DIPs): pretend the mouse is there
     bool press = false;              // --test-press: also hold the left button down there
     std::wstring keys;               // --test-keys TAB,SPACE,... : key presses posted to the window after start-up
@@ -58,6 +60,10 @@ struct TestOptions {
     std::wstring recordDir;          // --test-record <dir>: record presented output frames after autostart
     int recordFrames = 120;          // --test-record-frames N (1..240)
     std::wstring benchmarkRun;       // --test-benchmark quick|full: start the benchmark page run at startup
+    // --test-cost-benchmark "gpu=A400;from=1280x720;to=1920x1080;fps=140;flow=70;passes=2;what=Upscaling;model=<file>;stop=<ms>;
+    // save=1;exit=1" (every part optional): run the performance test; the results go to the status file.
+    std::wstring costBenchmark;
+    bool benchAdvanced = false;      // --test-bench-advanced: show the image quality tools even without tools or sets
     std::wstring order;              // --test-order "neural,framegen,upscaling" (not persisted)
     bool drag = false;               // --test-drag x1,y1,x2,y2 (client DIPs): press at 1, move to 2 and keep holding
     int dragX1 = 0, dragY1 = 0, dragX2 = 0, dragY2 = 0;
@@ -207,6 +213,19 @@ private:
     void RefreshOrderUi();
     void OnOrderChanged();
 
+    // Benchmark page, Performance section
+    void PopulateCost();                  // GPU, resolution, frame rate and feature lists; selections from the settings
+    CostRequest CurrentCostRequest() const;
+    double CostTargetFps() const;
+    void StartCost();
+    void PollCost();                      // timer, while the test runs
+    void UpdateCostUi();                  // button states and the reason why the test cannot run
+    void ShowCostResults();
+    bool SaveCostCsv(std::wstring& path);
+    void RunTestCost();                   // --test-cost-benchmark
+    const AdapterInfo* UpscalingAdapter() const;
+    void UpdateBenchAdvanced();           // shows or hides the image quality tools
+
     // Benchmark page (capture-set CLI + result CSVs)
     void PopulateBenchmarkSets();
     void RefreshBenchmarkHistory();
@@ -239,6 +258,7 @@ private:
     ScaleSettings CurrentScaleSettings() const;
     void ApplyLiveSettings();
     FrameGenConfig CurrentFrameGen() const;
+    void ShowHardwareBar(FrameGenAcceleration acceleration);
     void UpdateControlStates();
 
     // Status
@@ -291,6 +311,17 @@ private:
     std::thread worker_;
     std::mutex doneMutex_;
     std::vector<std::function<void()>> done_;
+    // Performance test. costRequest_ / costDone_ belong to the results that are shown.
+    CostBenchmark cost_;
+    CostRequest costRequest_;
+    CostProgress costDone_;
+    bool costPolling_ = false, costPopulated_ = false;
+    std::wstring costError_;              // why the last test could not run
+    std::wstring costTestModel_;          // --test-cost-benchmark model=
+    ULONGLONG costStopAt_ = 0, costStopCalled_ = 0;
+    bool costTestExit_ = false, costTestSave_ = false;
+    std::wstring costStatusText_;         // finished results for the test status file
+    bool benchOpen_ = false;              // image quality tools expanded
     // Benchmark page. The worker copies the selected set list; the shared status fields are guarded by doneMutex_.
     std::vector<BenchmarkSet> benchmarkSets_;
     std::vector<std::filesystem::path> benchmarkHistory_;
@@ -331,6 +362,7 @@ private:
     struct TestStatus {
         std::wstring state = L"Idle", frameGen = L"Off", scaler, engineOrder;
         bool alsrActive = false;
+        std::wstring fgAcceleration = L"none";
         double game = 0, displayed = 0, generated = 0, latencyMs = 0;
     } status_;
 };

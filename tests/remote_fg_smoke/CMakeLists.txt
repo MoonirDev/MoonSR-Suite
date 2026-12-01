@@ -1,0 +1,2 @@
+add_executable(moonsr_remote_fg_smoke main.cpp)
+target_link_libraries(moonsr_remote_fg_smoke PRIVATE moonsr_engine)

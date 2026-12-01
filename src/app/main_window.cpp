@@ -242,6 +242,7 @@ TestOptions ParseTestOptions() {
         t.active = true;
         if (a == L"--test-source") t.source = next();
         else if (a == L"--test-fg") t.frameGen = std::clamp(_wtoi(next().c_str()), 1, 20);
+        else if (a == L"--test-fg-bar") t.fgBarVendor = wcstoul(next().c_str(), nullptr, 16); // bar as for a GPU of this PCI vendor
         else if (a == L"--test-fg-mode") t.frameGenMode = next() == L"auto" ? 1 : 0;
         else if (a == L"--test-fg-target") t.frameGenTarget = std::clamp(_wtoi(next().c_str()), 1, 100000);
         else if (a == L"--test-focus") t.focus = next();
@@ -272,6 +273,8 @@ TestOptions ParseTestOptions() {
         else if (a == L"--test-record") t.recordDir = next();
         else if (a == L"--test-record-frames") t.recordFrames = std::clamp(_wtoi(next().c_str()), 1, 240);
         else if (a == L"--test-benchmark") t.benchmarkRun = next();
+        else if (a == L"--test-cost-benchmark") t.costBenchmark = next();
+        else if (a == L"--test-bench-advanced") t.benchAdvanced = true;
         else if (a == L"--test-effects") t.effects = _wtoi(next().c_str()) != 0 ? 1 : 0;
         else if (a == L"--test-scroll") t.scroll = std::max(0, _wtoi(next().c_str()));
         else if (a == L"--test-themes-dir") t.themesDir = next();
@@ -866,6 +869,7 @@ void MainWindow::OnCreate() {
     ApplyTestOptionsEarly();
     RefreshModels();
     RefreshOrderUi();
+    PopulateCost();
     PopulateBenchmarkSets();
     WireHandlers();
     RefreshBenchmarkHistory();
@@ -921,6 +925,46 @@ void MainWindow::WireHandlers() {
     ui_.start->onChange = [this] { ToggleFromButton(); };
     ui_.refresh->onChange = [this] { PopulateWindows(); };
     ui_.record->onChange = [this] { StartRecording(); };
+    ui_.costRun->onChange = [this] { StartCost(); };
+    ui_.costStop->onChange = [this] {
+        cost_.Cancel();
+        costStopCalled_ = GetTickCount64();
+        UpdateCostUi();
+    };
+    ui_.costFps->onChange = [this] {
+        if (!costDone_.results.empty()) ShowCostResults();
+        UpdateCostUi();
+        SaveNow();
+    };
+    for (ui::ComboBox* combo : {ui_.costGpu, ui_.costFrom, ui_.costTo, ui_.costGroup})
+        combo->onChange = [this] {
+            costError_.clear();
+            UpdateCostUi();
+            SaveNow();
+        };
+    ui_.costCopy->onChange = [this] {
+        CopyToClipboard(hwnd_, CostText(costRequest_, costDone_, CostTargetFps()));
+        ui_.costCopyRow->desc = L"Copied to the clipboard";
+        view_.RequestLayout();
+        view_.Invalidate();
+    };
+    ui_.costSave->onChange = [this] {
+        std::wstring path;
+        ui_.costActions->desc = SaveCostCsv(path) ? L"Saved as " + path : L"The file could not be written";
+        view_.RequestLayout();
+        view_.Invalidate();
+    };
+    ui_.costFolder->onChange = [] {
+        const std::wstring base = AppDataDirectory();
+        if (base.empty()) return;
+        const std::wstring dir = base + L"\\benchmarks";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    };
+    ui_.benchToggle->onChange = [this] {
+        benchOpen_ = !benchOpen_;
+        ShowBenchmarkResult();
+    };
     ui_.benchQuick->onChange = [this] { StartBenchmark(false); };
     ui_.benchFull->onChange = [this] { StartBenchmark(true); };
     ui_.benchCompare->onChange = [this] { OnBenchmarkCompare(); };
@@ -1049,6 +1093,7 @@ void MainWindow::WireHandlers() {
     ui_.counter->onChange = [this] { OnLiveChange(); };
     ui_.fgFlow->onChange = [this] { OnLiveChange(); };
     ui_.fgHud->onChange = [this] { OnLiveChange(); };
+    ui_.fgHardware->onChange = [this] { OnLiveChange(); };
     ui_.frameGen->onChange = [this] { OnFrameGenToggled(); };
     ui_.fgMode->onChange = [this] { OnFrameGenMode(); };
     ui_.fgMultiplier->onChange = [this] { OnFrameGenValue(); };
@@ -1157,6 +1202,336 @@ void MainWindow::PopulateScalers() {
     ui_.scaler->SetSelected(0);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Benchmark page: Performance
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+long long PackSize(long long w, long long h) { return w << 16 | h; }
+Size UnpackSize(long long v) { return {static_cast<uint32_t>(v >> 16 & 0xFFFF), static_cast<uint32_t>(v & 0xFFFF)}; }
+
+bool SelectData(ui::ComboBox* combo, long long data) {
+    for (int i = 0; i < combo->Count(); ++i)
+        if (combo->ItemData(i) == data) {
+            combo->SetSelected(i);
+            return true;
+        }
+    return false;
+}
+}  // namespace
+
+const AdapterInfo* MainWindow::UpscalingAdapter() const {
+    if (const AdapterInfo* a = StageAdapter(PipelineStage::Upscaling)) return a;
+    if (const AdapterInfo* a = OutputAdapter()) return a;
+    for (const MonitorInfo& m : monitors_)
+        if (m.primary)
+            for (const AdapterInfo& a : adapters_)
+                if (LuidEqual(a.luid, m.adapterLuid)) return &a;
+    return nullptr;
+}
+
+void MainWindow::PopulateCost() {
+    int selected = -1;
+    const AdapterInfo* main = UpscalingAdapter();
+    for (size_t i = 0; i < adapters_.size(); ++i) {
+        const AdapterInfo& a = adapters_[i];
+        if (a.isSoftware) continue;
+        ui_.costGpu->AddItem(a.name, static_cast<long long>(i));
+        const GpuPref& pref = settings_.benchGpu;
+        const bool wanted = !pref.IsAuto() && a.vendorId == pref.vendorId && a.deviceId == pref.deviceId && a.name == pref.name;
+        if (wanted || (selected < 0 && &a == main)) selected = ui_.costGpu->Count() - 1;
+    }
+    if (ui_.costGpu->Count() == 0) ui_.costGpu->AddItem(L"(no GPU found)", -1);
+    ui_.costGpu->SetSelected(std::max(0, selected));
+
+    const MonitorInfo* monitor = nullptr;
+    const int m = ui_.monitor->Selected();
+    if (m > 0 && static_cast<size_t>(m) <= monitors_.size()) monitor = &monitors_[static_cast<size_t>(m) - 1];
+    for (const MonitorInfo& mi : monitors_)
+        if (!monitor && mi.primary) monitor = &mi;
+    const long long native = monitor ? PackSize(monitor->desktopRect.right - monitor->desktopRect.left,
+                                                monitor->desktopRect.bottom - monitor->desktopRect.top) : PackSize(1920, 1080);
+    const int hz = monitor ? static_cast<int>(std::lround(monitor->refreshHz)) : 60;
+
+    static constexpr int kSizes[][2] = {{640, 360}, {854, 480}, {960, 540}, {1280, 720}, {1366, 768}, {1600, 900}, {1920, 1080},
+                                        {1920, 1200}, {2560, 1080}, {2560, 1440}, {3440, 1440}, {3840, 2160}};
+    auto sizeText = [&](long long v) {
+        const Size s = UnpackSize(v);
+        return std::format(L"{}x{}{}", s.width, s.height, v == native ? L" (monitor)" : L"");
+    };
+    bool hasNative = false;
+    for (const auto& s : kSizes) {
+        const long long v = PackSize(s[0], s[1]);
+        hasNative |= v == native;
+        ui_.costFrom->AddItem(sizeText(v), v);
+        if (s[0] >= 1280) ui_.costTo->AddItem(sizeText(v), v);
+    }
+    if (!hasNative) {
+        ui_.costFrom->AddItem(sizeText(native), native);
+        ui_.costTo->AddItem(sizeText(native), native);
+    }
+    if (!SelectData(ui_.costFrom, PackSize(settings_.benchFromWidth, settings_.benchFromHeight)))
+        SelectData(ui_.costFrom, PackSize(1280, 720));
+    if (!SelectData(ui_.costTo, PackSize(settings_.benchToWidth, settings_.benchToHeight))) SelectData(ui_.costTo, native);
+
+    std::vector<int> rates{30, 60, 75, 90, 120, 140, 144, 165, 240};
+    if (hz >= 24 && hz <= 1000 && std::find(rates.begin(), rates.end(), hz) == rates.end()) rates.push_back(hz);
+    std::sort(rates.begin(), rates.end());
+    for (const int r : rates) ui_.costFps->AddItem(std::format(L"{} fps{}", r, r == hz ? L" (monitor)" : L""), r);
+    if (!SelectData(ui_.costFps, settings_.benchTargetFps) && !SelectData(ui_.costFps, hz)) SelectData(ui_.costFps, 60);
+
+    // The selector comes from the registry: a feature that is added there appears here by itself.
+    ui_.costGroup->AddItem(L"Everything", 0);
+    const auto groups = CostGroups();
+    ui_.costGroup->SetSelected(0);
+    for (size_t i = 0; i < groups.size(); ++i) {
+        ui_.costGroup->AddItem(groups[i], static_cast<long long>(i) + 1);
+        if (groups[i] == settings_.benchGroup) ui_.costGroup->SetSelected(static_cast<int>(i) + 1);
+    }
+    ui_.costFlow->SetValue(settings_.benchFlowPercent);
+    ui_.costPasses->SetValue(settings_.benchPasses);
+    costPopulated_ = true;
+}
+
+CostRequest MainWindow::CurrentCostRequest() const {
+    CostRequest r;
+    const long long g = ui_.costGpu->ItemData(ui_.costGpu->Selected());
+    if (g >= 0 && static_cast<size_t>(g) < adapters_.size()) r.gpu = adapters_[static_cast<size_t>(g)].luid;
+    if (const AdapterInfo* main = UpscalingAdapter(); main && !main->isSoftware) r.mainGpu = main->luid;
+    r.from = UnpackSize(ui_.costFrom->ItemData(ui_.costFrom->Selected()));
+    r.to = UnpackSize(ui_.costTo->ItemData(ui_.costTo->Selected()));
+    r.flowScale = static_cast<float>(ui_.costFlow->value()) / 100.0f;
+    const auto groups = CostGroups();
+    const int group = ui_.costGroup->Selected();
+    if (group > 0 && static_cast<size_t>(group) <= groups.size()) r.group = groups[static_cast<size_t>(group) - 1];
+    r.neural = CurrentNeuralSettings();
+    r.neural.passes = static_cast<uint32_t>(ui_.costPasses->value());
+    if (const ModelInfo* model = SelectedModel()) r.neuralModelPath = model->storedPath;
+    if (!costTestModel_.empty()) r.neuralModelPath = costTestModel_;
+    return r;
+}
+
+double MainWindow::CostTargetFps() const {
+    return static_cast<double>(std::max(1LL, ui_.costFps->ItemData(ui_.costFps->Selected())));
+}
+
+void MainWindow::StartCost() {
+    if (cost_.Running()) return;
+    UpdateCostUi();
+    if (!ui_.costRun->enabled) return;
+    costRequest_ = CurrentCostRequest();
+    costDone_ = {};
+    costStatusText_.clear();
+    costError_.clear();
+    ui_.costCopyRow->desc = L"As text, to paste anywhere";
+    ui_.costActions->desc = L"As a CSV file for a spreadsheet";
+    SaveNow();
+    if (!cost_.Start(costRequest_, costError_)) {
+        UpdateCostUi();
+        return;
+    }
+    costPolling_ = true;
+    SetTimer(hwnd_, IDT_COST, 100, nullptr);
+    ShowCostResults();
+    UpdateCostUi();
+}
+
+void MainWindow::PollCost() {
+    if (!costPolling_) return;
+    if (costStopAt_ && GetTickCount64() >= costStopAt_) {
+        costStopAt_ = 0;
+        costStopCalled_ = GetTickCount64();
+        cost_.Cancel();
+    }
+    const bool running = cost_.Running();  // read first: the last results are complete once it is false
+    const CostProgress p = cost_.Progress();
+    const bool changed = p.results.size() != costDone_.results.size() || p.finished != costDone_.finished;
+    costDone_ = p;
+    if (!running) {
+        costPolling_ = false;
+        KillTimer(hwnd_, IDT_COST);
+        costError_ = p.error;
+    }
+    if (changed || !running) ShowCostResults();
+    UpdateCostUi();
+    if (running) return;
+    std::wstring stop;
+    if (costStopCalled_) stop = std::format(L"costStopMs={}\r\n", GetTickCount64() - costStopCalled_);
+    costStopCalled_ = 0;
+    std::wstring saved;
+    if (costTestSave_) SaveCostCsv(saved);
+    costStatusText_ = std::format(L"costSeconds={:.1f}\r\ncostError={}\r\ncostSaved={}\r\n{}costCsv:\r\n", p.seconds, p.error, saved, stop) +
+                      CostCsv(costRequest_, costDone_, CostTargetFps());
+    for (const auto& line : p.summary) costStatusText_ += L"costSummary=" + line + L"\r\n";
+    if (test_.scroll >= 0) {  // screenshots of the results
+        view_.OnPaint();
+        view_.TestScroll(static_cast<float>(test_.scroll));
+    }
+    if (costTestExit_) {
+        WriteTestStatus();
+        exiting_ = true;
+        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+}
+
+void MainWindow::UpdateCostUi() {
+    if (!costPopulated_) return;
+    const bool running = cost_.Running() || costPolling_;
+    const CostRequest r = CurrentCostRequest();
+    std::wstring text;
+    bool can = false;
+    if (running) {
+        text = costStopCalled_ ? L"Stopping..." : L"Running. Leave the game closed until it ends.";
+    } else if (engineActive_ || inStart_) {
+        text = L"Stop scaling first: the test needs the GPU for itself.";
+    } else if (countdown_ > 0) {
+        text = L"Scaling is about to start.";
+    } else if (LuidIsZero(r.gpu)) {
+        text = L"No GPU was found.";
+    } else {
+        can = true;
+        if (!costError_.empty()) text = L"The test could not finish: " + costError_;
+        else if (costDone_.cancelled) text = L"Stopped. The results below are incomplete.";
+        else if (r.from.width > r.to.width || r.from.height > r.to.height)
+            text = L"The game resolution is larger than the output, so upscaling is left out.";
+        else if (costDone_.finished) text = std::format(L"Finished in {:.0f} seconds.", costDone_.seconds);
+        else text = L"Measures the time each feature takes on the chosen GPU.";
+    }
+    bool layout = ui_.costRunRow->desc != text || ui_.costProgress->visible != running;
+    ui_.costRunRow->desc = text;
+    ui_.costRun->SetEnabled(can);
+    ui_.costStop->SetEnabled(running && !costStopCalled_);
+    for (ui::Control* c : std::initializer_list<ui::Control*>{ui_.costGpu, ui_.costFrom, ui_.costTo, ui_.costGroup, ui_.costFlow, ui_.costPasses})
+        c->SetEnabled(!running);
+    ui_.costProgress->visible = running;
+    if (running) {
+        const CostProgress p = cost_.Progress();
+        ui_.costProgress->Set(p.fraction, p.current.empty() ? L"" : L"Measuring: " + p.current);
+    }
+    if (layout) view_.RequestLayout();
+    view_.Invalidate();
+}
+
+void MainWindow::ShowCostResults() {
+    const bool any = !costDone_.results.empty();
+    const bool done = any && costDone_.finished;
+    *ui_.costResults = any;
+    ui_.costTable->visible = any;
+    ui_.costCopyRow->visible = ui_.costActions->visible = done;
+    for (ui::Button* b : {ui_.costCopy, ui_.costSave, ui_.costFolder}) b->visible = done;
+    const double fps = CostTargetFps();
+    std::vector<ui::ResultTable::Row> rows;
+    std::wstring group;
+    for (const CostResult& r : costDone_.results) {
+        if (r.group != group) {
+            ui::ResultTable::Row h;
+            h.heading = true;
+            h.name = group = r.group;
+            rows.push_back(std::move(h));
+        }
+        ui::ResultTable::Row row;
+        row.name = r.name;
+        if (r.reason.empty()) {
+            row.percent = CostPercent(r.ms, fps, r.perDisplayedFrame);
+            row.time = r.ms < 0.01 ? std::wstring(L"< 0.01 ms") : r.ms < 10.0 ? std::format(L"{:.2f} ms", r.ms) : std::format(L"{:.1f} ms", r.ms);
+            row.share = row.percent < 0.1 ? std::wstring(L"< 0.1%") : row.percent < 10.0 ? std::format(L"{:.1f}%", row.percent) : std::format(L"{:.0f}%", row.percent);
+            row.note = r.info;
+            if (row.percent > 100.0) row.note += std::format(L"{}Too slow for {:.0f} fps on this GPU.", row.note.empty() ? L"" : row.note.ends_with(L".") ? L" " : L". ", fps);
+        } else {
+            row.note = r.reason;
+        }
+        rows.push_back(std::move(row));
+    }
+    ui_.costTable->SetRows(std::move(rows));
+    std::wstring summary;
+    for (const auto& s : costDone_.summary) summary += (summary.empty() ? L"" : L"\n") + s;
+    ui_.costSummary->title = costDone_.gpuName + std::format(L", {} x {} to {} x {}", costRequest_.from.width, costRequest_.from.height,
+                                                             costRequest_.to.width, costRequest_.to.height);
+    if (summary.empty()) summary = std::format(L"Shares are for {:.0f} displayed frames per second.", fps);
+    ui_.costSummary->SetText(summary);
+    ui_.costSummary->visible = done;
+    view_.RequestLayout();
+    view_.Invalidate();
+}
+
+bool MainWindow::SaveCostCsv(std::wstring& path) {
+    const std::wstring base = AppDataDirectory();
+    if (base.empty() || costDone_.results.empty()) return false;
+    const std::wstring dir = base + L"\\benchmarks";
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    path = std::format(L"{}\\performance_{:04}{:02}{:02}_{:02}{:02}{:02}.csv", dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    const std::wstring csv = CostCsv(costRequest_, costDone_, CostTargetFps());
+    const int n = WideCharToMultiByte(CP_UTF8, 0, csv.c_str(), static_cast<int>(csv.size()), nullptr, 0, nullptr, nullptr);
+    std::string utf8("\xEF\xBB\xBF");
+    utf8.resize(3 + static_cast<size_t>(std::max(n, 0)));
+    WideCharToMultiByte(CP_UTF8, 0, csv.c_str(), static_cast<int>(csv.size()), utf8.data() + 3, n, nullptr, nullptr);
+    const HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(f, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) && written == utf8.size();
+    CloseHandle(f);
+    return ok;
+}
+
+void MainWindow::RunTestCost() {
+    size_t pos = 0;
+    ULONGLONG stopAfter = 0;
+    while (pos < test_.costBenchmark.size()) {
+        size_t end = test_.costBenchmark.find(L';', pos);
+        if (end == std::wstring::npos) end = test_.costBenchmark.size();
+        const std::wstring part = test_.costBenchmark.substr(pos, end - pos);
+        pos = end + 1;
+        const size_t eq = part.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        const std::wstring key = part.substr(0, eq), value = part.substr(eq + 1);
+        auto size = [&] {
+            unsigned w = 0, h = 0;
+            return swscanf_s(value.c_str(), L"%ux%u", &w, &h) == 2 ? PackSize(w, h) : 0LL;
+        };
+        if (key == L"gpu") {
+            for (int i = 0; i < ui_.costGpu->Count(); ++i)
+                if (ContainsNoCase(ui_.costGpu->items()[static_cast<size_t>(i)].text, value)) ui_.costGpu->SetSelected(i);
+        } else if (key == L"from") SelectData(ui_.costFrom, size());
+        else if (key == L"to") SelectData(ui_.costTo, size());
+        else if (key == L"fps") SelectData(ui_.costFps, _wtoi(value.c_str()));
+        else if (key == L"flow") ui_.costFlow->SetValue(_wtoi(value.c_str()));
+        else if (key == L"passes") ui_.costPasses->SetValue(_wtoi(value.c_str()));
+        else if (key == L"model") costTestModel_ = value;
+        else if (key == L"stop") stopAfter = static_cast<ULONGLONG>(std::max(1, _wtoi(value.c_str())));
+        else if (key == L"exit") costTestExit_ = value == L"1";
+        else if (key == L"save") costTestSave_ = value == L"1";
+        else if (key == L"what") {
+            for (int i = 0; i < ui_.costGroup->Count(); ++i)
+                if (EqualNoCase(ui_.costGroup->items()[static_cast<size_t>(i)].text, value)) ui_.costGroup->SetSelected(i);
+        }
+    }
+    view_.Navigate(PageBenchmark);
+    StartCost();
+    if (stopAfter) costStopAt_ = GetTickCount64() + stopAfter;
+}
+
+void MainWindow::UpdateBenchAdvanced() {
+    const bool present = test_.benchAdvanced || (!BenchmarkExecutable().empty() && (!benchmarkSets_.empty() || !benchmarkHistory_.empty()));
+    if (!present) benchOpen_ = false;
+    ui_.benchToggleRow->visible = ui_.benchToggle->visible = present;
+    ui_.benchToggle->SetText(benchOpen_ ? L"Hide" : L"Show");
+    for (bool* section : ui_.benchSections) *section = benchOpen_;
+    for (ui::Row* r : ui_.benchRows) r->visible = benchOpen_;
+    for (ui::Control* c : ui_.benchControls) c->visible = benchOpen_;
+    ui_.benchStatus->visible = benchOpen_;
+    if (!benchOpen_) {
+        ui_.benchDev->visible = false;
+        for (ui::Details* d : {ui_.benchVariants, ui_.benchSummary})
+            for (char& h : d->hidden) h = 1;
+    } else {
+        for (char& h : ui_.benchSummary->hidden) h = 0;
+    }
+    view_.RequestLayout();
+    view_.Invalidate();
+}
+
 void MainWindow::PopulateBenchmarkSets() {
     benchmarkSets_ = ListBenchmarkSets();
     ui_.benchSet->Clear();
@@ -1181,6 +1556,7 @@ void MainWindow::RefreshBenchmarkHistory() {
 
 void MainWindow::UpdateBenchmarkUi() {
     const bool running = benchmarkRunning_.load();
+    UpdateBenchAdvanced();
     const bool hasSets = !benchmarkSets_.empty();
     const bool hasTools = !BenchmarkExecutable().empty();
     const bool hasResult = !benchmarkCurrent_.variants.empty();
@@ -1206,19 +1582,19 @@ void MainWindow::UpdateBenchmarkUi() {
         ui_.benchDev->Set(Severity::Warning,
                           L"moonsr_bench.exe was not found. Build the benchmark target or run MoonSR from a "
                           L"developer checkout; the upscaler and capture path are unaffected.");
-        ui_.benchDev->visible = true;
+        ui_.benchDev->visible = benchOpen_;
     } else if (!hasSets) {
         ui_.benchDev->Set(Severity::Warning,
                           L"No capture sets found under benchmarks/output. Run run_vendor_matrix.ps1 or "
                           L"run_capture_benchmark.ps1 first.");
-        ui_.benchDev->visible = true;
+        ui_.benchDev->visible = benchOpen_;
     } else {
         ui_.benchDev->visible = false;
     }
 }
 
 void MainWindow::ShowBenchmarkResult() {
-    if (benchmarkCurrent_.variants.empty()) {
+    if (!benchOpen_ || benchmarkCurrent_.variants.empty()) {
         RefreshBenchmarkArtifacts();
         UpdateBenchmarkUi();
         return;
@@ -1478,6 +1854,11 @@ void MainWindow::RefreshBenchmarkArtifacts() {
     benchmarkArtifacts_ = ListBenchmarkArtifacts(benchmarkCurrent_.tag);
     for (const BenchmarkArtifact& artifact : benchmarkArtifacts_)
         ui_.benchArtifact->AddItem(artifact.label);
+    if (!benchOpen_) {
+        ui_.benchArtifactInfo->visible = false;
+        if (!benchmarkArtifacts_.empty()) ui_.benchArtifact->SetSelected(0);
+        return;
+    }
     if (benchmarkArtifacts_.empty()) {
         ui_.benchArtifactInfo->Set(Severity::Warning,
             L"No worst-frame/region entries for this result. Run Full benchmark with motion data first.");
@@ -1530,6 +1911,7 @@ void MainWindow::ApplySettingsToUi() {
     ui_.useForeground->SetChecked(settings_.useForeground);
     ui_.vsync->SetChecked(settings_.vsync);
     ui_.cursor->SetChecked(settings_.showCursor);
+    ui_.confine->SetChecked(settings_.confineCursor);
     ui_.closeToTray->SetChecked(settings_.closeToTray);
     ui_.visualEffects->SetChecked(settings_.visualEffects);
     ui_.counter->SetChecked(settings_.showFrameCounter);
@@ -1594,6 +1976,7 @@ void MainWindow::ApplySettingsToUi() {
     UpdateFrameGenUi();
     ui_.fgFlow->SetValue(std::clamp(settings_.frameGenFlowPercent, 25, 100));
     ui_.fgHud->SetChecked(settings_.frameGenHudProtection);
+    ui_.fgHardware->SetChecked(settings_.frameGenHardware);
 
     ui_.alsrHistory->SetValue(85); // fixed default; the History strength control is no longer shown
     neuralWanted_ = settings_.neuralRendering;
@@ -1641,6 +2024,7 @@ AppSettings MainWindow::CaptureSettings() const {
     s.useForeground = ui_.useForeground->checked();
     s.vsync = ui_.vsync->checked();
     s.showCursor = ui_.cursor->checked();
+    s.confineCursor = ui_.confine->checked();
     s.closeToTray = ui_.closeToTray->checked();
     s.visualEffects = ui_.visualEffects->checked();
     s.theme = themeKey_;
@@ -1657,6 +2041,7 @@ AppSettings MainWindow::CaptureSettings() const {
         s.frameGenTargetFps = ui_.fgTarget->value();
         s.frameGenFlowPercent = ui_.fgFlow->value();
         s.frameGenHudProtection = fg.settings.hudProtection;
+        s.frameGenHardware = fg.settings.hardwareAcceleration;
     }
 
     s.alsrHistoryPercent = ui_.alsrHistory->value();
@@ -1678,6 +2063,20 @@ AppSettings MainWindow::CaptureSettings() const {
     s.aaProtectText = ui_.aaProtectText->checked();
     s.aaProtectHud = ui_.aaProtectHud->checked();
     s.pipelineOrder = OrderToString(CurrentOrder());
+    if (costPopulated_) {
+        const CostRequest r = CurrentCostRequest();
+        s.benchGpu = {};
+        for (const AdapterInfo& a : adapters_)
+            if (LuidEqual(a.luid, r.gpu)) s.benchGpu = {a.vendorId, a.deviceId, a.name};
+        s.benchFromWidth = static_cast<int>(r.from.width);
+        s.benchFromHeight = static_cast<int>(r.from.height);
+        s.benchToWidth = static_cast<int>(r.to.width);
+        s.benchToHeight = static_cast<int>(r.to.height);
+        s.benchTargetFps = static_cast<int>(CostTargetFps());
+        s.benchFlowPercent = ui_.costFlow->value();
+        s.benchPasses = ui_.costPasses->value();
+        s.benchGroup = r.group;
+    }
 
     s.monitorDevice.clear();
     const int m = ui_.monitor->Selected();
@@ -1740,6 +2139,8 @@ void MainWindow::OnTimer(UINT_PTR id) {
         WriteTestStatus();
         exiting_ = true;
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    } else if (id == IDT_COST) {
+        PollCost();
     } else if (id == IDT_COUNTDOWN) {
         if (--countdown_ > 0) {
             SetMessage(std::format(L"Scaling starts in {}... switch to your game", countdown_));
@@ -1817,6 +2218,8 @@ void MainWindow::OnClose() {
     KillTimer(hwnd_, IDT_COUNTDOWN);
     KillTimer(hwnd_, IDT_TESTSTATUS);
     KillTimer(hwnd_, IDT_TESTEXIT);
+    KillTimer(hwnd_, IDT_COST);
+    cost_.Cancel();  // the thread is joined with the window object, after the window is gone
     view_.CloseDropdown();
     countdown_ = 0;
     if (hotkeyOk_) UnregisterHotKey(hwnd_, IDHOTKEY_TOGGLE);
@@ -2086,6 +2489,7 @@ FrameGenConfig MainWindow::CurrentFrameGen() const {
     fg.settings.quality = FrameGenQuality::Performance;
     fg.settings.flowScale = static_cast<float>(ui_.fgFlow->value()) / 100.0f;
     fg.settings.hudProtection = ui_.fgHud->checked();
+    fg.settings.hardwareAcceleration = ui_.fgHardware->checked();
     return fg;
 }
 
@@ -2104,6 +2508,14 @@ void MainWindow::ApplyLiveSettings() {
 
 void MainWindow::StartScaling(HWND target) {
     if (inStart_ || engineActive_) return;
+    if (cost_.Running()) {
+        // Never measure and scale at the same time. The test ends by itself within a moment; nothing waits for it here.
+        cost_.Cancel();
+        ClearStats(L"Idle");
+        SetMessage(L"The performance test was stopped. Start scaling again in a moment.", Severity::Warning);
+        UpdateControlStates();
+        return;
+    }
     inStart_ = true;
 
     EngineConfig cfg;
@@ -2111,6 +2523,7 @@ void MainWindow::StartScaling(HWND target) {
     cfg.scale = CurrentScaleSettings();
     cfg.vsync = ui_.vsync->checked();
     cfg.frameGen = CurrentFrameGen();
+    cfg.confineCursor = ui_.confine->checked();
     cfg.cursor = ui_.cursor->checked() ? CursorMode::Software : CursorMode::None;
     cfg.showFrameCounter = ui_.counter->checked();
     cfg.order = CurrentOrder();
@@ -2239,6 +2652,13 @@ void MainWindow::SetStatusMessage(const std::wstring& text, Severity sev) {
 
 void MainWindow::SetMessage(const std::wstring& text, Severity sev) { ui_.message->Set(sev, text); }
 
+void MainWindow::ShowHardwareBar(FrameGenAcceleration acceleration) {
+    const wchar_t* text = ui_.frameGen->checked() ? AccelerationBarText(acceleration) : nullptr;
+    if (text) ui_.fgHardwareBar->Set(Severity::Success, text);
+    ui_.fgHardwareBar->SetVisible(text != nullptr);
+    status_.fgAcceleration = text ? text : L"none";
+}
+
 void MainWindow::ShowStats(const EngineStats& st) {
     auto size = [](const Size& s) { return s.Empty() ? std::wstring(L"-") : std::format(L"{} × {}", s.width, s.height); };
     auto fps = [](double v) { return v > 0.0 ? std::format(L"{:.1f}", v) : std::wstring(L"-"); };
@@ -2304,6 +2724,7 @@ void MainWindow::ShowStats(const EngineStats& st) {
         bar->Set(Severity::Warning, nrNote);
         bar->SetVisible(!nrNote.empty());
     }
+    ShowHardwareBar(st.frameGenAcceleration);
     ui_.alsrNote->Set(Severity::Warning, st.alsrNote);
     ui_.alsrNote->SetVisible(!st.alsrNote.empty() && AlsrSelected());
     {
@@ -2345,7 +2766,7 @@ void MainWindow::ClearStats(const wchar_t* stateText) {
     for (size_t i = 0; i < DetCount; ++i) ui_.details->SetValue(i, i == DetState ? stateText : L"-");
     ui_.details->SetVisible(DetStageGpus, false);
     for (ui::InfoBar* bar : {ui_.orderNow, ui_.orderNote, ui_.neuralNote, ui_.neuralHomeNote, ui_.alsrNote, ui_.reliefNote,
-                             ui_.aaNote})
+                             ui_.aaNote, ui_.fgHardwareBar})
         bar->SetVisible(false);
     ui_.details->SetValue(DetRelief, ReliefSummary(nullptr));
     ui_.details->SetValue(DetAa, AaSummary(nullptr));
@@ -2366,6 +2787,7 @@ void MainWindow::UpdateControlStates() {
     ui_.monitor->SetEnabled(idle);
     for (ui::ComboBox* gpu : ui_.stageGpu) gpu->SetEnabled(idle);
     ui_.cursor->SetEnabled(idle);
+    ui_.confine->SetEnabled(idle);
     ui_.gpuNote->SetVisible(running);
 
     // Dependent groups follow their master switch.
@@ -2379,12 +2801,14 @@ void MainWindow::UpdateControlStates() {
     ui_.fgTarget->SetEnabled(fg);
     ui_.fgFlow->SetEnabled(fg);
     ui_.fgHud->SetEnabled(fg);
+    ui_.fgHardware->SetEnabled(fg);
 
     ui_.heroRow->desc = running ? L"Ctrl+Alt+S stops scaling from anywhere."
                         : counting ? L"Switch to your game now. Esc cancels the countdown."
                                    : L"Starts after a 5 second countdown. Ctrl+Alt+S starts at once.";
     UpdateNeuralState();
     UpdateAlsrUi();
+    UpdateCostUi();
     ui_.record->SetText(recording_ ? L"Recording..." : L"Record 120 frames for diagnostics");
     ui_.record->SetEnabled(running && !recording_);
     view_.SetNavStatus(running ? L"Scaling" : (counting ? L"Starting" : L"Idle"), running);
@@ -2470,6 +2894,11 @@ void MainWindow::ApplyTestOptionsLate() {
         else
             MSR_LOG_ERROR(L"Test recording not started; the engine must be running: {}", test_.recordDir);
     }
+    if (test_.benchAdvanced) {
+        benchOpen_ = true;
+        ShowBenchmarkResult();
+    }
+    if (!test_.costBenchmark.empty()) RunTestCost();
     if (!test_.benchmarkRun.empty()) {
         view_.Navigate(PageBenchmark);
         const std::wstring mode = LowerText(test_.benchmarkRun);
@@ -2532,6 +2961,7 @@ void MainWindow::ApplyTestOptionsLate() {
     }
     if (test_.scroll >= 0) view_.TestScroll(static_cast<float>(test_.scroll));
     if (test_.wheel) view_.TestWheel(static_cast<float>(test_.wheelX), static_cast<float>(test_.wheelY), static_cast<float>(test_.wheelNotches));
+    if (test_.fgBarVendor) ShowHardwareBar(MatrixHardwareOf(static_cast<Vendor>(test_.fgBarVendor)));
     if (test_.hoverX >= 0) {
         const int px = static_cast<int>(std::lround(test_.hoverX * view_.Scale())), py = static_cast<int>(std::lround(test_.hoverY * view_.Scale()));
         SendMessageW(hwnd_, WM_MOUSEMOVE, 0, MAKELPARAM(px, py));
@@ -2541,16 +2971,19 @@ void MainWindow::ApplyTestOptionsLate() {
 
 void MainWindow::WriteTestStatus() {
     if (test_.statusFile.empty()) return;
-    const std::wstring text =
+    std::wstring text =
         std::format(L"state={}\r\ngameFps={:.1f}\r\ndisplayedFps={:.1f}\r\ngeneratedFps={:.1f}\r\nframeGen={}\r\n"
                     L"addedLatencyMs={:.1f}\r\nscaler={}\r\norder={}\r\nengineOrder={}\r\n"
                     L"alsrActive={}\r\nalsrStability={}\r\nfgQuality={}\r\nmessage={}\r\n"
-                    L"fgOn={}\r\nfgMode={}\r\nfgMultiplier={}\r\nfgTargetFps={}\r\nfgRequestedMultiplier={}\r\nfgRequestedTarget={}\r\n",
+                    L"fgOn={}\r\nfgMode={}\r\nfgMultiplier={}\r\nfgTargetFps={}\r\nfgRequestedMultiplier={}\r\nfgRequestedTarget={}\r\nfgAcceleration={}\r\n",
                     status_.state, status_.game, status_.displayed, status_.generated, status_.frameGen, status_.latencyMs,
                     status_.scaler, OrderToString(CurrentOrder()), status_.engineOrder, status_.alsrActive ? 1 : 0,
                     ui_.alsrHistory->value(), static_cast<unsigned>(CurrentFrameGen().settings.quality),
                     ui_.message->message(), ui_.frameGen->checked() ? 1 : 0, ui_.fgMode->Selected(), ui_.fgMultiplier->value(),
-                    ui_.fgTarget->value(), CurrentFrameGen().multiplier, CurrentFrameGen().targetFps);
+                    ui_.fgTarget->value(), CurrentFrameGen().multiplier, CurrentFrameGen().targetFps, status_.fgAcceleration);
+    text += std::format(L"costState={}\r\ncostRunEnabled={}\r\ncostStopEnabled={}\r\ncostMessage={}\r\n",
+                        cost_.Running() ? L"running" : !costDone_.finished ? L"idle" : costDone_.cancelled ? L"stopped" : L"done",
+                        ui_.costRun->enabled ? 1 : 0, ui_.costStop->enabled ? 1 : 0, ui_.costRunRow->desc) + costStatusText_;
     const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     std::string utf8(static_cast<size_t>(std::max(n, 0)), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), utf8.data(), n, nullptr, nullptr);

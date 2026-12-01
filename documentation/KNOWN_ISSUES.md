@@ -84,8 +84,23 @@ Version 1.1.3 remembers closed messages across restarts; 1.1.4 provides a Restor
 - The software cursor only updates when MoonSR presents: with a game frame, or within about 4 ms polling when
   the game image is static.
 - Animated cursors show their first frame only. Cursor size at high DPI / non-default cursor size is untested.
-- The cursor is not confined to the game window (no `ClipCursor`); moving it outside shows the system cursor at
-  its real position and clicks go to whatever is underneath the click-through output.
+- Cursor confinement (`src/cursor/cursor_confine.h`, "Keep cursor in the game window", default on) limits the cursor to the
+  game's client area while the game is in front and does not cover the output monitor. Consequences and limits:
+  - Title bar, borders and menu bar of a windowed game, notifications and other monitors cannot be reached with the mouse;
+    use Alt+Space, Alt or Alt+Tab, stop scaling (Ctrl+Alt+S, if the hotkey could be registered), or turn the setting off.
+  - Windows moves a cursor that is outside to the nearest edge when the clip is set. A game that recentres the cursor
+    outside its client area would be affected (none known).
+  - A game that calls `ClipCursor(NULL)` all the time is re-clipped at most every 50-100 ms, so the cursor can leave briefly
+    and is brought back. A wider clip the game sets after ours is left alone, so such a game is not confined.
+  - A clip the game sets to exactly its client area cannot be told from ours and is removed when scaling stops.
+  - A clip tightened to a part of the client area is widened to the whole of it when the window moves.
+  - A window move is followed within about 50 ms.
+  - Windows keeps a clip when the process that set it dies. A guard process (a second MoonSR.exe without a window, only
+    while scaling) removes it when MoonSR ends in any way, or after about 2 s without a sign of life. If both are ended
+    together (`taskkill /IM MoonSR.exe`), any change of the foreground window, for example Alt+Tab, removes it.
+  - A game that does not respond for 5 s is not confined until it does.
+  - Not verified: real games, elevated games (menu and move detection may not work), the lock screen and UAC prompt while
+    confined, unplugging a monitor, monitor layouts with gaps, Windows 10.
 - Exclusive-fullscreen games cannot be captured through WGC; use windowed or borderless.
 - When the game image does not change, nothing is presented (the last frame stays on screen).
 - Recovery from device loss is a full pipeline rebuild; the output blanks briefly.
@@ -178,6 +193,17 @@ Still open:
 - AMD and Intel neural rendering on a GPU other than the Upscaling GPU: allowed but not verified on hardware.
 - Frame generation on another GPU: MoonSR (formerly Moon ALSR) then runs its own motion estimator on the main GPU (one extra motion
   analysis per real frame); the remote generator's motion field is not shared across GPUs.
+- Frame generation's hardware acceleration (tensor, matrix or XMX cores): slower than the shaders on the RTX 5060 and RTX A400. Never
+  run on AMD or Intel matrix hardware. Builds without the Vulkan SDK do not contain it. The first use in a session can hitch briefly.
+- Frame generation on another GPU above 50% flow scale uses a faster motion search. Repeating patterns and HUD areas can be slightly
+  worse than at 50% or on a single GPU (synthetic tests; held-out real frames are equal on average).
+- On a single GPU, frame generation's hardware acceleration is not used while MoonSR v2, temporal anti-aliasing or Smart parallax
+  is on, because they read the same motion. No bar is shown then.
+- If MoonSR is killed while the lock screen or a UAC prompt is up, its cursor guard (a second MoonSR.exe) can stay for a while and
+  hold up an update until the desktop is back.
+- Frame generation on a slower second GPU can be choppy with V-Sync although the GPU is fast enough in benchmarks. Owner, ATLYSS
+  1080p, 70 fps, 2x, 140 Hz, RTX A400: smooth to about 35% flow scale, choppy above; fine on the RTX 5060. Reproduced with a test
+  pattern: 126 of 140 fps at 70% flow, 131-135 at 50%, 139.7 at 25%. Cause not found. Lower the flow scale or use the faster GPU.
 - Each GPU switch costs one copy per frame (generated frames included), about 1.3-1.8 ms of latency per 1080p BGRA8
   frame on this machine; measured on idle GPUs only, not under game load.
 - Not verified by interaction: reordering stages with the GPU pickers, dropdown placement, narrow windows, and the
@@ -219,8 +245,22 @@ Still open:
   re-evaluates the cap; no measurement of that is recorded in BENCHMARKS.md.
 - Only the RTX 5060 at 1920x1080 / 144 Hz was measured for these modes. No other GPU, no real game.
 
+## Performance test (Benchmark page, 2026-12-01)
+- The numbers are for a GPU that does nothing else and a test picture, not a game. A game lowers the number of frames that can be
+  generated, and a program that uses the GPU during the test changes the result. MoonSR Spatial and generated frames depend on
+  the picture content (10 to 18% between two test pictures).
+- Upscaling, anti-aliasing and Smart parallax are measured without the capture, the copies between GPUs and the presentation.
+- Neural rendering, a second GPU and hardware acceleration are timed as finished frames, so waits between devices are included.
+  NVIDIA models run in the helper process even where MoonSR would run them in its own.
+- The maximum for Auto is calculated from the two parts for a game at 60 fps. Local frame generation uses the full motion search,
+  a second GPU the faster one above 50% flow.
+- Stopping takes effect between measurements. Starting or ending a vendor runtime cannot be interrupted (775 ms measured).
+- A test with hardware acceleration leaves three handles per run in the process on NVIDIA GPUs (Vulkan side, found 2026-12-01).
+- The clipboard, the Save and the Open folder buttons were not clicked by a person. Not run: AMD and Intel neural rendering,
+  matrix hardware other than NVIDIA's, Windows 10.
+
 ## Settings page and themes (2026-11-22)
-- Retro theme: some long descriptions and the "Auto (target frame rate)" combo label are truncated with an ellipsis.
+- Terminal themes: the "Auto (target frame rate)" combo label is truncated with an ellipsis.
 - Saving the theme choice to `settings.ini`, and the import, export and remove dialogs for themes, were not clicked
   through live. The theme logic is covered by a 36-check self-test (`--test-theme-selftest`) only.
 - The app no longer follows the Windows light/dark setting. The default theme is Windows 11 Dark.

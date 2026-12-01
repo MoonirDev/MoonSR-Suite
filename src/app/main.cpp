@@ -8,6 +8,7 @@
 #include <string>
 
 #include "core/log.h"
+#include "engine/engine.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -33,6 +34,7 @@ void ActivateExistingInstance() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
+    if (int code = 0; moonsr::Engine::RunHelperProcess(code)) return code;
     {
         // Load check for an imported neural runtime (nr_import.cpp, ProbeLoad): a separate process, so a runtime that
         // crashes or hangs while loading cannot take the UI down. No window, no log, no single-instance mutex.

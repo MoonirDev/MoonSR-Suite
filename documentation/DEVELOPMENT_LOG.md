@@ -4,6 +4,65 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-12-01: performance test
+
+- Benchmark page: new Performance section (default). `src/engine/cost_benchmark.*` runs the real passes on a device of their own
+  at MoonSR's GPU priority, on a moving test picture, warmed up and back to back: GPU timestamps (median, p95, disjoint intervals
+  dropped), or completed frames with two in flight for a second GPU, matrix hardware and the neural rendering helper. The features
+  are a registry (`cost_features.cpp`); the selector, table, CSV and test come from it (`ADDING_A_BENCHMARK.md`). The capture-set
+  tools are collapsed under "Image quality tools (advanced)", hidden without tools or sets.
+- Measured, idle GPUs, driver as installed, 1280x720 to 1920x1080 at 50% flow: RTX 5060 and RTX A400 MoonSR v2 1.07 / 6.9 ms, motion
+  analysis 0.40 / 2.4, generated frame 0.13 / 0.97; RTX A400 at 1080p 70% with the RTX 5060 showing the picture about 93 generated
+  fps at 2x. One neural rendering pass 3.9 to 4.4 ms on the RTX 5060, 59 ms on the RTX A400 (FP16 model). Whole test 10 to 14 s.
+- Against the older tools, same GPU and sizes: Lanczos-3 0.13 against 0.12 ms and 0.86 against 0.87; motion analysis within 2%
+  (moonsr_fgbench); a generated frame 10 to 13% lower and MoonSR Spatial 18% lower, because these depend on the picture content
+  (moonsr_bench uses a synthetic landscape). Remote 2x 93 to 94 against 98.6 fps of moonsr_remote_fg_bench (other content, no wait).
+- `moonsr_cost_benchmark_smoke` on three GPUs: registry, percent and CSV maths, every feature runs or gives a reason, cost rises
+  with resolution and flow scale, two runs within 1.5% above 0.2 ms, stop within 130 ms (775 ms in neural rendering), no live
+  Direct3D objects in a Debug build (the check fails when a device is leaked on purpose).
+
+## 2026-11-30: Cursor stays in the game window (1.3.0)
+
+- While scaling runs and the game is in front, the cursor is confined to the game's client area (the region the scaled image
+  is made from). New setting "Keep cursor in the game window" (Upscaling page, default on): people who use a second monitor
+  need a way out. Nothing changes for a game that covers its output monitor.
+- Measured first: Windows keeps a clip after the process that set it exits, is terminated or crashes (four of four cases).
+  Hence the guard process, without which nothing is confined.
+- Own watcher thread (WinEvents plus a 50 ms poll in front, 250 ms otherwise); the pipeline thread does no clip work.
+- Test `moonsr_cursor_confine_smoke` (real `GetClipCursor`, moonsr_testpattern windows, two monitors at 96 and 144 dpi).
+  31 deliberately broken variants were all caught. MoonSR.exe itself: stop, close and terminate checked. Two review rounds.
+  Limits and unverified points: KNOWN_ISSUES.md.
+
+## 2026-11-30: shared-sample refinement and matrix hardware
+
+- `fg_refine_shared_cs.hlsl` replaces the refinement of the fast search tier (frame generation on another GPU above 50% flow): the
+  16 cells of a block share their nine samples, and the sub-pixel step is Lucas-Kanade. RTX A400, 1080p, 70% flow: refinement 2.24
+  to 1.39 ms (precise 3.00 to 1.79). Held-out PSNR (69 triplets, 5 sets): mean +0.014 dB, worst set -0.017 (precise +0.006, -0.026).
+  Not uniformly better: HUD area of synthetic hud_pan -1.5 to -16.3 dB (lowest value 51.6 dB), pan_subpx up to -0.22 dB, single
+  frames up to -0.56 dB. Single-GPU output with the hardware option off: 4528 of 4528 images identical to 1.2.3.
+- Matrix hardware backend (`matrix_refine.cpp`, owner's request): the same refinement with VK_KHR_cooperative_matrix through
+  shared textures and fences; shaders are the fallback for every failure. The toggle is off by default because it is SLOWER on both
+  tested GPUs. RTX 5060 + RTX A400, 70% flow, generated fps, three runs: shaders 97.8/97.3/97.4, matrix 93.1/92.5/92.6; precise
+  93.8/93.5/93.4 and 84.9/88.0/87.2. RTX 5060 alone: 11 to 21% slower. The multiply is cheap; sampling and the round trip are not.
+- Not used while MoonSR v2, temporal anti-aliasing or Smart parallax read a local generator's motion.
+- Checked: matrix_refine_smoke with validation (0 messages), six injected failures per GPU, remote_fg_smoke on six pairs. Only
+  NVIDIA hardware ran it. AMD and Intel matrix hardware: written to the standard, never run.
+
+## 2026-11-30: frame generation on a second GPU
+
+- Remote generators use a faster search above 50% flow scale (`FrameGenSettings::fastSearch`; single-GPU output unchanged: 1170 of
+  1170 images identical to 1.2.3 on the RTX 5060 and the RTX A400).
+- Tried: the other GPU analyses, the main GPU draws, only the motion (`MotionPacket`) crosses back (`drawOnMain`). A switch for it
+  was built and removed (owner's decision): the GPU chosen for Frame generation does all of its work. The engine never uses
+  `drawOnMain`; it remains for the tests and the benchmark. "Option" below means this.
+- RTX 5060 + RTX A400, 1080p, 70% flow, `moonsr_remote_fg_bench --realtime`, two runs, generated fps: default 91.7/91.4, option
+  119.6/119.9; `--precise` 83.2/83.1 and 108.5/109.3. Measured cost on the 5060 per pair: 0.62 -> 0.93 ms.
+- Game test (Cyberpunk 2077, owner, hidden order). Uncapped 1080p, about 42 fps, two runs each: game fps 42/41 against 41/41
+  with the option, latency 15.3/14.9 -> 12.6/12.4 ms, displayed fps equal, feel 5/5 against 4/5 (missed the preset feel rule).
+  Capped at 70 fps, 720p to 1080p: displayed 109 -> 137; one of the two baseline runs was invalid.
+- Verified: remote_fg_smoke on six GPU pairs and with CPU staging; failure paths by three deliberate breaks, all detected (with the switch, before its removal).
+  NVIDIA pairs bit-identical; NVIDIA/AMD differ by at most 9 levels. Intel and real AMD dGPUs not tested.
+
 ## 2026-11-29: 1 ms timer while a cross-GPU link exists
 
 - `CrossAdapterLink` holds a 1 ms timer period (and opts out of Windows 11's timer throttling) while a link exists. With the

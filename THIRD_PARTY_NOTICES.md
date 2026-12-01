@@ -23,6 +23,8 @@ folder and the build files), as GPL-3.0 requires. Distributing MoonSR without th
 
 ## Referenced, not included
 
+- Vulkan headers and glslc ([Vulkan SDK](https://vulkan.lunarg.com/)): optional, used only to build frame generation's hardware
+  acceleration. Nothing from the SDK is included; `vulkan-1.dll` comes with the graphics driver.
 - [DLSS5_INTEL](https://github.com/geladons/DLSS5_INTEL) (Apache-2.0): the Intel backend calls its `d5c_chain.dll`
   through function signatures declared in `addons/moonsr_nr_bridge/intel_model.h`. No code from it is included.
 - Vendor runtimes and models (NVIDIA `nvngx_dlssnr.dll`, AMDNR `LmxxfNrRuntime`, DLSS5_INTEL weights) are supplied

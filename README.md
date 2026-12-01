@@ -1,6 +1,6 @@
 # MoonSR Suite
 
-**Version 1.2.3**
+**Version 1.3.0**
 
 MoonSR brings upscaling, frame generation, and neural rendering (plus more to come) to any game, program or window.
 It then shows the result in a borderless window at monitor resolution. It runs on Windows 10/11 and works across 
@@ -17,6 +17,8 @@ It is an experimental personal project. Quality and speed claims come only from 
 - **Notices:** closed notices and warnings stay dismissed across restarts. Restore them with the Restore notices button in Settings.
 
 - **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software.
+- **Cursor:** stays inside a windowed game while it is in front, so it cannot slide off it in menus (Alt+Tab or Ctrl+Alt+S
+  frees it; can be turned off on the Upscaling page; limits in [KNOWN_ISSUES](documentation/KNOWN_ISSUES.md)).
 - **Upscaling:** Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial (edge-adaptive) and MoonSR v2
   (temporal reconstruction from estimated motion), plus sharpening.
 - **Frame generation:** Fixed mode (2X to 20X) or Auto mode (type a target frame rate; MoonSR generates as many
@@ -31,6 +33,9 @@ It is an experimental personal project. Quality and speed claims come only from 
   - Intel: the DLSS5_INTEL runtime (experimental and far from real time).
 
   See [documentation/NR_BRIDGE.md](documentation/NR_BRIDGE.md).
+- **Frame generation hardware acceleration (experimental, off by default):** runs part of the motion analysis on NVIDIA tensor
+  cores, AMD matrix cores or Intel XMX cores, with shaders as the fallback. A bar on the page shows when it is really in use. It
+  is slower than the shaders on the two NVIDIA GPUs tested, and untested on AMD and Intel.
 - **GPU per stage:** on the Load order page, each stage (neural rendering, frame generation, upscaling,
   anti-aliasing, Smart parallax) can run on
   its own GPU; frames are copied between GPUs where consecutive stages differ. NVIDIA neural rendering on a second GPU
@@ -47,7 +52,10 @@ It is an experimental personal project. Quality and speed claims come only from 
   sits after upscaling in Load order, and can run on its own GPU. A ground-truth benchmark (`moonsr_bench --aa-suite` /
   `--aa-sweep`) ranks settings and writes a visual review pack. See the
   [anti-aliasing design note](documentation/research/anti_aliasing.md).
-- **Themes:** Windows 11 Light, Windows 11 Dark, Retro and Retro Amber, plus your own `.moontheme` files
+- **Benchmark:** measures what each feature costs on the GPU you choose, in milliseconds and as a share of that GPU at your
+  target frame rate: upscaling between common resolutions, frame generation (and how many frames per second the GPU can
+  generate), each neural rendering pass, anti-aliasing and Smart parallax. Results can be copied or saved as CSV.
+- **Themes:** Windows 11 Light, Windows 11 Dark, Terminal and Amber Terminal, plus your own `.moontheme` files
   ([documentation/THEMES.md](documentation/THEMES.md)). Optional transparency, glow and animations.
 - **Notices and warnings:** close them with the × button. They briefly shrink and fade when visual effects are on.
 - **Output window:** stays directly above the game, so other windows can be placed over it. MoonSR can close to the
@@ -85,6 +93,7 @@ the newer installer and run it. Your settings are kept.
 - Windows 10 or 11. A Direct3D 11 GPU (feature level 11_0, Shader Model 5.0).
 - To build: Visual Studio with the C++ desktop workload (developed with Visual Studio 2026, MSVC 14.52; C++20), CMake
   3.24+, Ninja and the Windows SDK (for `fxc`). `tools\build.ps1` finds Visual Studio with `vswhere`.
+  Optional: the Vulkan SDK 1.3.290+ for frame generation's hardware acceleration.
 
 ## Build
 
@@ -110,6 +119,11 @@ Binaries are written to `build\main\bin`:
 
 ## Releases
 
+- **1.3.0** (2026-12-01): frame generation on a second GPU is faster above 50% flow scale (RTX 5060 + RTX A400, 1080p, 70%: about
+  67 to 97 generated frames per second in a benchmark; with V-Sync it can still be choppy, see the known issues). New performance
+  test on the Benchmark page. Subtext wraps; the Retro themes are now Terminal and Amber Terminal. The cursor stays inside the game window while scaling. Adds experimental hardware
+  acceleration for frame generation (tensor, matrix or XMX cores), off by default: it is slower than the shaders on the two
+  GPUs tested. None of this has been measured in games by the final build.
 - **1.2.3** (2026-11-29): fixes a delay of up to about 15 ms per frame that could occur under some conditions when a
   stage runs on another GPU. Measured in a transfer benchmark; how often it
   happens in games is not known.

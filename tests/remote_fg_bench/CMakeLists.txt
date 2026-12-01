@@ -1,0 +1,2 @@
+add_executable(moonsr_remote_fg_bench main.cpp)
+target_link_libraries(moonsr_remote_fg_bench PRIVATE moonsr_engine)

@@ -10,6 +10,7 @@ namespace moonsr::app::ui {
 
 namespace {
 constexpr float kRowPadX = 16.0f;
+constexpr float kDescLine = 18.0f; // one line of subtext
 constexpr float kTileMinWidth = 172.0f;
 constexpr float kTileHeight = 88.0f;
 constexpr float kTileGap = 8.0f;
@@ -32,10 +33,11 @@ void Details::SetVisible(size_t i, bool visible) {
     }
 }
 
-void Page::AddSection(const std::wstring& text) {
+bool* Page::AddSection(const std::wstring& text) {
     Item& it = items_.emplace_back();
     it.kind = Item::Kind::Section;
     it.text = text;
+    return &it.sectionVisible;
 }
 
 Card& Page::AddCard() {
@@ -96,7 +98,7 @@ float Page::Layout(const Gfx& g, float width) {
         it.w = width;
         switch (it.kind) {
         case Item::Kind::Section:
-            it.h = kSectionHeight;
+            it.h = it.sectionVisible ? kSectionHeight : 0.0f;
             y += it.h;
             break;
         case Item::Kind::Info: {
@@ -129,7 +131,7 @@ float Page::Layout(const Gfx& g, float width) {
                 for (char h : it.details.hidden) shown += h ? 0 : 1;
                 it.h = static_cast<float>(shown) * kDetailLineHeight;
             }
-            y += it.h + metric::kItemGap;
+            if (it.h > 0.0f) y += it.h + metric::kItemGap;
             break;
         case Item::Kind::Free: {
             if (!it.free->visible) {
@@ -150,7 +152,6 @@ float Page::Layout(const Gfx& g, float width) {
                     r.h = 0.0f;
                     continue;
                 }
-                r.h = r.height > 0.0f ? r.height : (r.desc.empty() ? metric::kRowHeight : metric::kRowHeightDesc);
                 // Control widths; shrink the widest combo box when the text column would get too narrow.
                 std::vector<float> ws;
                 float total = 0.0f;
@@ -169,6 +170,16 @@ float Page::Layout(const Gfx& g, float width) {
                         if (ws[i] > ws[widest]) widest = i;
                     if (dynamic_cast<ComboBox*>(r.ctrls[widest].first) || dynamic_cast<Slider*>(r.ctrls[widest].first))
                         ws[widest] = std::max(150.0f, ws[widest] - deficit);
+                }
+                r.h = r.height > 0.0f ? r.height : (r.desc.empty() ? metric::kRowHeight : metric::kRowHeightDesc);
+                // Subtext that does not fit on one line wraps, and the row grows with it.
+                r.descH = kDescLine;
+                if (!r.desc.empty()) {
+                    float left = width - kRowPadX;
+                    for (const float cw : ws) left -= cw + 8.0f;
+                    if (!ws.empty()) left += 8.0f; // the gap is between the controls only
+                    r.descH = std::max(kDescLine, std::ceil(g.MeasureHeight(r.desc, Font::Caption, left - 16.0f - textLeft)));
+                    r.h += r.descH - kDescLine;
                 }
                 float x = width - kRowPadX;
                 for (size_t i = r.ctrls.size(); i-- > 0;) {
@@ -218,10 +229,10 @@ void Page::DrawCard(Canvas& c, const Palette& p, const Gfx& g, const Item& it) {
         if (r.desc.empty()) {
             c.Text(r.title, Rect{tx, top, right, top + r.h}, Font::Body, tc);
         } else {
-            const float blockH = 20.0f + 18.0f;
+            const float blockH = 20.0f + r.descH;
             const float by = top + (r.h - blockH) * 0.5f;
             c.Text(r.title, Rect{tx, by, right, by + 20.0f}, r.hero ? Font::BodyStrong : Font::Body, tc);
-            c.Text(r.desc, Rect{tx, by + 20.0f, right, by + 20.0f + 18.0f}, Font::Caption, sc);
+            c.Text(r.desc, Rect{tx, by + 20.0f, right, by + 20.0f + r.descH}, Font::Caption, sc, HAlign::Left, true);
         }
     }
     for (const Row& r : it.card.rows)
@@ -231,6 +242,7 @@ void Page::DrawCard(Canvas& c, const Palette& p, const Gfx& g, const Item& it) {
 }
 
 void Page::DrawDetails(Canvas& c, const Palette& p, const Gfx& g, const Item& it) {
+    if (it.h <= 0.0f) return;
     const Rect card{0, it.y, it.w, it.y + it.h};
     c.FillRound(card, metric::kCardRadius, p.cardFill);
     c.StrokeRound(card, metric::kCardRadius, p.cardStroke);
@@ -252,6 +264,7 @@ void Page::Draw(Canvas& c, const Palette& p, const Gfx& g) {
     for (Item& it : items_) {
         switch (it.kind) {
         case Item::Kind::Section:
+            if (!it.sectionVisible) break;
             if (p.promptHeaders) {
                 std::wstring up = it.text;
                 for (wchar_t& ch : up) ch = static_cast<wchar_t>(std::towupper(ch));

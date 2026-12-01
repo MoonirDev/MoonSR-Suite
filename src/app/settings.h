@@ -33,6 +33,7 @@ struct AppSettings {
     int sharpnessPercent = 0; // 0..100
     bool vsync = false;
     bool showCursor = true;
+    bool confineCursor = true;
     std::wstring theme = L"dark";   // [App] Theme: light | dark | retro or the file stem of an imported theme
     bool closeToTray = false;       // window close hides to the notification area instead of exiting
     bool neuralSetupCollapsed = false;  // Neural rendering page: setup details hidden (only offered once everything is ready)
@@ -46,6 +47,7 @@ struct AppSettings {
     int frameGenTargetFps = 120;  // Auto: desired frames per second, 30..1000
     int frameGenFlowPercent = 50; // 25..100 in steps of 5
     bool frameGenHudProtection = true;
+    bool frameGenHardware = false; // FrameGenSettings::hardwareAcceleration
     // Neural rendering (user-supplied model; see ModelStore)
     bool neuralRendering = false;
     std::wstring neuralModelId;
@@ -70,6 +72,14 @@ struct AppSettings {
     bool aaProtectHud = true;
     // Processing order, e.g. "neural,framegen,upscaling,aa,relief"; empty / invalid = default
     std::wstring pipelineOrder;
+    // Benchmark page, Performance ([Benchmark]). 0 = automatic (the monitor).
+    GpuPref benchGpu;
+    int benchFromWidth = 1280, benchFromHeight = 720;
+    int benchToWidth = 0, benchToHeight = 0;
+    int benchTargetFps = 0;
+    int benchFlowPercent = 50;        // 25..100 in steps of 5
+    int benchPasses = 3;              // neural rendering passes, 1..20
+    std::wstring benchGroup;          // what to test; empty = everything
     // Window position (top-left, virtual-desktop pixels)
     bool hasWindowPos = false;
     int windowX = 0;

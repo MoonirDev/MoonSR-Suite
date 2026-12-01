@@ -27,11 +27,46 @@ enum class FrameGenQuality : uint32_t {
     Quality,
 };
 
+// Matrix hardware that ran the motion analysis of the newest pair (the name each vendor uses for it).
+enum class FrameGenAcceleration : uint32_t {
+    None = 0, // ordinary shader units only
+    TensorCore, // NVIDIA
+    MatrixCore, // AMD
+    XmxCore, // Intel
+};
+
+// The kind a GPU of this vendor has, if it has any. A backend reports this for the device it runs on (the GPU chosen for
+// frame generation, not the main one). Other vendors: None, so nothing is ever claimed for them.
+constexpr FrameGenAcceleration MatrixHardwareOf(Vendor vendor) {
+    switch (vendor) {
+    case Vendor::Nvidia: return FrameGenAcceleration::TensorCore;
+    case Vendor::Amd: return FrameGenAcceleration::MatrixCore;
+    case Vendor::Intel: return FrameGenAcceleration::XmxCore;
+    default: return FrameGenAcceleration::None;
+    }
+}
+
+// Text of the status bar; null = no bar.
+constexpr const wchar_t* AccelerationBarText(FrameGenAcceleration a) {
+    switch (a) {
+    case FrameGenAcceleration::TensorCore: return L"Tensor core hardware acceleration active";
+    case FrameGenAcceleration::MatrixCore: return L"Matrix core hardware acceleration active";
+    case FrameGenAcceleration::XmxCore: return L"XMX core hardware acceleration active";
+    default: return nullptr;
+    }
+}
+
 struct FrameGenSettings {
     FrameGenQuality quality = FrameGenQuality::Performance;
     float flowScale = 0.5f;      // resolution of motion estimation relative to the frame, 0.25 .. 1.0
     bool hudProtection = true;   // keep static overlay regions (HUD, text) from being warped
     bool preciseMotion = false;  // refine subpixel motion for higher frame-generation multipliers
+    // Above 50% flow scale, Performance: no finest-level search, refinement with nine candidates and one sub-pixel step
+    // instead. Set by RemoteFrameGenerator only: a local generator's field also feeds MoonSR v2, anti-aliasing and
+    // parallax, which must not change with it.
+    bool fastSearch = false;
+    // Run part of the motion analysis on the GPU's matrix hardware when it has any and that works; shaders otherwise.
+    bool hardwareAcceleration = false;
     bool operator==(const FrameGenSettings&) const = default;
 };
 
@@ -73,6 +108,16 @@ struct MotionFieldView {
     uint32_t sceneCutIndex = 0;
 };
 
+// Motion analysis of one pair in a form that can cross devices. Any provider of motion may fill it (this generator's
+// shaders on another GPU, or a hardware-accelerated or neural estimator); interpolation does not know where it came from.
+//   field: RGBA32F, cells.width x (2 * cells.height + 1). Rows 0 .. h-1 = slice 0 and h .. 2h-1 = slice 1 of
+//          MotionFieldView::flow (same units); texel (0, 2h).x > 0.5 = the pair is a scene cut.
+//   mask:  R8 static-overlay mask at frame size, or null when HUD protection is off.
+struct MotionPacket {
+    ID3D11Texture2D* field = nullptr;
+    ID3D11Texture2D* mask = nullptr;
+};
+
 class FrameGenerator {
 public:
     static std::unique_ptr<FrameGenerator> Create(GpuDevice& device, std::wstring& error);
@@ -90,6 +135,9 @@ public:
 
     virtual FramePairInfo PairInfo() const = 0;
 
+    // What really ran the analysis of the newest pair: None before the first one, after Reset and whenever shaders did it.
+    virtual FrameGenAcceleration Acceleration() const { return FrameGenAcceleration::None; }
+
     // History access: index 0 = newest real frame, 1 = the one before. Null if not available.
     // Textures are BGRA8 UNORM at frame size, shader-resource bindable, whole texture valid.
     virtual ID3D11Texture2D* RealFrame(uint32_t index) const = 0;
@@ -106,6 +154,14 @@ public:
 
     // Motion analysis of the newest pair for other GPU stages. See MotionFieldView.
     virtual MotionFieldView MotionField() const = 0;
+
+    // Split operation: analysis on one device, interpolation on another (RemoteFrameGenerator). Exporter: PushFrame, then
+    // ExportMotion; the textures stay owned by the generator and valid until the next PushFrame / Reset / SetSettings.
+    // Importer: PushFrameOnly (history without analysis), then ImportMotion with textures of its own device; Interpolate
+    // works only after it. Both sides need the same settings and frame sizes. False: not supported, or no valid pair.
+    virtual bool ExportMotion(MotionPacket&) { return false; }
+    virtual bool PushFrameOnly(ID3D11Texture2D*, const RectI&, int64_t) { return false; }
+    virtual bool ImportMotion(const MotionPacket&) { return false; }
 
     // Diagnostic output instead of the interpolated colour (for tools and tuning).
     virtual void SetDebugView(FrameGenDebugView view) = 0;
