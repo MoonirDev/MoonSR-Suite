@@ -2,6 +2,7 @@
 add_library(moonsr_framegen STATIC
     frame_generator.cpp
     frame_generator.h
+    motion_estimator.h
     matrix_refine.cpp
     matrix_refine.h
 )

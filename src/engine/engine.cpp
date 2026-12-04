@@ -98,28 +98,31 @@ struct Engine::Impl {
     bool fgIsRemote = false;
     GpuDevice& NrDevice() { return nrDevice ? *nrDevice : *device; }
 
-    // Creates the frame generator. It runs on the frame-generation GPU only when it generates frames; when it exists
-    // just as Moon ALSR's motion estimator (multiplier 1) it stays on the main device next to ALSR.
-    std::unique_ptr<FrameGenerator> CreateGenerator(bool generating, std::wstring& error) {
-        fgIsRemote = fgDevice && generating;
+    std::unique_ptr<FrameGenerator> CreateGenerator(std::wstring& error) {
+        fgIsRemote = fgDevice != nullptr;
         return fgIsRemote ? CreateRemoteFrameGenerator(*device, *fgDevice, false, error) : FrameGenerator::Create(*device, error);
     }
 
-    // The generator whose motion field Moon ALSR reads for this real frame. A remote generator does not share its
-    // motion field across GPUs, so the frame is also pushed into a local motion estimator on the main device.
-    FrameGenerator* LocalMotionSource(ID3D11Texture2D* input, const RectI& rect, int64_t qpc) {
-        if (!fgIsRemote) return fg.get();
+    MotionEstimator* PushAlsrMotion(ID3D11Texture2D* input, const RectI& rect, int64_t qpc) {
         if (!alsrMotion && !alsrMotionFailed) {
-            std::wstring e;
-            alsrMotion = FrameGenerator::Create(*device, e);
-            if (!alsrMotion) { alsrMotionFailed = true; MSR_LOG_ERROR(L"MoonSR motion estimator unavailable: {}", e); }
+            std::wstring error;
+            alsrMotion = MotionEstimator::Create(*device, error);
+            if (!alsrMotion) {
+                alsrMotionFailed = true;
+                MSR_LOG_ERROR(L"MoonSR motion estimator unavailable: {}", error);
+            }
         }
-        return alsrMotion && alsrMotion->PushFrame(input, rect, qpc) ? alsrMotion.get() : nullptr;
+        if (!alsrMotion) return nullptr;
+        alsrMotion->SetSettings(alsrMotionSettings);
+        if (alsrMotion->PushFrame(input, rect, qpc)) return alsrMotion.get();
+        alsrMotion->Reset();
+        return nullptr;
     }
 
     bool AnyDeviceLost() const {
         if (device && device->DeviceStatus() != S_OK) return true;
         if (ownedReliefDevice && ownedReliefDevice->DeviceStatus() != S_OK) return true;
+        if (ownedAaDevice && ownedAaDevice->DeviceStatus() != S_OK) return true;
         for (const auto& d : extraDevices)
             if (d->DeviceStatus() != S_OK) return true;
         return false;
@@ -130,8 +133,10 @@ struct Engine::Impl {
         for (const PipelineStage stage : order.stages) {
             const GpuDevice* selected = stage == PipelineStage::FrameGeneration ? fgDevice
                                       : stage == PipelineStage::NeuralRendering ? nrDevice
-                                      : stage == PipelineStage::Relief ? reliefDevice : nullptr;
+                                      : stage == PipelineStage::Relief ? reliefDevice
+                                      : stage == PipelineStage::AntiAliasing ? aaDevice : nullptr;
             if (stage == PipelineStage::Relief && !relief) continue;
+            if (stage == PipelineStage::AntiAliasing && !aa) continue;
             if (!text.empty()) text += L" > ";
             const GpuDevice* gpu = selected ? selected : device.get();
             text += std::format(L"{}: {}{}", Engine::StageName(stage), gpu->Info().name,
@@ -327,7 +332,7 @@ struct Engine::Impl {
     std::unique_ptr<AaPass> aa;
     std::unique_ptr<CrossAdapterLink> aaUpload, aaDownload;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> aaInput, aaOutput;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> aaInputSrv, aaOutputSrv;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> aaInputSrv;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> aaOutputRtv;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> aaComposedTex;   // what the next stage reads after an in-scene AA
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> aaComposedSrv;
@@ -336,14 +341,16 @@ struct Engine::Impl {
     bool aaFailed = false, aaCopyFailed = false, aaCopyProblem = false;
     bool aaBeforeScale = false;      // positioned before upscaling: the filter width follows output pixels
     bool aaInScene = false;          // positioned after upscaling: runs on the kept scene in ComposeAndPresent
+    bool reliefBeforeSceneAa = false;
     bool pendingAaDone = false;
     AaSettings appliedAa;
     ScaleSettings aaScaleSettings;
-    // Motion for the frame currently being presented. Built once per pending frame from the local frame generator;
-    // only Temporal consumes it. false means "do not pass motion" (non-temporal, or AA runs before the generator has
-    // analysed this frame).
-    AaMotionInput aaFrameMotion;
-    bool aaFrameMotionReady = false;
+    std::unique_ptr<MotionEstimator> aaMotion;
+    bool aaMotionFailed = false;
+    bool aaRealFrame = true;
+    int64_t aaFrameQpc = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> aaSceneOutput; // reused for cursor-only redraws
+    bool aaScenePrepared = false;
 
     // Scene routing: the software cursor and relief both need the finished image in `scene`.
     bool WantScene() const { return cursor != nullptr || reliefInScene || aaInScene; }
@@ -567,9 +574,10 @@ struct Engine::Impl {
     void ReleaseAa() {
         if (aa && scale) scale->ResetSourceCache();
         aa.reset();
+        aaMotion.reset();
+        aaSceneOutput.Reset();
         aaInputSrv.Reset();
         aaInput.Reset();
-        aaOutputSrv.Reset();
         aaOutputRtv.Reset();
         aaOutput.Reset();
         aaComposedSrv.Reset();
@@ -583,8 +591,8 @@ struct Engine::Impl {
         aaCopyFailed = aaCopyProblem = false;
         aaInScene = false;
         pendingAaDone = false;
-        aaFrameMotion = AaMotionInput{};
-        aaFrameMotionReady = false;
+        aaMotionFailed = false;
+        aaScenePrepared = false;
         appliedAa = AaSettings{};
         if (!cursor && !reliefInScene) {
             sceneSrv.Reset();
@@ -648,6 +656,8 @@ struct Engine::Impl {
         }
         if (aa && !(requested == appliedAa)) {
             aa->SetSettings(requested);
+            aaMotion.reset();
+            aaMotionFailed = false;
             appliedAa = requested;
         }
     }
@@ -656,6 +666,10 @@ struct Engine::Impl {
         if (!aaCopyFailed) MSR_LOG_WARN(L"Anti-aliasing frame transfer or target failed: {}", error);
         aaCopyFailed = true;
         aaCopyProblem = true;
+        if (aaMotion && aaRealFrame) {
+            aaMotion->Reset();
+            aa->Reset();
+        }
     }
 
     bool EnsureAaTargets(Size size, DXGI_FORMAT format) {
@@ -663,7 +677,6 @@ struct Engine::Impl {
         aaApplySize = {};
         aaInputSrv.Reset();
         aaInput.Reset();
-        aaOutputSrv.Reset();
         aaOutputRtv.Reset();
         aaOutput.Reset();
         aaComposedSrv.Reset();
@@ -679,7 +692,6 @@ struct Engine::Impl {
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         if (SUCCEEDED(hr)) hr = aaDevice->Device()->CreateTexture2D(&td, nullptr, &aaOutput);
         if (SUCCEEDED(hr)) hr = aaDevice->Device()->CreateRenderTargetView(aaOutput.Get(), nullptr, &aaOutputRtv);
-        if (SUCCEEDED(hr)) hr = aaDevice->Device()->CreateShaderResourceView(aaOutput.Get(), nullptr, &aaOutputSrv);
         if (FAILED(hr)) {
             LogAaCopyFailure(HrToString(hr));
             return false;
@@ -712,23 +724,52 @@ struct Engine::Impl {
         if (!EnsureAaTargets(size, desc.Format)) return nullptr;
         const D3D11_BOX crop{static_cast<UINT>(sourceRect.left), static_cast<UINT>(sourceRect.top), 0,
                              static_cast<UINT>(sourceRect.right), static_cast<UINT>(sourceRect.bottom), 1};
-        aaDevice->Context()->CopySubresourceRegion(aaInput.Get(), 0, 0, 0, 0, source, 0, &crop);
-        AaMotionInput motion;
-        const AaMotionInput* motionPtr = nullptr;
-        if (aaFrameMotionReady) {
-            motion = aaFrameMotion;
-            if (motion.flow && motion.frameSize.width && motion.frameSize.height) {
-                const float sx = static_cast<float>(contentInRect.Width()) /
-                                 static_cast<float>(motion.frameSize.width);
-                const float sy = static_cast<float>(contentInRect.Height()) /
-                                 static_cast<float>(motion.frameSize.height);
-                motion.stageScale = std::clamp(0.5f * (sx + sy), 0.05f, 16.0f);
-            }
-            motionPtr = &motion;
+        ID3D11ShaderResourceView* sourceSrv = nullptr;
+        if (!aaUpload && source == scene.Get() && rect == full && EnsureSceneSrv()) {
+            sourceSrv = sceneSrv.Get();
+        } else {
+            aaDevice->Context()->CopySubresourceRegion(aaInput.Get(), 0, 0, 0, 0, source, 0, &crop);
+            source = aaInput.Get();
+            sourceSrv = aaInputSrv.Get();
         }
-        if (!aa->Apply(aaInputSrv.Get(), size, aaOutputRtv.Get(), size, contentInRect, outputPixelScale,
-                       motionPtr))
+        AaMotionInput motion;
+        motion.realFrame = aaRealFrame;
+        if (appliedAa.mode == AaMode::Temporal && aaRealFrame && appliedAa.strength > 0.0f &&
+            appliedAa.debugView != AaDebugView::EdgeMask && appliedAa.debugView != AaDebugView::BlendWeight) {
+            if (!aaMotion && !aaMotionFailed) {
+                aaMotion = MotionEstimator::Create(*aaDevice, error, false);
+                if (aaMotion) {
+                    FrameGenSettings settings;
+                    settings.flowScale = appliedAa.quality == AaQuality::Quality ? 0.5f : 0.25f;
+                    settings.preciseMotion = appliedAa.quality != AaQuality::Performance;
+                    settings.hudProtection = appliedAa.protectHud;
+                    aaMotion->SetSettings(settings);
+                } else {
+                    aaMotionFailed = true;
+                    MSR_LOG_WARN(L"Anti-aliasing motion estimator unavailable: {}", error);
+                }
+            }
+            if (aaMotion) {
+                if (aaMotion->PushFrame(source, contentInRect, aaFrameQpc)) {
+                    const auto field = aaMotion->MotionField();
+                    motion.flow = field.flow;
+                    motion.cells = field.cells;
+                    motion.cellSizePx = field.cellSizePx;
+                    motion.frameSize = aaMotion->FrameSize();
+                    motion.staticMask = field.staticMask;
+                    motion.stats = field.stats;
+                    motion.sceneCutIndex = field.sceneCutIndex;
+                    motion.seedHistory = true;
+                } else {
+                    aaMotion->Reset();
+                }
+            }
+        }
+        if (!aa->Apply(sourceSrv, size, aaOutputRtv.Get(), size, contentInRect, outputPixelScale, &motion)) {
+            if (aaMotion) aaMotion->Reset();
+            aa->Reset();
             return nullptr;
+        }
         aaCopyProblem = false;
         if (!aaDownload) return aaOutput.Get();
         ID3D11Texture2D* result = aaDownload->Transfer(aaOutput.Get(), full, error);
@@ -803,14 +844,10 @@ struct Engine::Impl {
     };
     std::unique_ptr<FrameGenerator> fg;
 
-    // MoonSR temporal upscaler (internal name Moon ALSR). It needs the generator as its motion estimator, so the
-    // generator also runs when frame generation
-    // is off but ALSR is selected. Real frames: AlsrUpscaler::Render once per PushFrame into alsrOut. Generated
-    // frames: RenderSingle into alsrGen. Both are destination-rectangle sized and are then copied 1:1.
+    // MoonSR temporal upscaler (ALSR) owns motion history when its input is separate from frame generation.
     std::unique_ptr<AlsrUpscaler> alsr;
-    // When ALSR precedes frame generation, its motion field must be measured on the original-sized input,
-    // independently of the generator that interpolates the upscaled result.
-    std::unique_ptr<FrameGenerator> alsrMotion;
+    std::unique_ptr<MotionEstimator> alsrMotion;
+    FrameGenSettings alsrMotionSettings;
     bool alsrMotionFailed = false;
     bool alsrFailed = false;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> alsrOut, alsrGen;
@@ -818,6 +855,7 @@ struct Engine::Impl {
     Size alsrSize;
     bool pendingAlsr = false; // the real frame of the current schedule was reconstructed by ALSR
     bool pendingAlsrAfterNeural = false;
+    bool directAlsr = false;
 
     bool EnsureAlsrTargets(Size size) {
         if (alsrOut && alsrGen && alsrSize == size) return true;
@@ -860,6 +898,7 @@ struct Engine::Impl {
         alsrSize = {};
         pendingAlsr = false;
         pendingAlsrAfterNeural = false;
+        directAlsr = false;
         if (scale) scale->ResetSourceCache();
     }
     bool fgCreateFailed = false;
@@ -1339,6 +1378,8 @@ struct Engine::Impl {
         if (ok && toScene) {
             sceneValid = true;
             sceneDestRect = destRect;
+            aaScenePrepared = false;
+            aaSceneOutput.Reset();
         }
         return ok;
     }
@@ -1517,6 +1558,8 @@ struct Engine::Impl {
         if (useScene) {
             sceneValid = true;
             sceneDestRect = destRect;
+            aaScenePrepared = false;
+            aaSceneOutput.Reset();
             reliefPhase = 1.0f; // this path only shows real frames
             return ComposeAndPresent(cursorState);
         }
@@ -1550,19 +1593,27 @@ struct Engine::Impl {
         return true;
     }
 
-    // Brings the kept scene to the back buffer (through anti-aliasing and Smart parallax when they are on, else a plain
-    // copy), draws the software cursor on top and presents. Both filters run before the cursor and the frame counter
-    // (PresentBackBuffer), so neither overlay is filtered, and a cursor-only re-composite re-applies them to the same
-    // frame. Anti-aliasing is positioned after upscaling by default, so it runs here on the finished image.
+    void PrepareSceneAa() {
+        if (aaScenePrepared) return;
+        aaScenePrepared = true;
+        if (!aaInScene || !aa) return;
+        const RectI full{0, 0, static_cast<int32_t>(sceneSize.width), static_cast<int32_t>(sceneSize.height)};
+        ID3D11Texture2D* input = scene.Get();
+        if (reliefBeforeSceneAa) {
+            if (auto* shaded = RenderRelief(input, full, sceneDestRect, reliefPhase)) input = shaded;
+        }
+        if (auto* filtered = RenderAa(input, full, sceneDestRect)) aaSceneOutput = filtered;
+        else if (input != scene.Get()) aaSceneOutput = input;
+    }
+
+    // Compose the retained scene before drawing the cursor and frame counter.
     PresentStatus ComposeAndPresent(const CursorState& state) {
         ID3D11RenderTargetView* bb = presenter->BackBufferRtv();
         bool applied = false;
-        ID3D11Texture2D* composed = scene.Get();
+        PrepareSceneAa();
+        ID3D11Texture2D* composed = aaInScene && aaSceneOutput ? aaSceneOutput.Get() : scene.Get();
         const RectI full{0, 0, static_cast<int32_t>(sceneSize.width), static_cast<int32_t>(sceneSize.height)};
-        if (aaInScene && aa && !pendingAaDone) {
-            if (auto* processed = RenderAa(scene.Get(), full, sceneDestRect)) composed = processed;
-        }
-        if (reliefInScene && relief && reliefAnalysed) {
+        if (reliefInScene && relief && reliefAnalysed && !(aaInScene && reliefBeforeSceneAa)) {
             if (!reliefUpload) {
                 ID3D11ShaderResourceView* srv = composed == scene.Get() ? (EnsureSceneSrv() ? sceneSrv.Get() : nullptr)
                                                                         : AaComposedSrv(composed);
@@ -1762,32 +1813,26 @@ struct Engine::Impl {
                 raiseStreak = 0;
                 fgRunningLate = false;
             }
-            // Moon ALSR selected? It needs the generator as its motion estimator even with frame generation off.
             const bool wantAlsr = settings.enabled && settings.scaler == ScalerKind::MoonALSR && !alsrFailed;
-            // Temporal AA also borrows the generator as its motion estimator. It is intentionally local unless frame
-            // generation is on: a field measured on another GPU cannot be bound to the AA pass (T3a fallback).
-            const bool wantAaTemporal = aaSettings.mode == AaMode::Temporal;
             alsrSettings.sharpness = settings.sharpness;
-            // Frame generation on another GPU: the generator moves when it starts or stops generating frames (see
-            // CreateGenerator), once the presents still owed have been shown.
-            if (fg && fgDevice && fgIsRemote != (fgWanted) && pendingIndex >= pendingCount) ResetFrameGen();
-            if ((fgWanted || wantAlsr || wantAaTemporal) && !fg && !fgCreateFailed) {
+            alsrMotionSettings = fgCfg.settings;
+            alsrMotionSettings.hardwareAcceleration = false;
+            if (fgWanted && !fg && !fgCreateFailed) {
                 std::wstring fgError;
-                fg = CreateGenerator(fgWanted, fgError);
+                fg = CreateGenerator(fgError);
                 if (!fg) {
                     fgCreateFailed = true;
                     MSR_LOG_ERROR(L"Frame generation unavailable: {}", fgError);
                 }
-            } else if (!fgWanted && !wantAlsr && !wantAaTemporal && fg && pendingIndex >= pendingCount) {
-                // Only once the presents still owed have been shown, so the last real frame is not lost.
+            } else if (!fgWanted && fg && pendingIndex >= pendingCount) {
+                // Finish the old schedule so the last real frame is shown.
                 ResetFrameGen();
             }
-            // Matrix hardware only where generated frames are the only user of the motion: MoonSR v2, temporal anti-aliasing and
-            // Smart parallax read a local generator's field, which must not change with it.
+            // MoonSR v2 and Smart parallax can consume a local generator field and expect shader motion.
             runtimeFgSettings.hardwareAcceleration = runtimeFgSettings.hardwareAcceleration && fgWanted &&
-                (fgIsRemote || (!wantAlsr && !wantAaTemporal && reliefSettings.tier == ReliefTier::Off));
+                (fgIsRemote || (!wantAlsr && reliefSettings.tier == ReliefTier::Off));
             if (fg) fg->SetSettings(runtimeFgSettings);
-            if (wantAlsr && fg && !alsr) {
+            if (wantAlsr && !alsr) {
                 std::wstring alsrError;
                 alsr = AlsrUpscaler::Create(*device, alsrError);
                 if (!alsr) {
@@ -1799,7 +1844,7 @@ struct Engine::Impl {
             } else if (!wantAlsr && alsr && pendingIndex >= pendingCount) {
                 ReleaseAlsr();
             }
-            const bool useAlsr = wantAlsr && alsr && fg;
+            const bool useAlsr = wantAlsr && alsr;
             if (!fg) activeMultiplier = 1;
             // Load order: is upscaling placed before frame generation?
             order = Engine::NormalizeOrder(order);
@@ -1811,6 +1856,7 @@ struct Engine::Impl {
                     ResetReliefHistory();
                     reliefInScene = false;
                     if (aa) aa->Reset();
+                    if (aaMotion) aaMotion->Reset();
                     aaInScene = false;
                     neuralReset = true;
                 }
@@ -1923,28 +1969,8 @@ struct Engine::Impl {
                 // instead of starting to render at its due time.
                 const int64_t t0 = QpcNow();
                 const Size fs = fg->FrameSize();
-                // Temporal AA gets the generator's field only for real frames that have already been analysed, and
-                // only when the generator and the AA pass share a device. Generated frames are presented spatial-only
-                // but leave the history from the last real frame intact.
-                aaFrameMotionReady = false;
-                if (aa && aaSettings.mode == AaMode::Temporal && !pendingAaDone) {
-                    aaFrameMotion = AaMotionInput{};
-                    aaFrameMotion.realFrame = p.real;
-                    aaFrameMotion.frameSize = fs;
-                    if (p.real && !fgIsRemote && aaDevice == device.get()) {
-                        const MotionFieldView field = fg->MotionField();
-                        if (field.valid) {
-                            aaFrameMotion.flow = field.flow;
-                            aaFrameMotion.cells = field.cells;
-                            aaFrameMotion.cellSizePx = field.cellSizePx;
-                            aaFrameMotion.staticMask = field.staticMask;
-                            aaFrameMotion.stats = field.stats;
-                            aaFrameMotion.sceneCutIndex = field.sceneCutIndex;
-                            aaFrameMotion.sceneCut = fg->PairInfo().sceneCut;
-                        }
-                    }
-                    aaFrameMotionReady = true;
-                }
+                aaRealFrame = p.real;
+                aaFrameQpc = pendingRealArrivalQpc;
                 ID3D11Texture2D* tex = fg->RealFrame(0);
                 Size texSize = fs;
                 const float phase = p.real ? 1.0f : p.t;
@@ -1979,16 +2005,8 @@ struct Engine::Impl {
                 auto renderDeferredAlsr = [&](RectI& rect) {
                     ApplyFiltersBefore(aaBeforeUp, reliefBeforeUp, aaBeforeRelief, aaDone, reliefDone, tex, rect, phase);
                     if (p.real) {
-                        if (!alsrMotion && !alsrMotionFailed) {
-                            std::wstring error;
-                            alsrMotion = FrameGenerator::Create(*device, error);
-                            if (!alsrMotion) {
-                                alsrMotionFailed = true;
-                                MSR_LOG_ERROR(L"MoonSR motion estimator unavailable: {}", error);
-                            }
-                        }
-                        if (!alsrMotion || !alsrMotion->PushFrame(tex, rect, pendingRealArrivalQpc) ||
-                            !alsr->Render(*alsrMotion, alsrOutRtv.Get(), alsrSize, alsrSettings)) return false;
+                        const auto* motion = PushAlsrMotion(tex, rect, pendingRealArrivalQpc);
+                        if (!motion || !alsr->Render(*motion, alsrOutRtv.Get(), alsrSize, alsrSettings)) return false;
                         tex = alsrOut.Get();
                     } else {
                         if (!alsr->RenderSingle(tex, alsrGenRtv.Get(), alsrSize, alsrSettings)) return false;
@@ -2049,6 +2067,7 @@ struct Engine::Impl {
                                        aaDone, reliefDone, tex, rect, phase);
                     reliefInScene = relief && reliefAnalysed && !reliefDone;
                     aaInScene = aa && !aaBeforeUp && !aaDone;
+                    reliefBeforeSceneAa = reliefInScene && !aaBeforeRelief;
                     reliefPhase = phase;
                     // Frames of an "upscaling first" schedule are already at output size: copy them 1:1 (the
                     // destination rectangle the fit mode yields for an image of that size is the same rectangle).
@@ -2059,6 +2078,7 @@ struct Engine::Impl {
                         blit.sharpness = 0.0f;
                     }
                     rendered = RenderOnly(tex, rect, blit, destRect, toScene);
+                    if (rendered && toScene) PrepareSceneAa();
                 }
                 const double cpuMs = QpcToMs(QpcNow() - t0);
 
@@ -2131,9 +2151,6 @@ struct Engine::Impl {
                                   : ScalePass::ScalerName(settings.scaler);
             } else {
             {
-                // The capture path runs before the generator analyses this frame. Never reuse the previous frame's
-                // motion here; Temporal falls back to spatial until the new field exists.
-                aaFrameMotionReady = false;
                 uint32_t wantFrames = 0;
                 std::wstring wantDir;
                 {
@@ -2184,6 +2201,9 @@ struct Engine::Impl {
             } else if (cs == CaptureStatus::Ok) {
                 const int64_t t0 = QpcNow();
                 ++realCounter;
+                directAlsr = false;
+                aaRealFrame = true;
+                aaFrameQpc = frame.captureQpc;
                 lastInputSize = {static_cast<uint32_t>(frame.contentRect.Width()), static_cast<uint32_t>(frame.contentRect.Height())};
                 ID3D11Texture2D* pipelineTexture = frame.texture;
                 RectI pipelineRect = frame.contentRect;
@@ -2236,13 +2256,9 @@ struct Engine::Impl {
                         const RectI dr = ScalePass::ComputeDestRect(content, presenter->BackBufferSize(), settings.fit);
                         const Size ds{static_cast<uint32_t>(dr.Width()), static_cast<uint32_t>(dr.Height())};
                         if (useAlsr) {
-                            if (!alsrMotion && !alsrMotionFailed) {
-                                std::wstring e; alsrMotion = FrameGenerator::Create(*device, e);
-                                if (!alsrMotion) { alsrMotionFailed = true; MSR_LOG_ERROR(L"MoonSR motion estimator unavailable: {}", e); }
-                            }
-                            capturePreScaled = alsrMotion && !ds.Empty() && EnsureAlsrTargets(ds) &&
-                                alsrMotion->PushFrame(pipelineTexture, pipelineRect, frame.captureQpc) &&
-                                alsr->Render(*alsrMotion, alsrOutRtv.Get(), ds, alsrSettings);
+                            const auto* motion = !ds.Empty() && EnsureAlsrTargets(ds)
+                                ? PushAlsrMotion(pipelineTexture, pipelineRect, frame.captureQpc) : nullptr;
+                            capturePreScaled = motion && alsr->Render(*motion, alsrOutRtv.Get(), ds, alsrSettings);
                             if (capturePreScaled) pipelineTexture = alsrOut.Get();
                         } else {
                             ScaleSettings fill = settings; fill.fit = FitMode::Stretch;
@@ -2275,10 +2291,9 @@ struct Engine::Impl {
                     }
                 }
 
-                if (fg && (effective > 1 || useAlsr || wantAaTemporal)) {
+                if (willGenerate) {
                     // Frame generation path: hand the frame to the generator (it keeps its own copy), then
-                    // schedule the presents owed for it. Nothing is presented in this iteration. Temporal AA uses
-                    // the same push for motion when frame generation itself is off.
+                    // schedule the presents owed for it. Nothing is presented in this iteration.
                     // Load order: with upscaling placed before frame generation, upscale the real frame now and
                     // hand the UPSCALED image to the generator.
                     bool preScaledNow = capturePreScaled;
@@ -2290,19 +2305,11 @@ struct Engine::Impl {
                         const Size ds{static_cast<uint32_t>(dr.Width()), static_cast<uint32_t>(dr.Height())};
                         ScaleSettings fill = settings;
                         fill.fit = FitMode::Stretch; // the target is exactly the destination rectangle
-                        if (useAlsr && effective > 1) {
-                            if (!alsrMotion && !alsrMotionFailed) {
-                                std::wstring motionError;
-                                alsrMotion = FrameGenerator::Create(*device, motionError);
-                                if (!alsrMotion) {
-                                    alsrMotionFailed = true;
-                                    MSR_LOG_ERROR(L"MoonSR separate motion estimator unavailable: {}", motionError);
-                                }
-                            }
-                            preScaledNow = alsrMotion && !ds.Empty() && EnsureAlsrTargets(ds) &&
-                                alsrMotion->PushFrame(pipelineTexture, pipelineRect, frame.captureQpc) &&
-                                alsr->Render(*alsrMotion, alsrOutRtv.Get(), ds, alsrSettings);
-                        } else if (!useAlsr) {
+                        if (useAlsr) {
+                            const auto* motion = !ds.Empty() && EnsureAlsrTargets(ds)
+                                ? PushAlsrMotion(pipelineTexture, pipelineRect, frame.captureQpc) : nullptr;
+                            preScaledNow = motion && alsr->Render(*motion, alsrOutRtv.Get(), ds, alsrSettings);
+                        } else {
                             preScaledNow = !ds.Empty() && EnsurePreScaled(ds) &&
                                            scale->Render(pipelineTexture, pipelineRect, preScaledRtv.Get(), ds, fill, nullptr);
                         }
@@ -2327,6 +2334,10 @@ struct Engine::Impl {
                         pendingReliefDone = reliefDone;
                         pendingAaDone = aaDone;
                     } else {
+                        if (aaDone && !aaDoneBeforePush && aaMotion) {
+                            aaMotion->Reset();
+                            aa->Reset();
+                        }
                         reliefDone = reliefDoneBeforePush;
                         aaDone = aaDoneBeforePush;
                     }
@@ -2340,12 +2351,13 @@ struct Engine::Impl {
                             const RectI dr = ScalePass::ComputeDestRect(content, presenter->BackBufferSize(), settings.fit);
                             const Size ds{static_cast<uint32_t>(dr.Width()), static_cast<uint32_t>(dr.Height())};
                             const bool alsrAfterNeural = neural && !captureNeuralDone && !upscaleBeforeNeural;
-                            FrameGenerator* motionSource = nullptr;
+                            MotionEstimator* motionSource = nullptr;
                             const bool reliefBeforeAlsr = relief && reliefBeforeUp && !reliefDone;
-                            if ((alsrAfterNeural || reliefBeforeAlsr) && !ds.Empty() && EnsureAlsrTargets(ds)) {
+                            const bool aaBeforeAlsr = aa && aaBeforeUp && !aaDone;
+                            if ((alsrAfterNeural || reliefBeforeAlsr || aaBeforeAlsr) && !ds.Empty() && EnsureAlsrTargets(ds)) {
                                 pendingAlsrAfterNeural = true;
                             } else if (!alsrAfterNeural && !ds.Empty() && EnsureAlsrTargets(ds) &&
-                                       (motionSource = LocalMotionSource(fgInput, fgRect, frame.captureQpc)) != nullptr &&
+                                       (motionSource = fgIsRemote ? PushAlsrMotion(fgInput, fgRect, frame.captureQpc) : fg.get()) &&
                                        alsr->Render(*motionSource, alsrOutRtv.Get(), ds, alsrSettings)) {
                                 pendingAlsr = true;
                             } else {
@@ -2460,21 +2472,40 @@ struct Engine::Impl {
                 } else if (fg) {
                     windowReal++;
                 }
-                if (fg && effective <= 1 && !useAlsr && !wantAaTemporal && fgHasHistory) {
-                    // Effective multiplier dropped to 1 (refresh cap): stop paying for motion estimation. Frames go
-                    // straight through; the history restarts when generation resumes. Temporal AA keeps the
-                    // generator alive: it is the motion source, not frame generation.
+                if (fg && effective <= 1 && fgHasHistory) {
+                    // Restart the generator's pair history when generation resumes.
+                    if (alsr) alsr->Reset();
+                    if (alsrMotion) alsrMotion->Reset();
                     fg->Reset();
                     fgHasHistory = false;
                     scheduledMultiplier = 1;
                     pendingSlotMs = 0.0;
                 }
 
+                pendingAlsr = false;
+                pendingAlsrAfterNeural = false;
                 if (!analyseReliefEarly) ReliefAnalyse(frame, nullptr);
                 ApplyFiltersBefore(aaBeforeUp && !capturePreScaled, reliefBeforeUp && !capturePreScaled, aaBeforeRelief,
                                    aaDone, reliefDone, pipelineTexture, pipelineRect, 1.0f);
+                if (useAlsr && !capturePreScaled) {
+                    const Size content{static_cast<uint32_t>(pipelineRect.Width()), static_cast<uint32_t>(pipelineRect.Height())};
+                    const RectI dr = ScalePass::ComputeDestRect(content, presenter->BackBufferSize(), settings.fit);
+                    const Size ds{static_cast<uint32_t>(dr.Width()), static_cast<uint32_t>(dr.Height())};
+                    const auto* motion = !ds.Empty() && EnsureAlsrTargets(ds)
+                        ? PushAlsrMotion(pipelineTexture, pipelineRect, frame.captureQpc) : nullptr;
+                    if (motion && alsr->Render(*motion, alsrOutRtv.Get(), ds, alsrSettings)) {
+                        pipelineTexture = alsrOut.Get();
+                        pipelineRect = {0, 0, dr.Width(), dr.Height()};
+                        capturePreScaled = true;
+                    } else {
+                        alsrFailed = true;
+                        MSR_LOG_ERROR(L"MoonSR failed to render; switching to Lanczos-3 for this session");
+                    }
+                }
                 reliefInScene = relief && reliefAnalysed && !reliefDone;
                 aaInScene = aa && !aaBeforeUp && !aaDone;
+                reliefBeforeSceneAa = reliefInScene && !aaBeforeRelief;
+                directAlsr = useAlsr && capturePreScaled;
                 RectI destRect;
                 bool rendered = false;
                 ScaleSettings directSettings = settings;
@@ -2517,7 +2548,7 @@ struct Engine::Impl {
                 stats.framesDropped += frame.droppedBefore;
                 if (ps == PresentStatus::Ok) stats.framesPresented++;
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
-                                  : (settings.scaler == ScalerKind::MoonALSR && !pendingAlsr) ? L"Lanczos-3 (MoonSR v2 not active)"
+                                  : (settings.scaler == ScalerKind::MoonALSR && !directAlsr) ? L"Lanczos-3 (MoonSR v2 not active)"
                                   : ScalePass::ScalerName(settings.scaler);
             } else if (cs == CaptureStatus::TargetLost) {
                 exitError = L"The captured window was closed or can no longer be captured.";
@@ -2604,9 +2635,9 @@ struct Engine::Impl {
                     }
                 }
                 stats.frameGenAcceleration = fg && fgWanted ? fg->Acceleration() : FrameGenAcceleration::None;
-                stats.alsrActive = pendingAlsr || pendingAlsrAfterNeural || (useAlsr && pendingPreScaled);
+                stats.alsrActive = directAlsr || pendingAlsr || pendingAlsrAfterNeural || (useAlsr && pendingPreScaled);
                 stats.alsrNote.clear();
-                if (settings.enabled && settings.scaler == ScalerKind::MoonALSR && (alsrFailed || fgCreateFailed))
+                if (settings.enabled && settings.scaler == ScalerKind::MoonALSR && alsrFailed)
                     stats.alsrNote = L"MoonSR v2 could not start on this GPU (see the log). Lanczos-3 is used instead.";
                 if (relief) {
                     const ReliefStats rs = relief->Stats();

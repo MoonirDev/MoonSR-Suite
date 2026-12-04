@@ -380,7 +380,7 @@ public:
         return true;
     }
 
-    bool Render(const FrameGenerator& motion, ID3D11RenderTargetView* dst, Size outputSize,
+    bool Render(const MotionEstimator& motion, ID3D11RenderTargetView* dst, Size outputSize,
                 const AlsrSettings& settings, AlsrPassObserver observer, void* user,
                 const AlsrDepthInput* depth) override {
         seedArgsValid_ = false;

@@ -2729,7 +2729,7 @@ void MainWindow::ShowStats(const EngineStats& st) {
     ui_.alsrNote->SetVisible(!st.alsrNote.empty() && AlsrSelected());
     {
         std::wstring aa = AaSummary(&st);
-        if (ui_.aa->checked() && st.aaGpuMs > 0.0) aa += std::format(L" · {:.3f} ms GPU", st.aaGpuMs);
+        if (ui_.aa->checked() && st.aaGpuMs > 0.0) aa += std::format(L" · {:.3f} ms GPU filter", st.aaGpuMs);
         ui_.details->SetValue(DetAa, aa);
         const bool extra = ui_.aa->checked() && !st.aaNote.empty();
         if (extra) ui_.aaNote->Set(Severity::Warning, st.aaNote);
@@ -4032,14 +4032,12 @@ void MainWindow::UpdateAaUi() {
     if (showNote) {
         if (mode == 1)
             ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                                L"Directional resolves one-texel 45-degree corners and leaves shallow staircases, including "
-                                L"the 4.6-degree roofline, on the spatial rule. It is the benchmark's top eligible "
-                                L"candidate but is still experimental and not the default.");
+                                L"Directional uses one-sided coverage on sustained diagonals and smooths shallow "
+                                L"staircase edges with Spatial coverage.");
         else
             ui_.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                                L"Temporal accumulates motion-compensated history on real frames. It needs the motion "
-                                L"estimator on the anti-aliasing GPU and falls back to Spatial on generated frames or "
-                                L"when no field is available. It is experimental.");
+                                L"Temporal estimates motion on the Anti-aliasing GPU and works with Frame Generation "
+                                L"off. If Temporal runs after Frame Generation, it uses Spatial on generated frames.");
     }
     const bool layoutChange = ui_.aaModeNote->visible != showNote;
     ui_.aaModeNote->SetVisible(showNote);

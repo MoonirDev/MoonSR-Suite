@@ -91,7 +91,7 @@ struct AppUi {
     // Settings: Updates
     ui::LinkButton* openReleases = nullptr;
     // Anti-aliasing (experimental)
-    ui::InfoBar *aaDev = nullptr, *aaNote = nullptr, *aaModeNote = nullptr;
+    ui::InfoBar *aaNote = nullptr, *aaModeNote = nullptr;
     ui::ToggleSwitch *aa = nullptr, *aaProtectText = nullptr, *aaProtectHud = nullptr;
     ui::ComboBox *aaMode = nullptr, *aaQuality = nullptr;
     ui::Slider *aaStrength = nullptr;

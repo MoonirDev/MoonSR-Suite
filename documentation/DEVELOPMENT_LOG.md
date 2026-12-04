@@ -4,6 +4,18 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-12-04: MoonSR 1.3.1 anti-aliasing
+
+- Temporal AA estimates motion from its input on the assigned AA GPU. It works with Frame Generation off and
+  can run before or after it. Generated frames keep the last real-frame history intact. MoonSR v2 can also use
+  the standalone estimator when Frame Generation is off.
+- AA combines edge coverage and spatial blending in one pass, uses a packed mask, and reuses the retained
+  scene on cursor redraws. Directional handles both diagonal slopes. Temporal keeps the existing edge-only
+  refinement and uses the current colour range to reject stale history.
+- The RTX 5060 passed the Directional roofline gate, Temporal moving and current-colour clamp gates, and the
+  AA standalone-estimator test. The two-GPU Frame Generation smoke test matched the same-device result for
+  all 20 generated frames in each adapter direction. The theme and both benchmark self-tests passed.
+
 ## 2026-12-01: performance test
 
 - Benchmark page: new Performance section (default). `src/engine/cost_benchmark.*` runs the real passes on a device of their own

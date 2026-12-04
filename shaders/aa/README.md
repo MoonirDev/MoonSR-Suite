@@ -1,5 +1,9 @@
 # Anti-aliasing shaders
 
+The application uses a packed edge mask and `aa_resolve_ps.hlsl` for coverage and blending. The older
+weights shader remains as the SMAA area research variant. Temporal adds an optional history resolve
+with motion estimated on the AA GPU.
+
 Spatial tier T1 (experimental): a pattern-based morphological filter, written from the published descriptions of MLAA
 (Reshetov, Intel, 2009) and SMAA (Jimenez et al., 2011). No third-party shader code is used.
 
@@ -7,7 +11,6 @@ Spatial tier T1 (experimental): a pattern-based morphological filter, written fr
 |---|---|---|
 | `aa_edge_ps.hlsl` | luma edge detection, local-contrast adaptation, thin-stroke and diagonal flags | RGBA8: R vertical edge, G horizontal edge, B thin stroke, A diagonal step |
 | `aa_weights_ps.hlsl` | run-length search along each edge, coverage weight at the two ends; compiled again with `AA_DIRECTIONAL=1` for the 45° corner gate and with `AA_SMAA_AREA=1` for the research L/U/Z area lookup | RGBA8: R north, G south, B west, A east |
-| `aa_blend_ps.hlsl` | neighbourhood blend, edge/weight/split debug views | final image |
 | `aa_temporal_ps.hlsl` | motion-cell reprojection, five-tap cross clamp, centre-mismatch guard, confidence/HUD/scene-cut, thin-stroke five-candidate vector refinement | final temporal image |
 | `aa_stats_cs.hlsl` | hard-edge density on a 128x128 sample grid | two counters |
 

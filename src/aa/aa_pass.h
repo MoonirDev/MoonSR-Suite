@@ -32,9 +32,9 @@ namespace moonsr {
 
 enum class AaMode : uint32_t {
     Off = 0,
-    Spatial = 1,      // T1: edge-directed luma blend (cheapest)
-    Directional = 2,  // T2: roofline-safe one-texel 45-degree corner gate; not yet the SMAA area lookup
-    Temporal = 3,     // T3 research: motion-compensated history over the spatial result
+    Spatial = 1,      // run-length coverage from one frame
+    Directional = 2,  // one-sided coverage on sustained diagonals
+    Temporal = 3,     // motion-compensated history over the spatial result
 };
 enum class AaQuality : uint32_t { Performance = 0, Balanced = 1, Quality = 2 };
 enum class AaDebugView : uint32_t { None = 0, EdgeMask, BlendWeight, Split, TemporalRefine };
@@ -55,8 +55,7 @@ struct AaSettings {
 };
 
 // Optional motion input for the Temporal tier. The caller owns every resource; the pass only samples them. The
-// frame generator's MotionFieldView is the normal source. A null `flow` means "no usable motion for this frame":
-// the pass then keeps the spatial result, and history is restarted before the next usable frame.
+// MotionEstimator supplies the live field. A null `flow` gives the spatial result.
 struct AaMotionInput {
     ID3D11ShaderResourceView* flow = nullptr; // Texture2DArray RGBA32F, slice 1 = curr -> prev, xy in FRAME pixels
     Size cells{};                             // motion grid
@@ -67,10 +66,8 @@ struct AaMotionInput {
     ID3D11ShaderResourceView* stats = nullptr;      // Buffer<uint>, element sceneCutIndex is non-zero on a cut
     uint32_t sceneCutIndex = 0;
     bool sceneCut = false;                    // CPU fallback when the GPU stats buffer is unavailable
-    // false = generated frame: the pass returns the spatial result and does not update history. A generated frame
-    // must pass a non-null motion input with realFrame=false; nullptr means a real frame with missing motion and
-    // invalidates history. See the T3d policy in documentation/research/aa_temporal.md.
-    bool realFrame = true;
+    bool realFrame = true;                    // generated frames must not update the history
+    bool seedHistory = false;                 // seed from the first accepted real frame, before a pair exists
 };
 
 struct AaStats {                 // read with a lag; never stalls the CPU

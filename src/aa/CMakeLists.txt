@@ -1,6 +1,5 @@
 # Owner: upscaling-engineer (algorithms), shader-engineer (HLSL under shaders/aa/). Contract header aa_pass.h: lead.
-# Anti-aliasing. State: spatial tier T1 (pattern-based morphological filter, MLAA family). Directional and Temporal
-# modes are accepted by the settings and reported as a spatial fallback; they are not built.
+# Pattern-based morphological anti-aliasing with directional coverage and optional temporal history.
 add_library(moonsr_aa STATIC
     aa_pass.cpp
     aa_pass.h

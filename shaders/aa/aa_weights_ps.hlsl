@@ -24,22 +24,22 @@
 
 float EdgeH(int2 p)
 {
-    return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).g;
+    return (edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)) & AA_EDGE_H) != 0u;
 }
 
 float EdgeV(int2 p)
 {
-    return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).r;
+    return (edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)) & AA_EDGE_V) != 0u;
 }
 
 float ThinFlag(int2 p)
 {
-    return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).b;
+    return (edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)) & AA_EDGE_THIN) != 0u;
 }
 
 float DiagonalFlag(int2 p)
 {
-    return edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)).a;
+    return (edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0)) & AA_EDGE_DIAGONAL) != 0u;
 }
 
 // Distance, in edge pixels, from the pixel that OWNS the edge to the end of the horizontal run in `dir`

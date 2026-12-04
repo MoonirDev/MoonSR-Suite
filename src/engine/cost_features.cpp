@@ -138,26 +138,36 @@ void RunAa(CostRun& run, AaMode mode, const wchar_t* name) {
         const auto t = run.Time({[&] { return pass->Apply(run.Scaled(++i), out, rtv, out, content, scale); }});
         return run.Add(name, t.empty() ? CostTiming{} : t[0], L"Balanced quality, at the output resolution");
     }
-    Motion motion;
-    if (!motion.Create(run, FgSettings(run.Request()))) return run.AddReason(name, motion.error);
-    const auto t = run.Time({[&] { return motion.Push(run); }, [&] {
-        const MotionFieldView f = motion.fg->MotionField();
+    const auto estimator = MotionEstimator::Create(run.Device(), error, false);
+    if (!estimator) return run.AddReason(name, error);
+    FrameGenSettings motionSettings;
+    motionSettings.flowScale = 0.25f; // Matches the live Balanced AA preset.
+    motionSettings.preciseMotion = true;
+    estimator->SetSettings(motionSettings);
+    ComPtr<ID3D11Texture2D> sources[2];
+    for (uint32_t frame = 0; frame < 2; ++frame) {
+        ComPtr<ID3D11Resource> resource;
+        run.Scaled(frame)->GetResource(&resource);
+        if (FAILED(resource.As(&sources[frame]))) return run.AddReason(name, L"Could not read the AA test texture.");
+    }
+
+    const auto t = run.Time({[&] { ++i; return estimator->PushFrame(sources[i & 1].Get(), content, static_cast<int64_t>(i)); },
+                             [&] {
+        const MotionFieldView field = estimator->MotionField();
         AaMotionInput in;
-        in.frameSize = run.Request().from;
-        in.stageScale = scale;
-        if (f.valid) {
-            in.flow = f.flow;
-            in.cells = f.cells;
-            in.cellSizePx = f.cellSizePx;
-            in.staticMask = f.staticMask;
-            in.stats = f.stats;
-            in.sceneCutIndex = f.sceneCutIndex;
-        }
-        return pass->Apply(run.Scaled(++i), out, rtv, out, content, scale, &in);
+        in.frameSize = estimator->FrameSize();
+        in.flow = field.flow;
+        in.cells = field.cells;
+        in.cellSizePx = field.cellSizePx;
+        in.staticMask = field.staticMask;
+        in.stats = field.stats;
+        in.sceneCutIndex = field.sceneCutIndex;
+        in.seedHistory = true;
+        return pass->Apply(run.Scaled(i), out, rtv, out, content, scale, &in);
     }});
     if (t.empty()) return run.Add(name, {});
-    run.Add(name, Plus(t[0], t[1]), std::format(L"Motion analysis {:.2f} ms (shared with MoonSR v2 and frame generation on the same GPU) + "
-                                                L"filter {:.2f} ms", t[0].ms, t[1].ms));
+    run.Add(name, Plus(t[0], t[1]), std::format(L"AA motion analysis {:.2f} ms at quarter resolution + filter {:.2f} ms",
+                                              t[0].ms, t[1].ms));
 }
 
 // --------------------------------------------------------------------------------------------------------- Smart parallax

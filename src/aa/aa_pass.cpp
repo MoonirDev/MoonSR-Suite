@@ -1,10 +1,8 @@
 // Anti-aliasing: spatial tier (T1) and the Temporal T3a resolve.
 //
-// Three full-screen passes on the pipeline thread:
-//   1. edge detection (aa_edge_ps.hlsl) writes an R8G8 mask of vertical and horizontal luma steps;
-//   2. coverage weights (aa_weights_ps.hlsl) walks each edge run and writes 0.5 / runLength at the two ends;
-//   3. neighbourhood blend (aa_blend_ps.hlsl) moves the end pixel towards the neighbour across the strongest edge.
-// Temporal adds a fourth pass (aa_temporal_ps.hlsl) that reprojects the previous resolved frame with a cell motion field,
+// An edge mask detects luminance steps. The spatial resolve walks the edge runs and blends each end pixel
+// towards the neighbour across the strongest edge.
+// Temporal adds a resolve (aa_temporal_ps.hlsl) that reprojects the previous resolved frame with a cell motion field,
 // clamps it to the current 3x3 result and blends. It runs only on real frames with a local field; otherwise the pass
 // writes the spatial result and reports why.
 //
@@ -14,7 +12,7 @@
 // figure is a hard-edge density, not a quality score, and it never changes the strength (KNOWN_ISSUES.md).
 //
 // Threading: pipeline thread only (owner of the GpuDevice immediate context). No per-frame heap allocation: shaders,
-// samplers, constant buffers, query sets, counters and staging buffers are created once in Create(); the two
+// samplers, constant buffers, query sets, counters and staging buffers are created once in Create(); the
 // intermediate textures are recreated only when the frame size changes. All resources are released by Reset/Destroy or
 // when the engine drops the pass, so an off stage costs nothing.
 #include "aa/aa_pass.h"
@@ -22,7 +20,6 @@
 #include "core/log.h"
 
 #include "g_cs_aa_stats.h"
-#include "g_ps_aa_blend.h"
 #include "g_ps_aa_edge.h"
 #include "g_ps_aa_temporal.h"
 #include "g_ps_aa_weights.h"
@@ -45,6 +42,7 @@ using Microsoft::WRL::ComPtr;
 constexpr uint32_t kQuerySets = 6;
 constexpr uint32_t kSamples = 8;
 constexpr uint32_t kReadbackSlots = 4;
+constexpr uint32_t kStatsInterval = 4; // refresh status periodically, outside the critical path of most frames
 constexpr uint32_t kStatsGrid = 128; // samples per axis (16x16 groups of 8x8 threads)
 
 // Mirrors AaConstants in shaders/aa/aa_common.hlsli. Keep in sync.
@@ -66,9 +64,8 @@ struct AaConstants {
     float motionScale;
     float historyWeight;
     uint32_t sceneCutIndex;
-    uint32_t temporalFlags;
-    uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t reserved;
+    float motionCellsPerContent[2];
 };
 static_assert(sizeof(AaConstants) == 96, "AaConstants must match the HLSL constant buffer");
 
@@ -93,8 +90,7 @@ AaSettings Sanitize(const AaSettings& in) {
     AaSettings s = in;
     if (static_cast<uint32_t>(s.mode) > static_cast<uint32_t>(AaMode::Temporal)) s.mode = AaMode::Off;
     if (static_cast<uint32_t>(s.quality) > static_cast<uint32_t>(AaQuality::Quality)) s.quality = def.quality;
-    if (static_cast<uint32_t>(s.debugView) > static_cast<uint32_t>(AaDebugView::TemporalRefine))
-        s.debugView = AaDebugView::None;
+    if (static_cast<uint32_t>(s.debugView) > static_cast<uint32_t>(AaDebugView::TemporalRefine)) s.debugView = AaDebugView::None;
     s.strength = ClampFinite(s.strength, 0.0f, 1.0f, def.strength);
     s.edgeThreshold = ClampFinite(s.edgeThreshold, 0.02f, 0.5f, def.edgeThreshold);
     s.edgeThresholdMin = ClampFinite(s.edgeThresholdMin, 0.0f, 0.2f, def.edgeThresholdMin);
@@ -121,20 +117,17 @@ double Median(const QueryRing& ring) {
     return v[ring.sampleCount / 2];
 }
 
-// The two intermediate targets of the spatial filter, recreated only when the frame size changes.
+// The edge mask is recreated only when the frame size changes.
 struct Targets {
     Size size;
-    ComPtr<ID3D11Texture2D> edge, weight;
-    ComPtr<ID3D11RenderTargetView> edgeRtv, weightRtv;
-    ComPtr<ID3D11ShaderResourceView> edgeSrv, weightSrv;
+    ComPtr<ID3D11Texture2D> edge;
+    ComPtr<ID3D11RenderTargetView> edgeRtv;
+    ComPtr<ID3D11ShaderResourceView> edgeSrv;
 
     void Reset() {
         edgeSrv.Reset();
-        weightSrv.Reset();
         edgeRtv.Reset();
-        weightRtv.Reset();
         edge.Reset();
-        weight.Reset();
         size = {};
     }
 };
@@ -200,7 +193,7 @@ private:
     GpuDevice& device_;
     AaSettings settings_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psWeightsDirectional_, psBlend_, psTemporal_;
+    ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psWeightsDirectional_, psTemporal_;
     ComPtr<ID3D11ComputeShader> csStats_;
     ComPtr<ID3D11Buffer> cbDraw_, cbStats_;
     ComPtr<ID3D11SamplerState> sampler_, pointSampler_;
@@ -215,8 +208,7 @@ private:
     ComPtr<ID3D11ShaderResourceView> dummyStatsSrv_;
     ComPtr<ID3D11Texture2D> dummyMask_;
     ComPtr<ID3D11ShaderResourceView> dummyMaskSrv_;
-    ComPtr<ID3D11Texture2D> dummyMotion_;
-    ComPtr<ID3D11ShaderResourceView> dummyMotionSrv_;
+    RectI historyContent_{};
     bool historyValid_ = false;
     uint32_t historyFrames_ = 0;
     bool temporalUsedLast_ = false;
@@ -236,7 +228,6 @@ bool AaPassImpl::Init(std::wstring& error) {
     if (SUCCEEDED(hr))
         hr = d->CreatePixelShader(g_ps_aa_weights_directional, sizeof(g_ps_aa_weights_directional), nullptr,
                                  &psWeightsDirectional_);
-    if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_blend, sizeof(g_ps_aa_blend), nullptr, &psBlend_);
     if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_temporal, sizeof(g_ps_aa_temporal), nullptr, &psTemporal_);
     if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_aa_stats, sizeof(g_cs_aa_stats), nullptr, &csStats_);
     if (FAILED(hr)) {
@@ -263,8 +254,7 @@ bool AaPassImpl::Init(std::wstring& error) {
     if (SUCCEEDED(hr)) hr = d->CreateSamplerState(&sd, &pointSampler_);
 
     // Temporal fallbacks for inputs that the caller does not provide: one zero uint (no scene cut), a 1x1 zero HUD
-    // mask, and a 1x1x2 zero motion field. Binding these keeps the shader's resource slots valid when Temporal is
-    // selected but motion is not available yet.
+    // mask.
     if (SUCCEEDED(hr)) {
         D3D11_BUFFER_DESC sb{};
         sb.ByteWidth = sizeof(uint32_t);
@@ -293,21 +283,6 @@ bool AaPassImpl::Init(std::wstring& error) {
         hr = d->CreateTexture2D(&md, &md0, &dummyMask_);
         if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(dummyMask_.Get(), nullptr, &dummyMaskSrv_);
     }
-    if (SUCCEEDED(hr)) {
-        D3D11_TEXTURE2D_DESC fd{};
-        fd.Width = fd.Height = 1;
-        fd.MipLevels = 1;
-        fd.ArraySize = 2;
-        fd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        fd.SampleDesc.Count = 1;
-        fd.Usage = D3D11_USAGE_DEFAULT;
-        fd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const float zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        const D3D11_SUBRESOURCE_DATA fd0[2] = {{zero, 16, 16}, {zero, 16, 16}};
-        hr = d->CreateTexture2D(&fd, fd0, &dummyMotion_);
-        if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(dummyMotion_.Get(), nullptr, &dummyMotionSrv_);
-    }
-
     // Two counters (aliased-edge samples, samples taken), copied to a small staging ring a few frames later.
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = 2 * sizeof(uint32_t);
@@ -347,7 +322,7 @@ bool AaPassImpl::Init(std::wstring& error) {
 }
 
 bool AaPassImpl::EnsureTargets(Size size) {
-    if (targets_.size == size && targets_.edgeSrv && targets_.weightSrv) return true;
+    if (targets_.size == size && targets_.edgeSrv) return true;
     targets_.Reset();
     InvalidateHistory();
 
@@ -359,14 +334,10 @@ bool AaPassImpl::EnsureTargets(Size size) {
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
     ID3D11Device1* d = device_.Device();
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Format = DXGI_FORMAT_R8_UINT;
     HRESULT hr = d->CreateTexture2D(&td, nullptr, &targets_.edge);
     if (SUCCEEDED(hr)) hr = d->CreateRenderTargetView(targets_.edge.Get(), nullptr, &targets_.edgeRtv);
     if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(targets_.edge.Get(), nullptr, &targets_.edgeSrv);
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (SUCCEEDED(hr)) hr = d->CreateTexture2D(&td, nullptr, &targets_.weight);
-    if (SUCCEEDED(hr)) hr = d->CreateRenderTargetView(targets_.weight.Get(), nullptr, &targets_.weightRtv);
-    if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(targets_.weight.Get(), nullptr, &targets_.weightSrv);
     if (FAILED(hr)) {
         if (!logOnce_) {
             logOnce_ = true;
@@ -456,50 +427,37 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     content.right = std::clamp(content.right, content.left + 1, static_cast<int32_t>(srcSize.width));
     content.bottom = std::clamp(content.bottom, content.top + 1, static_cast<int32_t>(srcSize.height));
 
-    // Temporal setup. A generated frame never updates history in T3a: its phase has no true previous displayed
-    // frame. A real frame without a usable field restarts history, so the next motion-compensated frame does not
-    // blend across an unknown interval.
-    bool temporal = settings_.mode == AaMode::Temporal;
+    // Store history only for real frames. For a seed or a missing field the spatial blend can write straight to dst.
+    const bool temporal = settings_.mode == AaMode::Temporal && settings_.strength > 0.0f &&
+                          settings_.debugView != AaDebugView::EdgeMask && settings_.debugView != AaDebugView::BlendWeight;
+    const bool real = !motion || motion->realFrame;
     ComPtr<ID3D11Texture2D> dstTexture;
     bool useHistory = false, updateHistory = false;
-    if (temporal) {
-        ComPtr<ID3D11Resource> dstResource;
-        dst->GetResource(&dstResource);
-        if (SUCCEEDED(dstResource.As(&dstTexture)) && dstTexture) {
-            D3D11_TEXTURE2D_DESC dd{};
-            dstTexture->GetDesc(&dd);
-            if (!EnsureHistory(srcSize, dd.Format)) {
-                temporal = false;
-                temporalFallback_ = L"Temporal history could not be allocated; the spatial result is shown.";
+    if (temporal && real) {
+        const bool field = motion && motion->flow && !motion->cells.Empty();
+        const bool seed = motion && motion->seedHistory;
+        if (content != historyContent_) InvalidateHistory();
+        if (field || seed) {
+            ComPtr<ID3D11Resource> dstResource;
+            dst->GetResource(&dstResource);
+            D3D11_TEXTURE2D_DESC desc{};
+            if (SUCCEEDED(dstResource.As(&dstTexture))) dstTexture->GetDesc(&desc);
+            if (EnsureHistory(srcSize, desc.Format)) {
+                useHistory = field && !motion->sceneCut && historyValid_;
+                updateHistory = true;
+                if (useHistory) temporalFallback_.clear();
+                else if (motion->sceneCut) temporalFallback_ = L"Temporal reset after a scene cut.";
+                else temporalFallback_ = L"Temporal is building history.";
+            } else {
+                InvalidateHistory();
+                temporalFallback_ = L"Temporal history is unavailable. Showing Spatial.";
             }
         } else {
-            temporal = false;
-            temporalFallback_ = L"Temporal history is unavailable for this target; the spatial result is shown.";
+            InvalidateHistory();
+            temporalFallback_ = L"Temporal is waiting for motion estimation. Showing Spatial.";
         }
-        if (temporal) {
-            const bool generated = motion && !motion->realFrame;
-            const bool field = motion && motion->flow && !motion->cells.Empty() && motion->cells.width &&
-                               motion->cells.height;
-            useHistory = !generated && field && !motion->sceneCut && historyValid_;
-            updateHistory = !generated && field;
-            const bool wasHistoryValid = historyValid_;
-            if (generated) {
-                // Keep the history from the last real frame: its pair motion still describes the next real frame.
-                temporalFallback_ = L"Temporal is paused on generated frames; the spatial result is shown.";
-            } else if (!field) {
-                historyValid_ = false;
-                historyFrames_ = 0;
-                temporalFallback_ = L"Temporal is waiting for a motion field on this GPU; the spatial result is shown.";
-            } else if (motion->sceneCut) {
-                temporalFallback_ = L"Temporal reset after a scene cut; the spatial result is shown.";
-            } else if (!wasHistoryValid) {
-                temporalFallback_ = L"Temporal is building history; the spatial result is shown.";
-            } else {
-                temporalFallback_.clear();
-            }
-            temporalUsedLast_ = useHistory;
-        }
-    } else {
+        temporalUsedLast_ = useHistory;
+    } else if (!temporal) {
         temporalUsedLast_ = false;
         temporalFallback_.clear();
     }
@@ -521,18 +479,19 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     c.protectText = settings_.protectText ? 1u : 0u;
     c.protectHud = settings_.protectHud ? 1u : 0u;
     c.debug = static_cast<uint32_t>(settings_.debugView);
-    if (temporal && motion) {
+    if (useHistory) {
         c.motionCells[0] = static_cast<float>(motion->cells.width);
         c.motionCells[1] = static_cast<float>(motion->cells.height);
         c.motionScale = ClampFinite(motion->stageScale, 0.05f, 16.0f, 1.0f);
         c.sceneCutIndex = motion->stats ? motion->sceneCutIndex : 0u;
-    } else {
-        c.motionCells[0] = c.motionCells[1] = 0.0f;
-        c.motionScale = 1.0f;
-        c.sceneCutIndex = 0u;
+        c.motionCellsPerContent[0] = c.motionCells[0];
+        c.motionCellsPerContent[1] = c.motionCells[1];
+        if (std::isfinite(motion->cellSizePx) && motion->cellSizePx > 0.0f && !motion->frameSize.Empty()) {
+            c.motionCellsPerContent[0] = static_cast<float>(motion->frameSize.width) / motion->cellSizePx;
+            c.motionCellsPerContent[1] = static_cast<float>(motion->frameSize.height) / motion->cellSizePx;
+        }
     }
-    c.historyWeight = 0.85f;
-    c.temporalFlags = (useHistory ? 1u : 0u) | (temporal && motion && motion->sceneCut ? 2u : 0u);
+    c.historyWeight = 0.85f * settings_.strength;
 
     ID3D11DeviceContext1* ctx = device_.Context();
     D3D11_MAPPED_SUBRESOURCE m{};
@@ -547,23 +506,6 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     std::memcpy(m.pData, &c, sizeof(c));
     ctx->Unmap(cbDraw_.Get(), 0);
 
-    AaStatsConstants sc{};
-    sc.texSize[0] = c.texSize[0];
-    sc.texSize[1] = c.texSize[1];
-    sc.texelSize[0] = c.texelSize[0];
-    sc.texelSize[1] = c.texelSize[1];
-    sc.contentOrigin[0] = c.contentOrigin[0];
-    sc.contentOrigin[1] = c.contentOrigin[1];
-    sc.contentSize[0] = c.contentSize[0];
-    sc.contentSize[1] = c.contentSize[1];
-    sc.edgeThreshold = settings_.edgeThreshold;
-    sc.edgeThresholdMin = settings_.edgeThresholdMin;
-    sc.grid[0] = sc.grid[1] = kStatsGrid;
-    hr = ctx->Map(cbStats_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
-    if (FAILED(hr)) return false;
-    std::memcpy(m.pData, &sc, sizeof(sc));
-    ctx->Unmap(cbStats_.Get(), 0);
-
     QuerySet* q = nullptr;
     if (timingAvailable_ && !timing_.sets[timing_.next].pending) {
         q = &timing_.sets[timing_.next];
@@ -575,51 +517,32 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
                             0.0f, 1.0f};
     SetDrawState();
     ctx->RSSetViewports(1, &vp);
-    ID3D11ShaderResourceView* nullSrv = nullptr;
     ID3D11RenderTargetView* nullRtv = nullptr;
-    ID3D11UnorderedAccessView* nullUav = nullptr;
 
-    // 1. Edge mask.
-    ctx->OMSetRenderTargets(1, targets_.edgeRtv.GetAddressOf(), nullptr);
-    ctx->PSSetShader(psEdge_.Get(), nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, &src);
-    ctx->Draw(3, 0);
-    ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
-    ctx->PSSetShaderResources(0, 1, &nullSrv);
+    if (settings_.debugView == AaDebugView::EdgeMask || settings_.strength > 0.0f) {
+        ctx->OMSetRenderTargets(1, targets_.edgeRtv.GetAddressOf(), nullptr);
+        ctx->PSSetShader(psEdge_.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 1, &src);
+        ctx->Draw(3, 0);
+    }
 
-    // 2. Coverage weights. Directional uses the corner-gated prototype; Temporal uses the same spatial weights and
-    // adds the motion-compensated resolve in step 4.
-    ctx->OMSetRenderTargets(1, targets_.weightRtv.GetAddressOf(), nullptr);
-    ctx->PSSetShader(settings_.mode == AaMode::Directional ? psWeightsDirectional_.Get() : psWeights_.Get(), nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, &src);
-    ID3D11ShaderResourceView* edgeSrv = targets_.edgeSrv.Get();
-    ctx->PSSetShaderResources(1, 1, &edgeSrv);
-    ctx->Draw(3, 0);
-    ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 2, nullSrvs);
-
-    // 3. Blend. Temporal writes the spatial result to its own target and resolves to dst in step 4.
-    ID3D11RenderTargetView* blendTarget = temporal ? history_.spatialRtv.Get() : dst;
+    // Compute the weights and resolve the spatial image in one draw.
+    ID3D11RenderTargetView* blendTarget = useHistory ? history_.spatialRtv.Get() : dst;
     ctx->OMSetRenderTargets(1, &blendTarget, nullptr);
-    ctx->PSSetShader(psBlend_.Get(), nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, &src);
-    edgeSrv = targets_.edgeSrv.Get();
-    ID3D11ShaderResourceView* weightSrv = targets_.weightSrv.Get();
-    ctx->PSSetShaderResources(1, 1, &edgeSrv);
-    ctx->PSSetShaderResources(2, 1, &weightSrv);
+    ctx->PSSetShader(settings_.mode == AaMode::Directional ? psWeightsDirectional_.Get() : psWeights_.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* spatialInputs[] = {src, targets_.edgeSrv.Get()};
+    ctx->PSSetShaderResources(0, 2, spatialInputs);
     ctx->Draw(3, 0);
     ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
-    ID3D11ShaderResourceView* nullSrvs3[3] = {nullptr, nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 3, nullSrvs3);
+    ID3D11ShaderResourceView* nullSpatialInputs[2]{};
+    ctx->PSSetShaderResources(0, 2, nullSpatialInputs);
 
-    // 4. Temporal resolve. t0 is the spatial result of this frame; t3 the previous resolved frame; t4 the cell motion
-    // field; t5 the generator's same-pair scene-cut buffer; t6 the optional static HUD mask.
-    if (temporal) {
+    // Temporal resolve. t0 is the spatial result of this frame; t3 the previous resolved frame; t4 the cell motion
+    // field; t5 the estimator's same-pair scene-cut buffer; t6 the optional static HUD mask.
+    if (useHistory) {
         ID3D11ShaderResourceView* spatialSrv = history_.spatialSrv.Get();
         ID3D11ShaderResourceView* historySrv = history_.historySrv.Get();
-        ID3D11ShaderResourceView* motionSrv = motion && motion->flow && !motion->cells.Empty()
-            ? motion->flow : dummyMotionSrv_.Get();
+        ID3D11ShaderResourceView* motionSrv = motion->flow;
         ID3D11ShaderResourceView* statsSrv = motion && motion->stats ? motion->stats : dummyStatsSrv_.Get();
         ID3D11ShaderResourceView* maskSrv = motion && motion->staticMask ? motion->staticMask : dummyMaskSrv_.Get();
         ctx->OMSetRenderTargets(1, &dst, nullptr);
@@ -629,33 +552,19 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
         ctx->PSSetShaderResources(4, 1, &motionSrv);
         ctx->PSSetShaderResources(5, 1, &statsSrv);
         ctx->PSSetShaderResources(6, 1, &maskSrv);
-        edgeSrv = targets_.edgeSrv.Get();
-        ctx->PSSetShaderResources(1, 1, &edgeSrv);
+        ctx->PSSetShaderResources(1, 1, targets_.edgeSrv.GetAddressOf());
         ctx->Draw(3, 0);
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
-        ID3D11ShaderResourceView* nullSrvs8[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        ctx->PSSetShaderResources(0, 8, nullSrvs8);
-        if (updateHistory && dstTexture) {
-            ctx->CopyResource(history_.history.Get(), dstTexture.Get());
-            historyValid_ = true;
-            historyFrames_ = useHistory ? historyFrames_ + 1 : 1;
-        }
+        ID3D11ShaderResourceView* nullSrvs7[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 7, nullSrvs7);
+    }
+    if (updateHistory) {
+        ctx->CopyResource(history_.history.Get(), dstTexture.Get());
+        historyContent_ = content;
+        historyValid_ = true;
+        historyFrames_ = useHistory ? historyFrames_ + 1 : 1;
     }
     ctx->PSSetShader(nullptr, nullptr, 0);
-
-    // Aliased-edge coverage. One small dispatch per frame; the counters are read a few frames later without waiting.
-    const UINT zeros[4] = {0, 0, 0, 0};
-    ctx->ClearUnorderedAccessViewUint(counterUav_.Get(), zeros);
-    ctx->CSSetShader(csStats_.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 1, &src);
-    ctx->CSSetUnorderedAccessViews(0, 1, counterUav_.GetAddressOf(), nullptr);
-    ctx->CSSetConstantBuffers(0, 1, cbStats_.GetAddressOf());
-    ctx->CSSetSamplers(0, 1, sampler_.GetAddressOf());
-    ctx->Dispatch(kStatsGrid / 8, kStatsGrid / 8, 1);
-    ID3D11ShaderResourceView* nullCsSrv = nullptr;
-    ctx->CSSetShaderResources(0, 1, &nullCsSrv);
-    ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-    ctx->CSSetShader(nullptr, nullptr, 0);
 
     if (q) {
         ctx->End(q->end.Get());
@@ -664,11 +573,41 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
         timing_.next = (timing_.next + 1) % kQuerySets;
     }
 
-    // Hand the counters to the staging ring, then try to read an older slot.
-    if (!readbackPending_[readbackNext_]) {
-        ctx->CopyResource(counterStaging_[readbackNext_].Get(), counter_.Get());
-        readbackPending_[readbackNext_] = true;
-        readbackNext_ = (readbackNext_ + 1) % kReadbackSlots;
+    // Periodic status sampling. Skip the dispatch if its staging slot is still busy.
+    if ((appliedFrames_ % kStatsInterval) == 0 && !readbackPending_[readbackNext_]) {
+        AaStatsConstants sc{};
+        sc.texSize[0] = c.texSize[0];
+        sc.texSize[1] = c.texSize[1];
+        sc.texelSize[0] = c.texelSize[0];
+        sc.texelSize[1] = c.texelSize[1];
+        sc.contentOrigin[0] = c.contentOrigin[0];
+        sc.contentOrigin[1] = c.contentOrigin[1];
+        sc.contentSize[0] = c.contentSize[0];
+        sc.contentSize[1] = c.contentSize[1];
+        sc.edgeThreshold = settings_.edgeThreshold;
+        sc.edgeThresholdMin = settings_.edgeThresholdMin;
+        sc.grid[0] = sc.grid[1] = kStatsGrid;
+        hr = ctx->Map(cbStats_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+        if (SUCCEEDED(hr)) {
+            std::memcpy(m.pData, &sc, sizeof(sc));
+            ctx->Unmap(cbStats_.Get(), 0);
+            const UINT zeros[4] = {0, 0, 0, 0};
+            ctx->ClearUnorderedAccessViewUint(counterUav_.Get(), zeros);
+            ctx->CSSetShader(csStats_.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 1, &src);
+            ctx->CSSetUnorderedAccessViews(0, 1, counterUav_.GetAddressOf(), nullptr);
+            ctx->CSSetConstantBuffers(0, 1, cbStats_.GetAddressOf());
+            ctx->CSSetSamplers(0, 1, sampler_.GetAddressOf());
+            ctx->Dispatch(kStatsGrid / 8, kStatsGrid / 8, 1);
+            ID3D11ShaderResourceView* nullCsSrv = nullptr;
+            ctx->CSSetShaderResources(0, 1, &nullCsSrv);
+            ID3D11UnorderedAccessView* nullUav = nullptr;
+            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            ctx->CSSetShader(nullptr, nullptr, 0);
+            ctx->CopyResource(counterStaging_[readbackNext_].Get(), counter_.Get());
+            readbackPending_[readbackNext_] = true;
+            readbackNext_ = (readbackNext_ + 1) % kReadbackSlots;
+        }
     }
     CollectTimings();
     CollectStats();

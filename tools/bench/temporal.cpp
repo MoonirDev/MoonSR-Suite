@@ -261,14 +261,14 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
     td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(d3d->CreateTexture2D(&td, nullptr, &staging))) { err = "create staging failed"; return false; }
 
-    std::unique_ptr<moonsr::FrameGenerator> fg;
+    std::unique_ptr<moonsr::MotionEstimator> motion;
     std::unique_ptr<moonsr::AlsrUpscaler> alsr;
     moonsr::AlsrSettings as;
     moonsr::ScaleSettings ss;
     std::wstring werr;
     if (m.alsr) {
-        fg = moonsr::FrameGenerator::Create(dev, werr);
-        if (!fg) { err = "FrameGenerator::Create: " + Narrow(werr); return false; }
+        motion = moonsr::MotionEstimator::Create(dev, werr);
+        if (!motion) { err = "MotionEstimator::Create: " + Narrow(werr); return false; }
     }
     if (m.alsr || m.single || m.lite) {
         alsr = moonsr::AlsrUpscaler::Create(dev, werr);
@@ -331,8 +331,8 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
             depthInput.inverted = m.depth->inverted;
         }
         bool ok = true;
-        if (m.alsr) ok = fg->PushFrame(inTex.Get(), srcRect, static_cast<int64_t>(t) * (qf.QuadPart / 60)) &&
-                            alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, nullptr, nullptr,
+        if (m.alsr) ok = motion->PushFrame(inTex.Get(), srcRect, static_cast<int64_t>(t) * (qf.QuadPart / 60)) &&
+                            alsr->Render(*motion, rtv.Get(), moonsr::Size{ow, oh}, as, nullptr, nullptr,
                                          depthEnabled ? &depthInput : nullptr);
         else if (m.lite) ok = alsr->RenderLite(inTex.Get(), rtv.Get(), moonsr::Size{ow, oh}, as);
         else if (m.single) ok = alsr->RenderSingle(inTex.Get(), rtv.Get(), moonsr::Size{ow, oh}, as);
@@ -348,14 +348,14 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
         hash = Fnv1a(frame.px.data(), frame.px.size(), hash);
         auto score = scorer.Add(gtLuma[t], frame);
         if (alsr && (m.alsr || m.single)) score.seedModel = static_cast<int>(alsr->ActiveSeed());
-        if (fg) {
-            const moonsr::FramePairInfo pair = fg->PairInfo();
+        if (motion) {
+            const moonsr::FramePairInfo pair = motion->PairInfo();
             if (pair.statsValid) {
                 score.pairTexturedFraction = pair.texturedFraction;
                 score.pairMeanMotionPx = pair.meanMotionPx;
             }
         }
-        if (fg && seq.HasGroundTruthFlow() && !ScoreFlow(ctx, fg->MotionField(), seq, static_cast<int>(t), iw, ih, flowReadback, score.flowEpe)) {
+        if (motion && seq.HasGroundTruthFlow() && !ScoreFlow(ctx, motion->MotionField(), seq, static_cast<int>(t), iw, ih, flowReadback, score.flowEpe)) {
             err = "flow readback or scoring failed at frame " + std::to_string(t);
             return false;
         }
@@ -412,7 +412,7 @@ bool RunMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& in
 // clock down. The whole sequence is submitted back to back TWICE (fresh state, all input textures pre-uploaded) and the
 // per-frame GPU times of the second pass are reported: the first pass ramps clocks and finishes lazy driver work; the
 // second pass starts with a jump from the last frame to frame 0, which the warm-up frames of the caller cover. Each
-// frame is bracketed by timestamp queries: spatial = ScalePass::Render; ALSR = FrameGenerator::PushFrame (motion
+// frame is bracketed by timestamp queries: spatial = ScalePass::Render; ALSR = MotionEstimator::PushFrame (motion
 // estimator) and AlsrUpscaler::Render (main) separately. A third traversal measures individual ALSR passes so
 // the extra timestamp commands stay outside the whole-render measurement.
 bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& inputs, const MethodSpec& m, RunOut& out, std::string& err) {
@@ -470,14 +470,14 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
                               m.depth->frames.size() == n;
     if (depthEnabled && !depthUpload.Ensure(d3d, iw, ih)) { err = "create depth textures failed"; return false; }
     for (int attempt = 0; attempt < 3; ++attempt) {
-        std::unique_ptr<moonsr::FrameGenerator> fg;
+        std::unique_ptr<moonsr::MotionEstimator> motion;
         std::unique_ptr<moonsr::AlsrUpscaler> alsr;
         moonsr::AlsrSettings as;
         moonsr::ScaleSettings ss;
         std::wstring werr;
         if (m.alsr) {
-            fg = moonsr::FrameGenerator::Create(dev, werr);
-            if (!fg) { err = "FrameGenerator::Create: " + Narrow(werr); return false; }
+            motion = moonsr::MotionEstimator::Create(dev, werr);
+            if (!motion) { err = "MotionEstimator::Create: " + Narrow(werr); return false; }
         }
         if (m.alsr || m.single || m.lite) {
             alsr = moonsr::AlsrUpscaler::Create(dev, werr);
@@ -518,8 +518,8 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
                 const size_t t = f - measuredFrames;
                 issued[t].fill(false);
                 PassTiming timing{ctx, passQueries[t], issued[t]};
-                if (!fg->PushFrame(src, srcRect, static_cast<int64_t>(f) * (qf.QuadPart / 60)) ||
-                    !alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, observe, &timing,
+                if (!motion->PushFrame(src, srcRect, static_cast<int64_t>(f) * (qf.QuadPart / 60)) ||
+                    !alsr->Render(*motion, rtv.Get(), moonsr::Size{ow, oh}, as, observe, &timing,
                                   depthEnabled ? &depthInput : nullptr)) {
                     err = "render failed during per-pass timing";
                     return false;
@@ -529,9 +529,9 @@ bool TimeMethod(GpuRunner& gpu, const Sequence& seq, const std::vector<Image>& i
             ctx->End(ts[f * 3 + 0].Get());
             bool ok = true;
             if (m.alsr) {
-                ok = fg->PushFrame(src, srcRect, static_cast<int64_t>(f) * (qf.QuadPart / 60));
+                ok = motion->PushFrame(src, srcRect, static_cast<int64_t>(f) * (qf.QuadPart / 60));
                 ctx->End(ts[f * 3 + 1].Get());
-                ok = ok && alsr->Render(*fg, rtv.Get(), moonsr::Size{ow, oh}, as, nullptr, nullptr,
+                ok = ok && alsr->Render(*motion, rtv.Get(), moonsr::Size{ow, oh}, as, nullptr, nullptr,
                                         depthEnabled ? &depthInput : nullptr);
                 ctx->End(ts[f * 3 + 2].Get());
             } else {
@@ -1572,7 +1572,7 @@ int RunTemporalSelfTest(GpuRunner* gpu) {
             const bool ok = RunMethod(*gpu, *seq, in, gl, al, -1, r1, err) && RunMethod(*gpu, *seq, in, gl, al, -1, r2, err);
             bool fin = ok;
             if (ok) for (const auto& s : r1.scores) fin = fin && std::isfinite(s.psnr) && s.psnr > 10.0;
-            Check(ok && fin && r1.outHash == r2.outHash, "MoonSR temporal through FrameGenerator + AlsrUpscaler runs and is bit-deterministic across two runs",
+            Check(ok && fin && r1.outHash == r2.outHash, "MoonSR temporal through MotionEstimator + AlsrUpscaler runs and is bit-deterministic across two runs",
                   ok ? ("FNV " + HashHex(r1.outHash) + " vs " + HashHex(r2.outHash)) : err);
             Check(ok && std::isnan(r1.scores.front().flowEpe) &&
                       std::isfinite(r1.scores.back().flowEpe) && r1.scores.back().flowEpe >= 0,

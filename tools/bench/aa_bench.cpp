@@ -24,6 +24,7 @@
 #include "metrics.h"
 
 #include "aa/aa_pass.h"
+#include "framegen/motion_estimator.h"
 #include "gpu/gpu_device.h"
 
 #include <windows.h>
@@ -764,7 +765,7 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     ht.Upload(cutFrame);
     hs.Upload(cutFrame);
     ht.UploadMotion(0, 0, true);
-    AaMotionInput cut = ht.MotionInput(true, true);
+    AaMotionInput cut = ht.MotionInput(true, false); // exercise the same-frame GPU flag without the CPU fallback
     const bool cutApply = ht.Apply(&cut) && ht.Read(cur) && hs.Apply() && hs.Read(spatialOut);
     const PixelChangeStats cutDiff = cutApply ? PixelChange(spatialOut, cur, 8) : PixelChangeStats{};
     const bool cutOk = cutApply && cutDiff.maxDiff <= 1;
@@ -776,9 +777,11 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     hs.Upload(CropPan(base, 16 + 4, W, H));
     ht.UploadMotion(4, 0, false);
     AaMotionInput generated = ht.MotionInput(false, false);
+    const auto historyBeforeGenerated = ht.pass->Stats().historyFrames;
     const bool genApply = ht.Apply(&generated) && ht.Read(cur) && hs.Apply() && hs.Read(spatialOut);
     const PixelChangeStats genDiff = genApply ? PixelChange(spatialOut, cur, 8) : PixelChangeStats{};
-    const bool genOk = genApply && genDiff.maxDiff <= 1;
+    const bool genOk = genApply && genDiff.maxDiff <= 1 &&
+                       ht.pass->Stats().historyFrames == historyBeforeGenerated;
     print("generated frame (spatial)", genDiff.meanAbs, genDiff.maxDiff, genDiff.changedPct, genOk);
     if (!genOk) ++failures;
 
@@ -1100,6 +1103,74 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
         ++failures;
     }
 
+    // With an independently estimated field, the first real frame seeds history and the next real frame uses it.
+    std::wstring motionError;
+    auto estimator = MotionEstimator::Create(dev, motionError, false);
+    if (!estimator) {
+        printf("  standalone motion: %s\n", Narrow(motionError).c_str());
+        return failures + 1;
+    }
+    FrameGenSettings motionSettings;
+    motionSettings.flowScale = 0.25f;
+    motionSettings.preciseMotion = true;
+    estimator->SetSettings(motionSettings);
+    ht.pass->SetSettings(temporal);
+    ht.pass->Reset();
+    // Odd content size and a letterbox exercise rounded cell grids and non-zero motion origin.
+    const RectI content{7, 9, static_cast<int32_t>(W) - 6, static_cast<int32_t>(H) - 8};
+    bool standaloneOk = true;
+    for (int i = 0; i < 2; ++i) {
+        const Image frame = CropPan(base, 16 + static_cast<uint32_t>(4 * i), W, H);
+        ht.Upload(frame);
+        if (!estimator->PushFrame(ht.inTex.Get(), content, i + 1)) {
+            standaloneOk = false;
+            break;
+        }
+        const auto field = estimator->MotionField();
+        AaMotionInput input;
+        input.flow = field.flow;
+        input.cells = field.cells;
+        input.cellSizePx = field.cellSizePx;
+        input.frameSize = estimator->FrameSize();
+        input.staticMask = field.staticMask;
+        input.stats = field.stats;
+        input.sceneCutIndex = field.sceneCutIndex;
+        input.seedHistory = true;
+        const Size size{W, H};
+        if (field.valid != (i == 1) || !ht.pass->Apply(ht.inSrv.Get(), size, ht.outRtv.Get(), size, content, 1.0f, &input) ||
+            !ht.Read(cur) || ht.pass->Stats().historyFrames != static_cast<uint32_t>(i + 1)) {
+            standaloneOk = false;
+            break;
+        }
+        for (int y = 0; y < static_cast<int>(H); ++y) {
+            for (int x = 0; x < static_cast<int>(W); ++x) {
+                if (x >= content.left && x < content.right && y >= content.top && y < content.bottom) continue;
+                const size_t offset = (static_cast<size_t>(y) * W + x) * 4;
+                standaloneOk &= std::memcmp(frame.px.data() + offset, cur.px.data() + offset, 4) == 0;
+            }
+        }
+    }
+    printf("  %-24s %s\n", "standalone motion/letterbox", standaloneOk ? "pass" : "FAIL");
+    if (!standaloneOk) ++failures;
+
+    // A small flat-region tint can pass the centre-distance test. The 3x3 range must still clamp it.
+    ht.pass->Reset();
+    ht.UploadMotion(0.0f, 0.0f);
+    Image flat;
+    flat.Alloc(W, H);
+    for (size_t p = 0; p < flat.px.size(); p += 4) {
+        flat.px[p] = flat.px[p + 1] = flat.px[p + 2] = 116;
+        flat.px[p + 3] = 255;
+    }
+    ht.Upload(flat);
+    const bool seeded = ht.Apply(&still);
+    for (size_t p = 0; p < flat.px.size(); p += 4)
+        flat.px[p] = flat.px[p + 1] = flat.px[p + 2] = 100;
+    ht.Upload(flat);
+    const bool clampOk = seeded && ht.Apply(&still) && ht.Read(cur) && cur.px == flat.px;
+    printf("  %-24s %s\n", "neighbourhood clamp", clampOk ? "pass" : "FAIL");
+    if (!clampOk) ++failures;
+
     printf("  temporal history: %u real frame(s) after the exact pan; mode in effect now: %s\n",
            afterExact.historyFrames, fallbackStats.modeInEffect == AaMode::Spatial ? "Spatial (fallback)" : "Temporal");
     return failures;
@@ -1119,7 +1190,7 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
     const AaSettings def = DefaultSettings(o);
     printf("Anti-aliasing: %s, %s, strength %.2f, edge threshold %.2f, floor %.2f, text protection %s.\n",
            def.mode == AaMode::Directional ? "Directional prototype"
-           : def.mode == AaMode::Temporal ? "Temporal T3a (static scenes use spatial)" : "Spatial",
+           : def.mode == AaMode::Temporal ? "Temporal T3a (static scenes use Spatial)" : "Spatial",
            def.quality == AaQuality::Performance ? "Performance"
            : def.quality == AaQuality::Quality   ? "Quality" : "Balanced",
            static_cast<double>(def.strength), static_cast<double>(def.edgeThreshold),
@@ -1130,7 +1201,7 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
     const uint32_t W = 1280, H = 720;
     std::vector<Scene> scenes;
     {
-        for (float a : {20.0f, 30.0f, 45.0f, 60.0f, 70.0f}) {
+        for (float a : {20.0f, 30.0f, 45.0f, 60.0f, 70.0f, 135.0f}) {
             Scene s;
             s.name = "edge_" + std::to_string(static_cast<int>(a));
             s.kind = Kind::Edge;
@@ -1296,12 +1367,12 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
            "one-pixel lines keep >= 90 %% of their luma; text/HUD strokes keep >= 99 %% of their mean luma, change in\n"
            "<= 1 %% of their pixels and never move by > 64/255; gradient max change <= 4/255.\n");
     if (!timing.empty()) {
-        printf("\nGPU time (%s + statistics dispatch, timestamp median, otherwise idle GPU):\n",
+        printf("\nGPU filter time (%s, timestamp median, otherwise idle GPU):\n",
                def.mode == AaMode::Temporal ? "spatial, temporal resolve" : "spatial pass");
         for (const TimingRow& t : timing)
             printf("  %-10s %7.3f ms   (edge coverage %.1f %%)\n", t.size.c_str(), t.gpuMs,
                    static_cast<double>(t.coverage) * 100.0);
-        printf("  This is the isolated pass, not in-game cost: it excludes capture, present and contention.\n");
+        printf("  Timing excludes motion estimation, statistics sampling, capture and presentation.\n");
     }
     printf("\n%s (%d failing check%s)\n", failures ? "FAILED" : "all checks passed", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

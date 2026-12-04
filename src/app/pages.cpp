@@ -413,15 +413,9 @@ void BuildPages(ui::View& view, AppUi& u) {
     // ---------------------------------------------------------------- Anti-aliasing (experimental)
     {
         ui::Page* p = view.AddPage(L"Anti-aliasing (experimental)", kIconAaNav, L"Anti-aliasing");
-        u.aaDev = p->Make<ui::InfoBar>();
-        u.aaDev->Set(ui::InfoBar::Severity::Info,
-                     L"Smooths jagged edges in the captured picture. Spatial and Directional work inside one frame; "
-                     L"Temporal adds motion-compensated history from MoonSR's own motion estimation.");
         ui::InfoBar* about = p->Make<ui::InfoBar>();
         about->Set(ui::InfoBar::Severity::Info,
-                   L"Experimental. Anti-aliasing estimates edge coverage from the picture and blends across edges. It "
-                   L"cannot recover detail the game never rendered, and it softens content the game already "
-                   L"anti-aliased. It is not a replacement for the game's own anti-aliasing.");
+                   L"Lower the strength if the game already smooths its edges and the picture looks soft.");
         u.aaNote = p->Make<ui::InfoBar>();
         u.aaNote->visible = false;
         u.aa = p->Make<ToggleSwitch>();
@@ -431,10 +425,6 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.aaMode->AddItem(L"Temporal (experimental)", 2);
         u.aaMode->SetSelected(0);
         u.aaModeNote = p->Make<ui::InfoBar>();
-        u.aaModeNote->Set(ui::InfoBar::Severity::Info,
-                          L"Directional is a first corner-gated prototype. Temporal accumulates history from the same "
-                          L"motion field as frame generation; it needs a local field, runs on real frames only, and "
-                          L"falls back to Spatial when no field is available. Both are experimental.");
         u.aaModeNote->visible = false;
         u.aaQuality = p->Make<ComboBox>();
         u.aaQuality->AddItem(L"Performance", 0);
@@ -447,7 +437,6 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.aaProtectText = p->Make<ToggleSwitch>();
         u.aaProtectHud = p->Make<ToggleSwitch>();
 
-        p->AddInfo(u.aaDev);
         p->AddInfo(about);
         p->AddInfo(u.aaNote);
         ui::Card& c = p->AddCard();
@@ -457,13 +446,13 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Card& look = p->AddCard();
         p->AddRow(look, kIconIntensity, L"Strength", L"How much of the filtered image is blended in",
                   {{u.aaStrength, 300.0f}});
-        p->AddRow(look, kIconQuality, L"Quality", L"Performance searches 8 texels along an edge, Balanced 12, Quality 16",
+        p->AddRow(look, kIconQuality, L"Quality", L"Higher settings search longer edges and use more precise motion for Temporal",
                   {{u.aaQuality, 200.0f}});
         ui::Card& protect = p->AddCard();
         p->AddRow(protect, kIconShield, L"Protect text and thin lines", L"Keeps one-pixel strokes and fine text sharp",
                   {{u.aaProtectText, kToggleW}});
         p->AddRow(protect, kIconShield, L"Protect static HUD",
-                  L"Temporal uses the motion estimator's static mask; Spatial and Directional use the thin-stroke guard",
+                  L"Protects thin strokes in all modes and detects fixed overlays in Temporal",
                   {{u.aaProtectHud, kToggleW}});
     }
 

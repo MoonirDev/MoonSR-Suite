@@ -189,65 +189,34 @@ available, blending by display phase. It uses the stronger protection from the t
 screen coordinates, and attenuates relief where motion is unreliable or discontinuous. The generated path uses
 unwarped height blending when matching motion is unavailable.
 
-### Anti-aliasing (spatial tier T1, experimental)
+### Anti-aliasing
 
-Design note, contract and decisions: `documentation/research/anti_aliasing.md`. Implementation: `src/aa/aa_pass.h`,
-`shaders/aa/*`.
+Anti-aliasing is opt-in and defaults to Spatial, Balanced, and 70% strength. It runs after Upscaling and before
+Smart parallax by default. The user can reorder the stages and choose the AA GPU independently. Older pipeline
+orders gain the AA stage immediately before Smart parallax.
 
-The stage is `PipelineStage::AntiAliasing` with its own entry in `StageAdapters` (`antiAliasing`, token `aa` in
-`pipelineOrder`, `StageGpuAntiAliasing` in `AppSettings::stageGpu`). Its default position is **after upscaling** (owner's
-choice, 2026-11-25): the filter then works on output pixels and sees the scaler's result. The order stays user-editable;
-the default order is Neural rendering, Frame generation, Upscaling, Anti-aliasing, Relief.
+1. **Edge mask** (`aa_edge_ps.hlsl`). Packs the north and west edges, thin-stroke flag and diagonal flag into one
+   byte per pixel. Edge detection uses a relative luma threshold and a dark-scene floor. Local contrast adaptation
+   suppresses weaker edges around a strong step.
+2. **Spatial resolve** (`aa_resolve_ps.hlsl`). Searches up to 8, 12 or 16 texels along edges (Performance, Balanced
+   or Quality). Blends towards the neighbour across the strongest edge using the run's estimated coverage. Thin
+   strokes are guarded by the edge mask and cross-edge colour tests. Directional uses one-sided coverage on
+   sustained diagonals and the Spatial rule on shallow staircases.
+3. **Temporal resolve** (`aa_temporal_ps.hlsl`). An optional third pass reprojects the previous resolved real frame.
+   A five-tap colour clamp, centre-pixel agreement, motion confidence, the scene-cut flag and the optional HUD mask
+   protect against ghosting. Edge-only refinement remains available for thin and low-confidence edges. The first real frame seeds history. Generated frames that reach this stage receive the Spatial resolve.
 
-Load-order migration: `NormalizeOrder` keeps an existing order as it is, inserts Anti-aliasing immediately before
-Relief when it is missing, and appends any other missing default stage. Unknown, duplicate or empty orders fall back to
-the default, so a settings file written by 1.1.x (three stages) still loads and gains the new stage.
+Temporal AA runs MotionEstimator on the AA GPU using the visible region of its stage input. This works before or
+after Frame Generation, with Frame Generation off, and with Frame Generation assigned to another GPU. The same
+motion implementation is used by frame generation and temporal upscaling. Each estimator analyses its own real
+frame stream. See [Temporal anti-aliasing](research/aa_temporal.md).
 
-Anti-aliasing is a three-pass pattern-based morphological filter (MLAA family), written clean-room from the published
-descriptions (no third-party shader code). It works at the resolution it receives; the default position is output
-resolution. **Spatial** is the default; **Directional** is a roofline-safe one-texel 45-degree corner gate; **Temporal**
-is an experimental T3a/T3b/T3c/T3d scaffold that accumulates motion-compensated history on real frames, refines the
-cell vector with a thin/low-confidence five-candidate search, and uses the explicit spatial fallback on generated frames
-(keeping the last real history) or when no local field exists (`aa_temporal.md`).
+AA preserves pixels outside the content rectangle. A retained output prevents cursor redraws from filtering the
+same scene again. When both Smart parallax and AA operate on that scene, composition follows the configured order.
 
-1. **Edge mask** (`aa_edge_ps.hlsl`, RGBA8): a relative luma threshold (10 % of the local maximum) with an absolute
-   floor (3 %) for dark scenes, then local-contrast adaptation (the step must be at least half the strongest delta in
-   its 3x3 neighbourhood). R = vertical edge to the west, G = horizontal edge to the north, B = one-texel stroke flag,
-   A = the local step is diagonal (roughly 45 degrees).
-2. **Coverage weights** (`aa_weights_ps.hlsl`, RGBA8: north, south, west, east): for each edge, walk the run along it
-   up to 8 / 12 / 16 texels (Performance / Balanced / Quality) or until a crossing edge turns the staircase. Interior
-   pixels get nothing; an end pixel gets `0.5 / sqrt(runLength)`. The exact triangle area is `1/(2L)`; the sqrt falloff
-   is a measured perceptual tuning for shallow staircases. A one-texel stroke mask, dilated by one texel, plus two
-   far-side stroke tests drop the weights on text, thin lines and HUD strokes while protection is on. The Directional
-   compile (`AA_DIRECTIONAL=1`) applies a corner gate only when both the horizontal and vertical crossing runs are one
-   texel: at a true 45-degree corner only the pixel that touches both edges gets coverage; the straight-side pixel
-   stays full. A shallow roofline step has a long crossing run, so it keeps the spatial rule.
-3. **Blend** (`aa_blend_ps.hlsl`): pick the strongest weight and blend towards that neighbour. It is not a 3x3 average,
-   so the texture on both sides of an edge is never mixed in. Letterbox pixels are copied bit for bit.
-
-Measured on the RTX 5060 at the 70 % default: slanted edges lose 35-56 % of their strongest scanline step, exactly
-vertical and horizontal edges keep their step (ratio 1.000), one-pixel lines and the synthetic text/HUD stress scene
-are unchanged, and a 4 px checker keeps 100 % of its luma contrast and high-pass energy. The isolated pass costs
-0.153 ms at 1080p and 0.258 ms at 1440p (budget 0.3 / 0.6 ms). Directional at the same settings moves the 45-degree
-area error from +1.59 to +5.18 dB, passes the 4.6-degree roofline gate at 0.8616, and is the suite's top eligible
-candidate (score 82.9 vs 52.9); it is still experimental and not the product default until the owner reviews the
-crops. The pass is skipped entirely when disabled, so the off cost is zero and no resources are allocated. Full
-measurements and known limits: `BENCHMARKS.md`, `KNOWN_ISSUES.md` and `aa_benchmark.md`.
-
-Settings live in the `[AntiAliasing]` section (mode, quality, strength, text/HUD protection) and are applied live through
-`Engine::SetAaSettings`; the AA page is "Anti-aliasing". The threshold and floor are internal constants with no UI. The
-diagnostic views (edge mask, blend weight, split) are developer tools reached with `moonsr_cli --aa-view`; A/B compare on
-Home covers the split.
-
-Statistics: a compute pass samples a 128x128 grid of the game image and counts pixels that are long, slanted, hard steps
-- a stricter subset of the filter gates, so text and dense textures do not read as aliased - and reads the counters back a
-few frames later through a staging ring (no stall).
-`edgeCoverage` is a hard-edge density, not a quality measure; it is shown on Home and never changes the strength; `gpuMs`
-is the median of eight timestamp pairs. See KNOWN_ISSUES.md.
-
-When AA and Smart parallax both run, `ComposeAndPresent` applies AA first so relief shading is not blurred. A custom
-order with Relief before Anti-aliasing is therefore not honoured; that is a documented limitation, not a silent
-behaviour change.
+The `[AntiAliasing]` settings are applied live. The 128x128 statistics dispatch samples hard-edge density every four
+filter calls and does not change strength. GPU timing reports the filter cost. Motion estimation and cross-adapter
+transfers have their own cost. Edge and weight diagnostics are available through `moonsr_cli --aa-view`.
 
 ### Original plan (Phase 4-5), kept for reference
 
@@ -290,7 +259,7 @@ triangle `common/fullscreen_vs.hlsl`. The viewport selects the destination recta
 `t0` source texture, `s0` linear clamp, `s1` point clamp. Samples must stay inside the source region.
 Details and the shader table: `shaders/README.md`.
 
-Anti-aliasing shaders do not use `ScaleConstants`. `aa_edge_ps.hlsl`, `aa_weights_ps.hlsl` and `aa_blend_ps.hlsl` read
+Anti-aliasing shaders do not use `ScaleConstants`. `aa_edge_ps.hlsl`, `aa_resolve_ps.hlsl` and `aa_temporal_ps.hlsl` read
 `cbuffer AaConstants (b0)` — 64 bytes, mirrored by `AaConstants` in `src/aa/aa_pass.cpp` — with the full texture size
 and texel size, the game-image rectangle, strength, the two edge thresholds, output scale (reserved), quality preset,
 text/HUD protection flags and debug view. `aa_stats_cs.hlsl` reads `AaStatsConstants` (48 bytes) with the same

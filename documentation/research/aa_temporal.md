@@ -9,6 +9,16 @@ the measurements and the remaining real-capture/product work. It complements `an
 
 Author role: graphics engineer. Repository state: unreleased work after MoonSR 1.2.0.
 
+## MoonSR 1.3.1
+
+Temporal now owns its motion estimator on the AA GPU and analyses real frames at the AA stage input.
+This supports custom placement and Frame Generation on or off. Presets use quarter-resolution flow
+for Performance/Balanced and half-resolution flow for Quality. Balanced and Quality add subpixel
+refinement. The edge-only refinement below still helps with motion that differs from the local cell.
+Generated frames that reach AA use Spatial. The filter seeds history on its first accepted real frame
+and preserves letterbox pixels. The implementation notes below record earlier T3 milestones.
+
+
 ## 1. Why temporal
 
 The spatial and Directional tiers reconstruct coverage inside one frame. They cannot remove the shimmer of a

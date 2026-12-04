@@ -160,12 +160,13 @@ struct Buf {
     ComPtr<ID3D11UnorderedAccessView> uav;
 };
 
-class FrameGeneratorImpl final : public FrameGenerator {
+class MotionEstimatorImpl final : public MotionEstimator {
 public:
-    bool Init(GpuDevice& device, std::wstring& error) {
+    bool Init(GpuDevice& device, std::wstring& error, bool readbackStats) {
         device_ = &device;
         dev_ = device.Device();
         ctx_ = device.Context();
+        readbackStats_ = readbackStats;
         if (dev_->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
             error = L"FrameGenerator: feature level 11_0 required";
             return false;
@@ -178,8 +179,6 @@ public:
         };
         const CsDesc cs[] = {
             {g_cs_fg_luma, sizeof(g_cs_fg_luma), &csLuma_, L"luma"},
-            {g_cs_fg_packmotion, sizeof(g_cs_fg_packmotion), &csPackMotion_, L"pack motion"},
-            {g_cs_fg_unpackstats, sizeof(g_cs_fg_unpackstats), &csUnpackStats_, L"unpack stats"},
             {g_cs_fg_downsample, sizeof(g_cs_fg_downsample), &csDownsample_, L"downsample"},
             {g_cs_fg_histogram, sizeof(g_cs_fg_histogram), &csHistogram_, L"histogram"},
             {g_cs_fg_search, sizeof(g_cs_fg_search), &csSearch_, L"search"},
@@ -195,49 +194,25 @@ public:
             {g_cs_fg_motionfrac, sizeof(g_cs_fg_motionfrac), &csMotionFrac_, L"motionfrac"},
             {g_cs_fg_hudmask, sizeof(g_cs_fg_hudmask), &csHudMask_, L"hudmask"},
             {g_cs_fg_scenecut, sizeof(g_cs_fg_scenecut), &csSceneCut_, L"scenecut"},
-            {g_cs_fg_splat, sizeof(g_cs_fg_splat), &csSplat_, L"splat"},
-            {g_cs_fg_resolve, sizeof(g_cs_fg_resolve), &csResolve_, L"resolve"},
-            {g_cs_fg_pixsel, sizeof(g_cs_fg_pixsel), &csPixsel_, L"pixsel"},
         };
         for (const auto& c : cs) {
             const HRESULT hr = dev_->CreateComputeShader(c.data, c.size, nullptr, c.out->GetAddressOf());
             if (FAILED(hr)) return Fail(error, std::wstring(L"CreateComputeShader ") + c.name, hr);
         }
-        HRESULT hr = dev_->CreateVertexShader(g_vs_fullscreen, sizeof(g_vs_fullscreen), nullptr, &vs_);
-        if (FAILED(hr)) return Fail(error, L"CreateVertexShader", hr);
-        hr = dev_->CreatePixelShader(g_ps_fg_interpolate, sizeof(g_ps_fg_interpolate), nullptr, &psInterp_);
-        if (FAILED(hr)) return Fail(error, L"CreatePixelShader interpolate", hr);
-        hr = dev_->CreatePixelShader(g_ps_fg_aa, sizeof(g_ps_fg_aa), nullptr, &psAa_);
-        if (FAILED(hr)) return Fail(error, L"CreatePixelShader aa", hr);
-
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxAnisotropy = 1;
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        hr = dev_->CreateSamplerState(&sd, &linear_);
+        HRESULT hr = dev_->CreateSamplerState(&sd, &linear_);
         if (FAILED(hr)) return Fail(error, L"CreateSamplerState", hr);
-
-        D3D11_RASTERIZER_DESC rd{};
-        rd.FillMode = D3D11_FILL_SOLID;
-        rd.CullMode = D3D11_CULL_NONE;
-        rd.DepthClipEnable = TRUE;
-        hr = dev_->CreateRasterizerState(&rd, &raster_);
-        if (FAILED(hr)) return Fail(error, L"CreateRasterizerState", hr);
-
-        D3D11_BUFFER_DESC bd{};
-        bd.ByteWidth = sizeof(FgConstants);
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        hr = dev_->CreateBuffer(&bd, nullptr, &cbInterp_);
-        if (FAILED(hr)) return Fail(error, L"CreateBuffer(interp constants)", hr);
 
         // Stats: 16 counters, cleared per pair; 3-deep staging ring for the asynchronous readback.
         if (!CreateUintBuffer(kStatSlots, stats_, L"stats")) return Fail(error, L"stats buffer", E_FAIL);
         for (auto& h : hist_)
             if (!CreateUintBuffer(kHistCounters, h, L"histogram")) return Fail(error, L"histogram buffer", E_FAIL);
+        if (!readbackStats_) return true;
         D3D11_BUFFER_DESC sb{};
         sb.ByteWidth = kStatSlots * 4;
         sb.Usage = D3D11_USAGE_STAGING;
@@ -268,11 +243,11 @@ public:
 
     bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override { return Push(src, srcRect, qpc, true); }
 
-    bool PushFrameOnly(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override {
+    bool PushFrameOnly(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) {
         return Push(src, srcRect, qpc, false);
     }
 
-    bool ExportMotion(MotionPacket& packet) override {
+    bool ExportMotion(MotionPacket& packet) {
         packet = {};
         if (histCount_ < 2 || !info_.valid) return false;
         const Size size{cells_.width, cells_.height * 2 + 1};
@@ -288,7 +263,7 @@ public:
         return true;
     }
 
-    bool ImportMotion(const MotionPacket& packet) override {
+    bool ImportMotion(const MotionPacket& packet) {
         if (histCount_ < 2 || !packet.field || (settings_.hudProtection && !packet.mask)) return false;
         D3D11_TEXTURE2D_DESC fd, md{};
         packet.field->GetDesc(&fd);
@@ -312,6 +287,8 @@ public:
     }
 
 private:
+    friend class FrameGeneratorImpl;
+
     bool Push(ID3D11Texture2D* src, const RectI& srcRectIn, int64_t qpc, bool analyse) {
         matrixRan_ = false;
         if (!src) return false;
@@ -402,92 +379,6 @@ public:
     }
 
     Size FrameSize() const override { return frameSize_; }
-
-    bool Interpolate(float t, ID3D11RenderTargetView* dst, ID3D11ShaderResourceView** selection) override {
-        if (selection) *selection = nullptr;
-        if (!dst || histCount_ < 2 || !info_.valid) return false;
-        t = std::clamp(t, 0.0f, 1.0f);
-        const TierParams tp = Tier(settings_);
-
-        D3D11_MAPPED_SUBRESOURCE map;
-        HRESULT hr = ctx_->Map(cbInterp_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
-        if (FAILED(hr)) {
-            MSR_LOG_ERROR(L"FrameGenerator: Map(constants) failed: {}", HrToString(hr));
-            return false;
-        }
-        FgConstants c{};
-        SetSize(c.srcSize, frameSize_);
-        SetSize(c.dstSize, cells_);
-        SetSize(c.fieldSize, selSize_);
-        SetSize(c.auxSize, levelSize_[meanLevel_]);
-        // The fields were built with activeFlowScale_; a settings change only takes effect at the next PushFrame.
-        const float cellPx = static_cast<float>(kCell) / activeFlowScale_;
-        c.p0[0] = t;
-        c.p0[1] = cellPx;
-        c.p0[2] = 1.0f / cellPx;
-        c.p0[3] = fallbackMode_;
-        // Patch agreement sigma, luma levels (mean abs difference). Measured on the real_* and synthetic sequences:
-        // 12 sent too much to the blend fallback (ghosting); 24 / 32 / 40 gave +0.6 / +0.9 / +0.9 dB over 12.
-        c.p1[0] = 32.0f;
-        c.p1[1] = 1.0f / activeFlowScale_; // visibility tolerance: 1 flow pixel ...
-        c.p1[2] = 0.1f;                    // ... + 10% of the motion
-        c.p1[3] = 10.0f;                   // occlusion cost, luma levels (score of a one-sided hypothesis)
-        c.u0[0] = static_cast<uint32_t>(debugView_);
-        c.u0[1] = tp.interpCandidates;
-        c.u0[2] = tp.cubicWarp ? 1u : 0u;
-        c.u1[0] = settings_.hudProtection ? 1u : 0u;
-        c.u1[1] = 0u; // anti-aliasing guide view (shader debug output), off
-        memcpy(map.pData, &c, sizeof(c));
-        ctx_->Unmap(cbInterp_.Get(), 0);
-
-        ID3D11ShaderResourceView* field = final_[finalCur_].srv.Get();
-        const UINT gx = DivUp(cells_.width, 8), gy = DivUp(cells_.height, 8);
-        const UINT zero[4] = {0, 0, 0, 0};
-        ctx_->ClearUnorderedAccessViewUint(keys_.uav.Get(), zero);
-        RunCS(csSplat_.Get(), cbInterp_.Get(), {field}, {keys_.uav.Get()}, gx, gy, 2);
-        RunCS(csResolve_.Get(), cbInterp_.Get(), {field, keys_.srv.Get()}, {tfield_.uav.Get()}, gx, gy, 1);
-        const uint32_t prev = cur_ ^ 1u;
-
-        RunCS(csPixsel_.Get(), cbInterp_.Get(),
-              {tfield_.srv.Get(), field, pyr_[prev][0].srv.Get(), pyr_[cur_][0].srv.Get(), pyr_[prev][meanLevel_].srv.Get(),
-               pyr_[cur_][meanLevel_].srv.Get(), hud_.srv.Get()},
-              {sel_.uav.Get(), selAux_.uav.Get()}, DivUp(selSize_.width, 8), DivUp(selSize_.height, 8), 1);
-
-        ID3D11ShaderResourceView* srvs[8] = {frames_[prev].srv.Get(), frames_[cur_].srv.Get(), sel_.srv.Get(), selAux_.srv.Get(),
-                                             hud_.srv.Get(), stats_.srv.Get(), pyr_[prev][meanLevel_].srv.Get(),
-                                             pyr_[cur_][meanLevel_].srv.Get()};
-        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx_->IASetInputLayout(nullptr);
-        ctx_->VSSetShader(vs_.Get(), nullptr, 0);
-        ctx_->RSSetState(raster_.Get());
-        ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-        ctx_->OMSetDepthStencilState(nullptr, 0);
-        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(frameSize_.width), static_cast<float>(frameSize_.height), 0.0f, 1.0f};
-        ctx_->RSSetViewports(1, &vp);
-        ID3D11RenderTargetView* rts[2] = {gen_.rtv.Get(), guide_.rtv.Get()};
-        ctx_->OMSetRenderTargets(2, rts, nullptr);
-        ctx_->PSSetShader(psInterp_.Get(), nullptr, 0);
-        ctx_->PSSetShaderResources(0, 8, srvs);
-        ctx_->PSSetSamplers(0, 1, linear_.GetAddressOf());
-        ctx_->PSSetConstantBuffers(0, 1, cbInterp_.GetAddressOf());
-        ctx_->Draw(3, 0);
-        ID3D11ShaderResourceView* nullSrv[8] = {};
-        ctx_->PSSetShaderResources(0, 8, nullSrv);
-
-        // Guided anti-aliasing of the generated frame into the caller's target (fg_aa_ps.hlsl).
-        ctx_->OMSetRenderTargets(1, &dst, nullptr);
-        ID3D11ShaderResourceView* aaSrvs[2] = {gen_.srv.Get(), guide_.srv.Get()};
-        ctx_->PSSetShader(psAa_.Get(), nullptr, 0);
-        ctx_->PSSetShaderResources(0, 2, aaSrvs);
-        ctx_->Draw(3, 0);
-        ctx_->PSSetShaderResources(0, 2, nullSrv);
-        ID3D11RenderTargetView* nullRtv[2] = {};
-        ctx_->OMSetRenderTargets(2, nullRtv, nullptr);
-        if (selection && debugView_ == FrameGenDebugView::None) *selection = sel_.srv.Get();
-        return true;
-    }
-
-    void SetDebugView(FrameGenDebugView view) override { debugView_ = view; }
 
     // Views of the newest pair's analysis (written by Analyse in PushFrame). Added by upscaling-engineer for the
     // temporal upscaler; no generator state changes. Exact semantics as stored:
@@ -609,13 +500,6 @@ private:
         for (auto& f : frames_)
             if (!CreateTex(f, size, DXGI_FORMAT_B8G8R8A8_UNORM, 1, false, false, L"history")) return false;
         if (!CreateTex(hud_, size, DXGI_FORMAT_R8_UNORM, 1, true, false, L"hud mask")) return false;
-        // Interpolation intermediates: half-resolution hypothesis selection, generated colour + anti-aliasing guide.
-        selSize_ = {DivUp(size.width, 2), DivUp(size.height, 2)};
-        if (!CreateTex(sel_, selSize_, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, true, false, L"selection") ||
-            !CreateTex(selAux_, selSize_, DXGI_FORMAT_R8G8_UNORM, 1, true, false, L"selection aux") ||
-            !CreateTex(gen_, size, DXGI_FORMAT_R8G8B8A8_UNORM, 1, false, true, L"generated") ||
-            !CreateTex(guide_, size, DXGI_FORMAT_R8_UNORM, 1, false, true, L"aa guide"))
-            return false;
         ClearHud();
         MSR_LOG_INFO(L"FrameGenerator: frame size {}x{}", size.width, size.height);
         return true;
@@ -668,9 +552,7 @@ private:
             !CreateTex(crossKeys_, cells_, DXGI_FORMAT_R32_UINT, 2, true, false, L"cross keys") ||
             !CreateTex(final_[0], cells_, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, true, false, L"final") ||
             !CreateTex(final_[1], cells_, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, true, false, L"final") ||
-            !CreateTex(motionFrac_, cells_, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, true, false, L"surroundings motion") ||
-            !CreateTex(keys_, cells_, DXGI_FORMAT_R32_UINT, 1, true, false, L"splat keys") ||
-            !CreateTex(tfield_, cells_, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, true, false, L"t field"))
+            !CreateTex(motionFrac_, cells_, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, true, false, L"surroundings motion"))
             return false;
 
         // Constant buffers for all per-pair passes (immutable: they only depend on sizes and settings).
@@ -988,6 +870,8 @@ private:
         }
         RunCS(csSceneCut_.Get(), cbSceneCut_.Get(), {hist_[prev].srv.Get(), hist_[cur_].srv.Get()}, {stats_.uav.Get()}, 1, 1, 1);
 
+        if (!readbackStats_) return true;
+
         // Asynchronous statistics readback: never waited on.
         auto& slot = staging_[stagingNext_];
         ctx_->CopyResource(slot.buf.Get(), stats_.buf.Get());
@@ -1044,23 +928,18 @@ private:
 
     ComPtr<ID3D11ComputeShader> csCrossSplat_, csCross_, csPackMotion_, csUnpackStats_;
     ComPtr<ID3D11ComputeShader> csLuma_, csDownsample_, csHistogram_, csSearch_, csSearchR4_, csSearchFast_, csSearchR4Fast_, csRegularize_, csRefine_, csRefineShared_, csConsistency_,
-        csMotionFrac_, csHudMask_, csSceneCut_, csSplat_, csResolve_, csPixsel_;
-    ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> psInterp_, psAa_;
+        csMotionFrac_, csHudMask_, csSceneCut_;
     ComPtr<ID3D11SamplerState> linear_;
-    ComPtr<ID3D11RasterizerState> raster_;
 
     ComPtr<ID3D11Buffer> cbCross_;
-    ComPtr<ID3D11Buffer> cbInterp_, cbLuma_, cbHist_, cbRefine_, cbConsistency_, cbMotionFrac_, cbHud_, cbSceneCut_;
+    ComPtr<ID3D11Buffer> cbLuma_, cbHist_, cbRefine_, cbConsistency_, cbMotionFrac_, cbHud_, cbSceneCut_;
     std::array<ComPtr<ID3D11Buffer>, kMaxLevels> cbDown_, cbSearch_, cbSearchT_, cbRegularize_, cbProp4_, cbProp2_;
 
     std::array<Tex, 2> frames_;
     std::array<std::array<Tex, kMaxLevels>, 2> pyr_;
     std::array<Buf, 2> hist_;
     std::array<Tex, kMaxLevels> fieldA_, fieldB_;
-    Tex refined_, refined2_, crossKeys_, motionFrac_, keys_, tfield_, hud_;
-    Tex sel_, selAux_, gen_, guide_; // per generated frame: hypothesis selection (half res), colour + AA guide
-    Size selSize_{};
+    Tex refined_, refined2_, crossKeys_, motionFrac_, hud_;
     std::array<Tex, 2> final_;
     Tex packed_; // ExportMotion
     Tex cutTexel_; // ImportMotion
@@ -1070,8 +949,7 @@ private:
     std::array<ComPtr<ID3D11Query>, kReadbackDepth> stagingDone_;
 
     FrameGenSettings settings_{};
-    FrameGenDebugView debugView_ = FrameGenDebugView::None;
-    float fallbackMode_ = 0.0f;
+    bool readbackStats_ = true;
     bool flowDirty_ = true;
     float activeFlowScale_ = 0.5f;
     bool formatWarned_ = false;
@@ -1106,7 +984,209 @@ private:
     mutable float statsTexturedFrac_ = 0;
 };
 
+class FrameGeneratorImpl final : public FrameGenerator {
+public:
+    bool Init(GpuDevice& device, std::wstring& error) {
+        if (!motion_.Init(device, error, true)) return false;
+        dev_ = device.Device();
+        ctx_ = device.Context();
+
+        struct Shader {
+            const BYTE* data;
+            size_t size;
+            ComPtr<ID3D11ComputeShader>* out;
+            const wchar_t* name;
+        };
+        const Shader shaders[] = {
+            {g_cs_fg_packmotion, sizeof(g_cs_fg_packmotion), &motion_.csPackMotion_, L"pack motion"},
+            {g_cs_fg_unpackstats, sizeof(g_cs_fg_unpackstats), &motion_.csUnpackStats_, L"unpack stats"},
+            {g_cs_fg_splat, sizeof(g_cs_fg_splat), &csSplat_, L"splat"},
+            {g_cs_fg_resolve, sizeof(g_cs_fg_resolve), &csResolve_, L"resolve"},
+            {g_cs_fg_pixsel, sizeof(g_cs_fg_pixsel), &csPixsel_, L"pixsel"},
+        };
+        for (const auto& shader : shaders) {
+            const HRESULT hr = dev_->CreateComputeShader(shader.data, shader.size, nullptr, shader.out->GetAddressOf());
+            if (FAILED(hr)) return Fail(error, std::wstring(L"CreateComputeShader ") + shader.name, hr);
+        }
+        HRESULT hr = dev_->CreateVertexShader(g_vs_fullscreen, sizeof(g_vs_fullscreen), nullptr, &vs_);
+        if (FAILED(hr)) return Fail(error, L"CreateVertexShader", hr);
+        hr = dev_->CreatePixelShader(g_ps_fg_interpolate, sizeof(g_ps_fg_interpolate), nullptr, &psInterp_);
+        if (FAILED(hr)) return Fail(error, L"CreatePixelShader interpolate", hr);
+        hr = dev_->CreatePixelShader(g_ps_fg_aa, sizeof(g_ps_fg_aa), nullptr, &psAa_);
+        if (FAILED(hr)) return Fail(error, L"CreatePixelShader aa", hr);
+
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        hr = dev_->CreateRasterizerState(&rd, &raster_);
+        if (FAILED(hr)) return Fail(error, L"CreateRasterizerState", hr);
+
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(FgConstants);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        hr = dev_->CreateBuffer(&bd, nullptr, &cbInterp_);
+        if (FAILED(hr)) return Fail(error, L"CreateBuffer(interp constants)", hr);
+
+        return true;
+    }
+
+    void SetSettings(const FrameGenSettings& settings) override { motion_.SetSettings(settings); }
+    bool PushFrame(ID3D11Texture2D* src, const RectI& rect, int64_t qpc) override {
+        return motion_.PushFrame(src, rect, qpc);
+    }
+    void Reset() override { motion_.Reset(); }
+    FramePairInfo PairInfo() const override { return motion_.PairInfo(); }
+    ID3D11Texture2D* RealFrame(uint32_t index) const override { return motion_.RealFrame(index); }
+    Size FrameSize() const override { return motion_.FrameSize(); }
+    MotionFieldView MotionField() const override { return motion_.MotionField(); }
+
+    FrameGenAcceleration Acceleration() const override { return motion_.Acceleration(); }
+    bool PushFrameOnly(ID3D11Texture2D* src, const RectI& rect, int64_t qpc) override {
+        return motion_.PushFrameOnly(src, rect, qpc);
+    }
+    bool ExportMotion(MotionPacket& packet) override { return motion_.ExportMotion(packet); }
+    bool ImportMotion(const MotionPacket& packet) override { return motion_.ImportMotion(packet); }
+
+    bool Interpolate(float t, ID3D11RenderTargetView* dst, ID3D11ShaderResourceView** selection) override {
+        if (selection) *selection = nullptr;
+        if (!dst || !motion_.info_.valid || !EnsureTargets()) return false;
+        t = std::clamp(t, 0.0f, 1.0f);
+        const TierParams tp = Tier(motion_.settings_);
+
+        D3D11_MAPPED_SUBRESOURCE map;
+        HRESULT hr = ctx_->Map(cbInterp_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
+        if (FAILED(hr)) {
+            MSR_LOG_ERROR(L"FrameGenerator: Map(constants) failed: {}", HrToString(hr));
+            return false;
+        }
+        FgConstants c{};
+        motion_.SetSize(c.srcSize, motion_.frameSize_);
+        motion_.SetSize(c.dstSize, motion_.cells_);
+        motion_.SetSize(c.fieldSize, selSize_);
+        motion_.SetSize(c.auxSize, motion_.levelSize_[motion_.meanLevel_]);
+        // The fields were built with motion_.activeFlowScale_; a settings change only takes effect at the next PushFrame.
+        const float cellPx = static_cast<float>(kCell) / motion_.activeFlowScale_;
+        c.p0[0] = t;
+        c.p0[1] = cellPx;
+        c.p0[2] = 1.0f / cellPx;
+        c.p0[3] = 0.0f;
+        // Patch agreement sigma, luma levels (mean abs difference). Measured on the real_* and synthetic sequences:
+        // 12 sent too much to the blend fallback (ghosting); 24 / 32 / 40 gave +0.6 / +0.9 / +0.9 dB over 12.
+        c.p1[0] = 32.0f;
+        c.p1[1] = 1.0f / motion_.activeFlowScale_; // visibility tolerance: 1 flow pixel ...
+        c.p1[2] = 0.1f;                    // ... + 10% of the motion
+        c.p1[3] = 10.0f;                   // occlusion cost, luma levels (score of a one-sided hypothesis)
+        c.u0[0] = static_cast<uint32_t>(debugView_);
+        c.u0[1] = tp.interpCandidates;
+        c.u0[2] = tp.cubicWarp ? 1u : 0u;
+        c.u1[0] = motion_.settings_.hudProtection ? 1u : 0u;
+        c.u1[1] = 0u; // anti-aliasing guide view (shader debug output), off
+        memcpy(map.pData, &c, sizeof(c));
+        ctx_->Unmap(cbInterp_.Get(), 0);
+
+        ID3D11ShaderResourceView* field = motion_.final_[motion_.finalCur_].srv.Get();
+        const UINT gx = DivUp(motion_.cells_.width, 8), gy = DivUp(motion_.cells_.height, 8);
+        const UINT zero[4] = {0, 0, 0, 0};
+        ctx_->ClearUnorderedAccessViewUint(keys_.uav.Get(), zero);
+        motion_.RunCS(csSplat_.Get(), cbInterp_.Get(), {field}, {keys_.uav.Get()}, gx, gy, 2);
+        motion_.RunCS(csResolve_.Get(), cbInterp_.Get(), {field, keys_.srv.Get()}, {tfield_.uav.Get()}, gx, gy, 1);
+        const uint32_t prev = motion_.cur_ ^ 1u;
+
+        motion_.RunCS(csPixsel_.Get(), cbInterp_.Get(),
+              {tfield_.srv.Get(), field, motion_.pyr_[prev][0].srv.Get(), motion_.pyr_[motion_.cur_][0].srv.Get(), motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
+               motion_.pyr_[motion_.cur_][motion_.meanLevel_].srv.Get(), motion_.hud_.srv.Get()},
+              {sel_.uav.Get(), selAux_.uav.Get()}, DivUp(selSize_.width, 8), DivUp(selSize_.height, 8), 1);
+
+        ID3D11ShaderResourceView* srvs[8] = {motion_.frames_[prev].srv.Get(), motion_.frames_[motion_.cur_].srv.Get(), sel_.srv.Get(), selAux_.srv.Get(),
+                                             motion_.hud_.srv.Get(), motion_.stats_.srv.Get(), motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
+                                             motion_.pyr_[motion_.cur_][motion_.meanLevel_].srv.Get()};
+        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx_->IASetInputLayout(nullptr);
+        ctx_->VSSetShader(vs_.Get(), nullptr, 0);
+        ctx_->RSSetState(raster_.Get());
+        ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        ctx_->OMSetDepthStencilState(nullptr, 0);
+        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(motion_.frameSize_.width), static_cast<float>(motion_.frameSize_.height), 0.0f, 1.0f};
+        ctx_->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* rts[2] = {gen_.rtv.Get(), guide_.rtv.Get()};
+        ctx_->OMSetRenderTargets(2, rts, nullptr);
+        ctx_->PSSetShader(psInterp_.Get(), nullptr, 0);
+        ctx_->PSSetShaderResources(0, 8, srvs);
+        ctx_->PSSetSamplers(0, 1, motion_.linear_.GetAddressOf());
+        ctx_->PSSetConstantBuffers(0, 1, cbInterp_.GetAddressOf());
+        ctx_->Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv[8] = {};
+        ctx_->PSSetShaderResources(0, 8, nullSrv);
+
+        // Guided anti-aliasing of the generated frame into the caller's target (fg_aa_ps.hlsl).
+        ctx_->OMSetRenderTargets(1, &dst, nullptr);
+        ID3D11ShaderResourceView* aaSrvs[2] = {gen_.srv.Get(), guide_.srv.Get()};
+        ctx_->PSSetShader(psAa_.Get(), nullptr, 0);
+        ctx_->PSSetShaderResources(0, 2, aaSrvs);
+        ctx_->Draw(3, 0);
+        ctx_->PSSetShaderResources(0, 2, nullSrv);
+        ID3D11RenderTargetView* nullRtv[2] = {};
+        ctx_->OMSetRenderTargets(2, nullRtv, nullptr);
+        if (selection && debugView_ == FrameGenDebugView::None) *selection = sel_.srv.Get();
+        return true;
+    }
+
+    void SetDebugView(FrameGenDebugView view) override { debugView_ = view; }
+
+private:
+    static bool Fail(std::wstring& error, const std::wstring& what, HRESULT hr) {
+        error = L"FrameGenerator: " + what + L" failed: " + HrToString(hr);
+        MSR_LOG_ERROR(L"{}", error);
+        return false;
+    }
+
+    bool EnsureTargets() {
+        const Size size = motion_.FrameSize();
+        const Size cells = motion_.cells_;
+        if (outputSize_ != size) {
+            outputSize_ = {};
+            // Half-resolution hypothesis selection, generated colour and anti-aliasing guide.
+            selSize_ = {DivUp(size.width, 2), DivUp(size.height, 2)};
+            if (!motion_.CreateTex(sel_, selSize_, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, true, false, L"selection") ||
+                !motion_.CreateTex(selAux_, selSize_, DXGI_FORMAT_R8G8_UNORM, 1, true, false, L"selection aux") ||
+                !motion_.CreateTex(gen_, size, DXGI_FORMAT_R8G8B8A8_UNORM, 1, false, true, L"generated") ||
+                !motion_.CreateTex(guide_, size, DXGI_FORMAT_R8_UNORM, 1, false, true, L"aa guide"))
+                return false;
+            outputSize_ = size;
+        }
+        if (fieldSize_ != cells) {
+            fieldSize_ = {};
+            if (!motion_.CreateTex(keys_, cells, DXGI_FORMAT_R32_UINT, 1, true, false, L"splat keys") ||
+                !motion_.CreateTex(tfield_, cells, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, true, false, L"t field"))
+                return false;
+            fieldSize_ = cells;
+        }
+        return true;
+    }
+
+    MotionEstimatorImpl motion_;
+    ID3D11Device1* dev_ = nullptr;
+    ID3D11DeviceContext1* ctx_ = nullptr;
+    ComPtr<ID3D11ComputeShader> csSplat_, csResolve_, csPixsel_;
+    ComPtr<ID3D11VertexShader> vs_;
+    ComPtr<ID3D11PixelShader> psInterp_, psAa_;
+    ComPtr<ID3D11RasterizerState> raster_;
+    ComPtr<ID3D11Buffer> cbInterp_;
+    Tex keys_, tfield_, sel_, selAux_, gen_, guide_;
+    Size outputSize_{}, fieldSize_{}, selSize_{};
+    FrameGenDebugView debugView_ = FrameGenDebugView::None;
+};
+
 } // namespace
+
+std::unique_ptr<MotionEstimator> MotionEstimator::Create(GpuDevice& device, std::wstring& error, bool readbackStats) {
+    auto estimator = std::make_unique<MotionEstimatorImpl>();
+    if (!estimator->Init(device, error, readbackStats)) return nullptr;
+    return estimator;
+}
 
 std::unique_ptr<FrameGenerator> FrameGenerator::Create(GpuDevice& device, std::wstring& error) {
     auto p = std::make_unique<FrameGeneratorImpl>();

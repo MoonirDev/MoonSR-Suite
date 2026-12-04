@@ -30,14 +30,16 @@ cbuffer AaConstants : register(b0)
     float  aaMotionScale;      // stage pixels per frame pixel for the reprojection vector
     float  aaHistoryWeight;    // base history weight on a static, confident pixel
     uint   aaSceneCutIndex;    // element of motionStats that is non-zero on a scene cut
-    uint   aaTemporalFlags;    // bit 0: history is usable; bit 1: CPU scene-cut fallback
-    uint   aaReserved0;
-    uint   aaReserved1;
+    uint   aaReserved;
+    float2 aaMotionCellsPerContent; // unrounded grid extent across the visible frame
 };
 
 Texture2D<float4> srcTex : register(t0);
-Texture2D<float4> edgeTex : register(t1);
-Texture2D<float4> weightTex : register(t2);
+Texture2D<uint> edgeTex : register(t1);
+static const uint AA_EDGE_V = 1u;
+static const uint AA_EDGE_H = 2u;
+static const uint AA_EDGE_THIN = 4u;
+static const uint AA_EDGE_DIAGONAL = 8u;
 SamplerState linearClamp : register(s0);
 SamplerState pointClamp : register(s1);
 

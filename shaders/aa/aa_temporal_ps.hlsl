@@ -1,30 +1,12 @@
-// Anti-aliasing pass 4: temporal resolve. Owner: shader-engineer. Contract and design: documentation/research/
-// aa_temporal.md.
-//
-// The spatial pass has already written the current frame to srcTex (t0). This pass reprojects the previous resolved
-// frame with MoonSR's cell motion field (slice 1: newest -> previous), clamps it to a five-tap cross neighbourhood and
-// blends. The clamp is the main anti-ghosting guard: when the reprojected colour is far outside what the current
-// neighbourhood can contain, the history weight falls to zero and the pixel keeps the spatial result.
-//
-// T3a deliberately runs on real frames only. A generated frame has no true previous displayed frame for its phase, so
-// the pass receives aaTemporalFlags bit 0 = 0 and returns the spatial result without touching the history.
-//
-// Scene cut: motionStats[aaSceneCutIndex] is written by the frame generator for the current pair. When it is non-zero,
-// or the CPU fallback flag is set, the history is ignored. The C++ side clears the history for that frame.
-//
-// No jitter is available (the game owns its projection), so this tier stabilises motion; it does not supersample a
-// still camera.
+// Resolve the spatial result against the previous resolved real frame. The current pair's motion and cut flag
+// are produced by the estimator before this pass. Generated frames bypass this shader.
 #include "aa/aa_common.hlsli"
 
 Texture2D<float4> historyTex : register(t3);
 Texture2DArray<float4> motionTex : register(t4);
 Buffer<uint> motionStats : register(t5);
 Texture2D<float> staticMaskTex : register(t6);
-// edgeTex (t1) is declared in aa_common.hlsli; the temporal pass binds this frame's edge/stroke mask there.
 
-// Neighbourhood clamp: the history must stay inside the current spatial result's local colour range. The five-tap cross
-// (centre plus four direct neighbours) is the cost-bounded guard; the centre-mismatch test below handles the thin
-// features that a cross alone can accept.
 float3 ClampToNeighbourhood(float3 history, float3 current, int2 p)
 {
     const float3 cE = AaLoad(p + int2(1, 0));
@@ -36,32 +18,26 @@ float3 ClampToNeighbourhood(float3 history, float3 current, int2 p)
     return clamp(history, lo, hi);
 }
 
-// Luma of a history sample at q displaced by the candidate vector. The history is the previous accumulated image, so
-// this is a colour match, not an optical-flow residual.
-float HistoryLuma(int2 q, float2 offset)
+// Compare a five-tap cross. Every candidate uses the same current-frame taps.
+float MatchError(float2 previous, float centre, float4 neighbours)
 {
-    return AaLuma(historyTex.SampleLevel(linearClamp, (float2(q) + 0.5 + offset) * aaTexelSize, 0).rgb);
+    const float2 uv = previous * aaTexelSize;
+    const float oldCentre = AaLuma(historyTex.SampleLevel(linearClamp, uv, 0).rgb);
+    const float4 oldNeighbours = float4(
+        AaLuma(historyTex.SampleLevel(linearClamp, uv, 0, int2(1, 0)).rgb),
+        AaLuma(historyTex.SampleLevel(linearClamp, uv, 0, int2(-1, 0)).rgb),
+        AaLuma(historyTex.SampleLevel(linearClamp, uv, 0, int2(0, 1)).rgb),
+        AaLuma(historyTex.SampleLevel(linearClamp, uv, 0, int2(0, -1)).rgb));
+    return abs(centre - oldCentre) + dot(abs(neighbours - oldNeighbours), 1.0);
 }
 
-// Five-tap luma match around the current pixel. The centre plus the four direct neighbours is enough to reject a flat
-// background match and to follow a one-pixel feature; nine of these are evaluated per edge pixel.
-float MatchError(int2 p, float2 candidate)
+float2 RefineMotion(int2 p, float3 current, float2 base, out bool refined)
 {
-    return
-        abs(AaLuma(AaLoad(p)) - HistoryLuma(p, candidate)) +
-        abs(AaLuma(AaLoad(p + int2(1, 0))) - HistoryLuma(p + int2(1, 0), candidate)) +
-        abs(AaLuma(AaLoad(p + int2(-1, 0))) - HistoryLuma(p + int2(-1, 0), candidate)) +
-        abs(AaLuma(AaLoad(p + int2(0, 1))) - HistoryLuma(p + int2(0, 1), candidate)) +
-        abs(AaLuma(AaLoad(p + int2(0, -1))) - HistoryLuma(p + int2(0, -1), candidate));
-}
-
-// T3c: edge-only per-pixel refinement. The cell field is one vector per 8x8 block; a one-pixel railing that moves at a
-// different speed can be off by a texel. Search the five-candidate cardinal cross (centre plus four neighbours) around
-// the cell vector and accept the best only if it reduces the five-tap luma error. Everything else keeps the cell vector,
-// so flat regions pay one branch.
-float2 RefineMotion(int2 p, float2 base, out bool refined)
-{
-    const float baseErr = MatchError(p, base);
+    const float2 origin = float2(p) + 0.5;
+    const float centre = AaLuma(current);
+    const float4 neighbours = float4(AaLuma(AaLoad(p + int2(1, 0))), AaLuma(AaLoad(p + int2(-1, 0))),
+                                     AaLuma(AaLoad(p + int2(0, 1))), AaLuma(AaLoad(p + int2(0, -1))));
+    const float baseErr = MatchError(origin + base, centre, neighbours);
     // A correct cell vector already matches the history: do not pay for the eight-candidate search. The 0.06 threshold
     // is five luma sums (about 3/255 per tap), well below a one-texel miss on a real edge.
     if (baseErr < 0.06)
@@ -78,7 +54,7 @@ float2 RefineMotion(int2 p, float2 base, out bool refined)
     [unroll]
     for (int k = 0; k < 4; ++k)
     {
-        const float err = MatchError(p, candidates[k]);
+        const float err = MatchError(origin + candidates[k], centre, neighbours);
         if (err < bestErr)
         {
             bestErr = err;
@@ -89,68 +65,56 @@ float2 RefineMotion(int2 p, float2 base, out bool refined)
     return refined ? best : base;
 }
 
+float MaxChannel(float3 v)
+{
+    return max(v.r, max(v.g, v.b));
+}
+
 float4 main(AaVsOut i) : SV_Target
 {
     const int2 p = int2(i.pos.xy);
-    const float3 current = AaLoad(p);
-    if (!AaInsideContent(p)) return float4(current, 1.0); // letterbox: untouched
+    const float4 current = srcTex.Load(int3(p, 0));
+    if (!AaInsideContent(p) || motionStats[aaSceneCutIndex] != 0u) return current;
+    if (aaDebug == 3 && i.pos.x < aaContentOrigin.x + aaContentSize.x * 0.5) return current;
 
-    const bool usable = (aaTemporalFlags & 1u) != 0u;
-    if (!usable) return float4(current, 1.0);
+    const float2 t = (i.pos.xy - aaContentOrigin) / aaContentSize;
+    const int2 cell = min(int2(t * aaMotionCellsPerContent), int2(aaMotionCells) - 1);
+    // Slice 1 maps newest to previous, in pixels of the image fed to the estimator.
+    const float4 motion = motionTex.Load(int4(cell, 1, 0));
+    const float confidence = saturate(motion.z);
+    float weight = aaHistoryWeight * confidence * (1.0 - saturate(motion.w));
+    [branch]
+    if (aaDebug != 4 && (weight <= 0.0 ||
+        (aaProtectHud != 0 && staticMaskTex.SampleLevel(pointClamp, t, 0) >= 0.5)))
+        return current;
 
-    // Scene cut: the generator's GPU flag is same-frame; the CPU bit is a fallback when stats is unavailable.
-    const bool cut = (aaTemporalFlags & 2u) != 0u || motionStats[aaSceneCutIndex] != 0u;
-    if (cut) return float4(current, 1.0);
-
-    // Motion cell for this output pixel. The field covers the game image uniformly, so normalised content coordinates
-    // are valid at game and output resolution alike.
-    const float2 t = (float2(p) + 0.5 - aaContentOrigin) / max(aaContentSize, float2(1.0, 1.0));
-    const int2 cells = int2(aaMotionCells);
-    if (any(t < 0.0) || any(t > 1.0) || cells.x <= 0 || cells.y <= 0) return float4(current, 1.0);
-    const int2 cell = clamp(int2(t * float2(cells)), int2(0, 0), cells - 1);
-
-    // Slice 1 is newest -> previous, in frame pixels: add it to the current pixel to land on the previous position.
-    // Scale it to the resolution of this stage.
-    const float4 m = motionTex.Load(int4(cell, 1, 0));
-    float2 v = m.xy * aaMotionScale;
-    const float confidence = saturate(m.z);
-    const float residual = saturate(m.w);
-
-    // T3c targets the failure case: one-pixel strokes (B) and low-confidence edges. Broad confident edges keep the
-    // cell vector, because the 3x3 search on every zoom/rotation edge was 2-3x over the cost budget.
-    const float4 edge = edgeTex.Load(int3(clamp(p, AaContentLo(), AaContentHi()), 0));
-    const bool thin = edge.b > 0.5;
-    const bool uncertain = (edge.r > 0.5 || edge.g > 0.5) && confidence < 0.5;
-    const bool onEdge = thin || uncertain;
+    const uint edge = edgeTex.Load(int3(p, 0));
+    const bool onEdge = (edge & AA_EDGE_THIN) != 0u ||
+        ((edge & (AA_EDGE_V | AA_EDGE_H)) != 0u && confidence < 0.5);
+    float2 offset = motion.xy * aaMotionScale;
     bool refined = false;
-    if (onEdge && confidence > 0.35)
-        v = RefineMotion(p, v, refined);
-
+    // Keep all refinement taps and their one-pixel search inside the visible picture.
+    const float2 prior = i.pos.xy + offset;
+    const float2 lo = aaContentOrigin + 2.5;
+    const float2 hi = aaContentOrigin + aaContentSize - 2.5;
+    [branch]
+    if (onEdge && confidence > 0.35 && all(prior >= lo) && all(prior <= hi))
+        offset = RefineMotion(p, current.rgb, offset, refined);
     if (aaDebug == 4)
         return float4(refined ? 1.0 : 0.0, onEdge ? 0.5 : 0.0, confidence, 1.0);
 
-    float3 history = historyTex.SampleLevel(linearClamp, (float2(p) + 0.5 + v) * aaTexelSize, 0).rgb;
+    const float2 previous = i.pos.xy + offset;
+    if (any(previous < aaContentOrigin + 0.5) || any(previous > aaContentOrigin + aaContentSize - 0.5))
+        return current;
 
-    // How far the reprojected colour is from what this frame can contain. A large miss means the cell motion does not
-    // describe this pixel (thin feature, occlusion, HUD); drop the history instead of smearing it.
-    const float3 clamped = ClampToNeighbourhood(history, current, p);
-    const float3 outside = abs(history - clamped);
-    const float mismatch = max(outside.r, max(outside.g, outside.b));
-    // A second, stricter guard for thin features: a one-texel stem or railing carries little of its colour in a 3x3
-    // range, so the box clamp alone can accept a background history value. A large difference from the centre pixel
-    // is exactly the ghosting case; drop it.
-    const float3 centreMiss = abs(history - current);
-    const float centre = max(centreMiss.r, max(centreMiss.g, centreMiss.b));
+    const float3 history = historyTex.SampleLevel(linearClamp, previous * aaTexelSize, 0).rgb;
+    // Reject history on disocclusions and thin features whose motion differs from the local cell.
+    const float centre = MaxChannel(abs(history - current.rgb));
+    weight *= saturate(1.0 - centre * 8.0);
+    [branch]
+    if (weight <= 0.0 || centre == 0.0) return current;
 
-    float w = aaHistoryWeight * confidence * (1.0 - residual);
-    w *= saturate(1.0 - mismatch * 8.0);
-    w *= saturate(1.0 - centre * 8.0);
-
-    // Static overlay: the generator's mask is full-resolution and aligned with the game image. Point sampling keeps a
-    // one-pixel protection line from being diluted by the filter, at both game and output resolution.
-    const float mask = staticMaskTex.SampleLevel(pointClamp, t, 0).r;
-    const float protect = step(0.5, mask) * (float)aaProtectHud;
-    w *= 1.0 - saturate(protect);
-
-    return float4(lerp(current, clamped, saturate(w)), 1.0);
+    const float3 clamped = ClampToNeighbourhood(history, current.rgb, p);
+    weight *= saturate(1.0 - MaxChannel(abs(history - clamped)) * 8.0);
+    return float4(lerp(current.rgb, clamped, weight), current.a);
 }

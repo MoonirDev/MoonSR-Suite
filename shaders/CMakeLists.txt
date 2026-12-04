@@ -94,12 +94,11 @@ moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_motion_ap
 # --- upscaling-engineer: anti-aliasing (src/aa) ---
 # T1 spatial tier: edge mask, run-length coverage weights, neighbourhood blend, hard-edge density.
 moonsr_add_shader(aa/aa_edge_ps.hlsl               ps_5_0 g_ps_aa_edge)
-moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights)
-moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights_directional DEFINES AA_DIRECTIONAL=1)
+moonsr_add_shader(aa/aa_resolve_ps.hlsl            ps_5_0 g_ps_aa_weights)
+moonsr_add_shader(aa/aa_resolve_ps.hlsl            ps_5_0 g_ps_aa_weights_directional DEFINES AA_DIRECTIONAL=1)
 # Research variant: the SMAA-style L/U/Z area lookup. Not selected by the pass; the one-texel gate is the shipped
 # Directional rule (higher suite score and lower cost). Kept compiled so the experiment stays reproducible.
 moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights_directional_smaa DEFINES AA_DIRECTIONAL=1 AA_SMAA_AREA=1)
-moonsr_add_shader(aa/aa_blend_ps.hlsl              ps_5_0 g_ps_aa_blend)
 moonsr_add_shader(aa/aa_temporal_ps.hlsl           ps_5_0 g_ps_aa_temporal)
 moonsr_add_shader(aa/aa_stats_cs.hlsl              cs_5_0 g_cs_aa_stats)
 

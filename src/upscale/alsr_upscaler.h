@@ -20,7 +20,7 @@
 #pragma once
 
 #include "core/types.h"
-#include "framegen/frame_generator.h"
+#include "framegen/motion_estimator.h"
 #include "gpu/gpu_device.h"
 
 #include <memory>
@@ -100,7 +100,7 @@ public:
     // the reconstructed image into `dst`, a render target of exactly `outputSize`. Call EXACTLY once per
     // PushFrame, after it. With no valid pair, on a scene cut, or after Reset(), the history restarts from the
     // single-frame reconstruction. Returns false on a D3D failure. Leaves no RTV / SRV / UAV bound.
-    virtual bool Render(const FrameGenerator& motion, ID3D11RenderTargetView* dst, Size outputSize,
+    virtual bool Render(const MotionEstimator& motion, ID3D11RenderTargetView* dst, Size outputSize,
                         const AlsrSettings& settings, AlsrPassObserver observer = nullptr, void* user = nullptr,
                         const AlsrDepthInput* depth = nullptr) = 0;
 

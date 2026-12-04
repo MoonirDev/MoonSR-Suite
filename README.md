@@ -119,6 +119,10 @@ Binaries are written to `build\main\bin`:
 
 ## Releases
 
+- **1.3.1** (2026-12-04). Temporal anti-aliasing estimates motion independently of Frame Generation and runs on its
+  selected GPU. Directional AA handles both diagonal slopes. The AA filter combines coverage and blending into one
+  pass and preserves letterbox pixels. Custom load orders now apply Smart parallax and AA in the selected order.
+
 - **1.3.0** (2026-12-01): frame generation on a second GPU is faster above 50% flow scale (RTX 5060 + RTX A400, 1080p, 70%: about
   67 to 97 generated frames per second in a benchmark; with V-Sync it can still be choppy, see the known issues). New performance
   test on the Benchmark page. Subtext wraps; the Retro themes are now Terminal and Amber Terminal. The cursor stays inside the game window while scaling. Adds experimental hardware
