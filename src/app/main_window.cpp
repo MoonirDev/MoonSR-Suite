@@ -1047,7 +1047,11 @@ void MainWindow::WireHandlers() {
         OnNeuralChange();
     };
     ui_.nrAutoSkin->onChange = [this] { OnNeuralChange(); };
-    for (ui::Control* control : std::initializer_list<ui::Control*>{ui_.nrPreset, ui_.nrStyle,
+    ui_.nrSuperlite->onChange = [this] {
+        ui_.nrSuperliteQuality->SetEnabled(ui_.nrSuperlite->checked());
+        SubmitNeuralSettings();
+    };
+    for (ui::Control* control : std::initializer_list<ui::Control*>{ui_.nrPreset, ui_.nrStyle, ui_.nrSuperliteQuality,
              ui_.nrIntensity, ui_.nrStructure, ui_.nrTone, ui_.nrSkin, ui_.nrDetail, ui_.nrColour})
         control->onChange = [this] { SubmitNeuralSettings(); };
     ui_.nrPasses->onChange = ui_.nrResolution->onChange = [this] {
@@ -1077,6 +1081,8 @@ void MainWindow::WireHandlers() {
         ui_.nrDetail->SetValue(static_cast<int>(s.detailPercent));
         ui_.nrColour->SetValue(static_cast<int>(s.colourPercent));
         ui_.nrAutoSkin->SetChecked(s.autoMask);
+        ui_.nrSuperlite->SetChecked(s.superlite);
+        ui_.nrSuperliteQuality->SetSelected(static_cast<int>(s.superliteQuality));
         OnNeuralChange();
     };
     ui_.orderList->onChange = [this] { OnOrderChanged(); };
@@ -1994,6 +2000,8 @@ void MainWindow::ApplySettingsToUi() {
     ui_.nrDetail->SetValue(static_cast<int>(nr.detailPercent));
     ui_.nrColour->SetValue(static_cast<int>(nr.colourPercent));
     ui_.nrAutoSkin->SetChecked(nr.autoMask);
+    ui_.nrSuperlite->SetChecked(nr.superlite);
+    ui_.nrSuperliteQuality->SetSelected(static_cast<int>(nr.superliteQuality));
     const auto& pic = settings_.pictureSettings;
     const int pictureValues[] = {pic.exposure, pic.contrast, pic.midtones, pic.shadows, pic.highlights,
                                  pic.saturation, pic.vibrance, pic.temperature, pic.tint, pic.sharpen};
@@ -3053,6 +3061,8 @@ NeuralSettings MainWindow::CurrentNeuralSettings() const {
     s.detailPercent = static_cast<uint32_t>(ui_.nrDetail->value());
     s.colourPercent = static_cast<uint32_t>(ui_.nrColour->value());
     s.autoMask = ui_.nrAutoSkin->checked();
+    s.superlite = ui_.nrSuperlite->checked();
+    s.superliteQuality = static_cast<uint32_t>(std::max(0, ui_.nrSuperliteQuality->Selected()));
     return s;
 }
 
@@ -3146,6 +3156,7 @@ void MainWindow::UpdateNeuralState() {
     ui_.nrStyle->SetEnabled(canUseNvidia || canUseIntel);
     ui_.nrTone->SetEnabled(canUseNvidia || canUseIntel);
     ui_.nrSkin->SetEnabled(ui_.nrAutoSkin->checked());
+    ui_.nrSuperliteQuality->SetEnabled(ui_.nrSuperlite->checked());
     ui_.neural->SetEnabled(avail);
     if (!avail) {
         ui_.neural->SetChecked(false);

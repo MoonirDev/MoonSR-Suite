@@ -386,7 +386,7 @@ private:
 
 // Pipe protocol between HostedNeuralBridge and NeuralHost. Both ends are built from this file; the version and the
 // fixed message sizes guard against a stale MoonSR_NrHost.exe beside a newer executable.
-constexpr uint32_t kHostProtocol = 2;
+constexpr uint32_t kHostProtocol = 4;
 enum class HostOp : uint32_t { Create = 1, Update = 2, Process = 3, Quit = 4 };
 struct HostRequest {
     uint32_t protocol = kHostProtocol;

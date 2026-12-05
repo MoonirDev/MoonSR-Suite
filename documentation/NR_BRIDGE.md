@@ -3,9 +3,9 @@
 MoonSR loads `MoonSR_NrBridge.dll` from the same folder as `MoonSR.exe` when Neural Rendering is enabled.
 The bridge owns vendor runtime loading, motion guides where supported, shared-resource synchronization, model evaluation,
 and the OptiScaler composition pass. MoonSR sends the image at the selected position in the load order, plus
-an original Windows Graphics Capture image as the optical-flow guide.
+a phase-matched image as the optical-flow guide.
 
-The C ABI is [moonsr_nr_bridge.h](../sdk/include/moonsr_nr_bridge.h), version 4. The `MoonSR_NrBridge` target builds
+The C ABI is [moonsr_nr_bridge.h](../sdk/include/moonsr_nr_bridge.h), version 6. The `MoonSR_NrBridge` target builds
 the bridge and `NeuralRendering_nvngx.dll` from the sources in `addons/moonsr_nr_bridge/neural_rendering`; the MoonSR target
 builds both beside the executable. The separate `MoonSR_NrBridgeTemplate` is an ABI example only.
 
@@ -16,6 +16,22 @@ be edited during scaling. MoonSR applies them between frame schedules. Changing 
 of passes, or working resolution rebuilds model resources. Fast is a hint and older runtimes may ignore it.
 Later passes have independent model histories and use zero local tone, matching the reference multipass behavior.
 
+**NR Superlite** in Neural Rendering → Model and performance scales the selected Working resolution on each axis.
+Choose Quality (75%), Balanced (67%), Performance (50%), or Ultra Performance (33%). Quality is the default.
+For example, Balanced with a 50% Working resolution runs at 33.5% of the capture size per axis. The full-size original guides an edge-aware reconstruction
+of the neural edit before composition. The model input uses a centre-weighted area average in approximate linear light to
+retain small bright features. Reconstruction gives greater weight to samples whose colour matches the full-size original.
+As the effective working size decreases, reconstruction preserves more of the original at edges the model input cannot represent.
+On NVIDIA at very low working resolutions, the resolve uses the previous source frame to relax the colour match where
+the image changes. This reduces variation in fine moving details as they cross the model's sampling grid.
+With three or more NVIDIA passes, Superlite measures the first and final model outputs on the GPU and partially corrects
+the accumulated brightness shift. Larger shifts receive a stronger correction. The GPU calculates the correction once per
+frame and the resolve preserves the last pass's detail without additional model evaluations.
+NVIDIA and AMDNR use the same composition shader.
+With Intel, MoonSR downsamples on the GPU before the runtime's BGRA8 readback, invokes the runtime at 1.0× on that
+smaller input, and reconstructs the difference between the runtime input and result after upload. The toggle defaults
+to off. Version 5 bridges support Quality and version 6 adds the other presets.
+
 Picture adjustments apply after neural composition at the selected neural stage. They use the reference Picture
 pass: exposure, contrast, midtones, shadows, highlights, saturation, vibrance, temperature, tint and sharpening.
 The controls update on the next captured frame without rebuilding the model. Disabling Picture keeps its values;
@@ -24,19 +40,22 @@ Reset picture restores neutral values without changing the enable switch or mode
 The bridge uses the reference pipeline's NVIDIA Optical Flow implementation, model calls, shared D3D11/D3D12
 fences, and pinned OptiScaler composition shader. It is an experimental community implementation, not an
 NVIDIA-supported integration. Its first supported capture format is SDR BGRA8. When neural rendering follows frame
-generation, it processes both generated and real displayed frames; the guide remains a resized original capture.
-The same guide can be used for more than one output frame, so optical flow between those repeated guides can be zero;
-motion quality in this configuration needs further validation with the user's runtime. The source and license
-notices are in `addons/moonsr_nr_bridge/neural_rendering/NOTICE.md` and that directory's `licenses/` folder.
+generation, each scheduled output supplies its own optical-flow guide. Motion history resets if the engine switches
+between scheduled outputs and real captures. WGC dropping an intermediate frame preserves history when the remaining
+captures are in order and at most 250 ms apart. Scene cuts, resizes, pauses and reordered timestamps still reset history.
+When `MOONSR_NR_TRACE=1`, the bridge logs the working extent and cumulative history resets and scene cuts every 20 evaluations.
+The NVIDIA SDR resolve can blend one previous raw model result in stationary source patches to reduce small frame-to-frame
+changes. It uses the existing frame slots and skips the blend during a history reset or immediately after an appearance change.
+The source and license notices are in `addons/moonsr_nr_bridge/neural_rendering/NOTICE.md` and that directory's `licenses/` folder.
 
 ## Required bridge behavior
 
-- Export `MoonSR_NrBridge_GetApi` for ABI version 4.
+- Export `MoonSR_NrBridge_GetApi` for ABI version 6. The bundled bridge also accepts ABI versions 4 and 5.
 - Optionally export `MoonSR_NrBridge_UpdateSettings` to accept live settings on the processing thread. MoonSR
   recreates bridges that only expose the base ABI when their settings change.
 - Accept MoonSR's D3D11 device and immediate context at creation.
 - Process the supplied stage input, which may be upscaled or generated, and use `flowGuide` for motion.
-- Return an enhanced texture from the supplied D3D11 device. If using motion history, use the original-capture
+- Return an enhanced texture from the supplied D3D11 device. If using motion history, use the supplied
   guide and reset history when the `reset` field is nonzero.
 - Keep a returned texture alive until the next `Process` call or `Destroy`.
 - Return a specific error string on initialization or processing failure. If Neural Rendering fails after a
@@ -126,7 +145,7 @@ process, `MoonSR_NrHost.exe` (built with the bridge, shipped beside `MoonSR.exe`
 neural rendering GPU:
 
 - Frames reach the neural rendering GPU through `CrossAdapterLink` if needed, then through shared NT-handle textures
-  and two shared D3D11 fences. Each frame costs one named-pipe round trip (protocol v2). The call returns when the
+  and two shared D3D11 fences. Each frame costs one named-pipe round trip (protocol v4). The call returns when the
   helper has submitted the work, not when it has finished.
 - The pipe DACL is limited to the current user, the client PID is checked and the pipe uses SQOS identification.
 - The helper runs in a kill-on-close job object. Timeouts are 30 s for creation and the first frame, 2 s afterwards.

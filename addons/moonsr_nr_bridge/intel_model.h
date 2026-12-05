@@ -36,13 +36,13 @@ class IntelModel {
 
     // runtimePath: d5c_chain.dll. Its folder must hold the .spv shaders and dlssnr-logical.safetensors.
     void Initialize(ID3D11Device*, const std::wstring& runtimePath, unsigned width, unsigned height,
-                    unsigned scalePercent, const ModelSettings&, float colourStrength);
+                    unsigned scalePercent, unsigned superlitePercent, const ModelSettings&, float colourStrength);
     void SetAppearance(const ModelSettings&, float colourStrength);
     void SetScale(unsigned scalePercent);
     void Invalidate();
     // Processes `original` (BGRA8, exactly width x height) into Output(). Blocks until the runtime returns.
     void Process(ID3D11DeviceContext*, ID3D11Texture2D* original, uint64_t frameIndex);
-    ID3D11ShaderResourceView* Output() const { return outputSrv_.Get(); }
+    ID3D11ShaderResourceView* Output() const { return superliteShader_ ? resolvedSrv_.Get() : outputSrv_.Get(); }
 
   private:
     using Create = void* (*)(const char*, const char*, float, float, float);
@@ -62,9 +62,13 @@ class IntelModel {
     ResetHistory resetHistory_ = nullptr;
     std::optional<std::wstring> previousDriverSelect_; // value before we set it; nullopt = we did not set it
     bool hadDriverSelect_ = false;
-    unsigned width_ = 0, height_ = 0;
+    unsigned width_ = 0, height_ = 0, workWidth_ = 0, workHeight_ = 0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_, output_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv_;
-    std::vector<uint8_t> input_, result_; // width * height * 4, allocated once
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> superliteShader_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> reduced_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> reducedSrv_, resolvedSrv_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> reducedUav_, resolvedUav_;
+    std::vector<uint8_t> input_, result_; // one BGRA8 buffer per runtime input and output
 };
 } // namespace neural

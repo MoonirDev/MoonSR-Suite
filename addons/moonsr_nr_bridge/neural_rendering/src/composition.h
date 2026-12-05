@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "gpu.h"
+#include <algorithm>
 
 namespace neural {
 enum class Encoding : uint32_t { Sdr709, ScRgb };
+inline unsigned WorkingExtent(unsigned fullExtent, unsigned selectedPercent, unsigned superlitePercent) {
+    // Combine both percentages before rounding to whole pixels.
+    return std::max(1u, fullExtent * selectedPercent * superlitePercent / 10000);
+}
 struct CompositionSettings {
     float detail = 1.f;
     float colour = 1.f;
@@ -12,9 +17,9 @@ struct CompositionSettings {
     uint32_t reversible = 0;     // upstream: knee, Neutwo composed/replace, hybrid composed/replace
     uint32_t reconstruction = 1; // upstream matched residual, same frame only
     bool apply = true;
+    bool superlite = false;
 };
-// The exact pinned OptiScaler cbuffer layout, including fields deliberately disabled
-// for captured images: no game exposure or UI layer is invented.
+// The pinned OptiScaler cbuffer layout, with a MoonSR flag in the final padding slot.
 struct CompositionConstants {
     uint32_t mode = 0;
     float whitePoint = 1;
@@ -30,17 +35,21 @@ struct CompositionConstants {
     float debugScale = 1;
     uint32_t reversible = 0, applyModel = 1, useGameExposure = 0;
     float exposurePreMul = 1;
+    uint32_t skipKeep = 0;
 };
-static_assert(sizeof(CompositionConstants) == 92);
+static_assert(sizeof(CompositionConstants) == 96);
 
 class Composition {
   public:
     void Initialize(ID3D12Device *);
-    void Encode(Gpu &, Recording &, Resource &original, Resource &proxy, Resource &keep, Encoding,
-                const CompositionSettings &);
-    void Downsample(Gpu &, Recording &, Resource &fullProxy, Resource &workingProxy);
+    void Encode(Gpu &, Recording &, Resource &original, Resource &proxy, Encoding, const CompositionSettings &,
+                Resource *keep = nullptr);
+    void Downsample(Gpu &, Recording &, Resource &fullProxy, Resource &workingProxy, bool superlite);
+    void MeasurePassTone(Gpu &, Recording &, Resource &workingProxy, Resource &model, Resource &passTone,
+                         Resource *firstPassTone = nullptr);
     void Resolve(Gpu &, Recording &, Resource &workingProxy, Resource &model, Resource &original, Resource &output,
-                 Encoding, const CompositionSettings &);
+                 Encoding, const CompositionSettings &, Resource *previousOriginal, Resource *previousModel,
+                 Resource *passTone);
 
   private:
     Kernel kernel_;

@@ -12,10 +12,10 @@ namespace moonsr {
 namespace {
 using Microsoft::WRL::ComPtr;
 
-MoonSrNrBridgeConfig BridgeSettings(const NeuralSettings& settings) {
+MoonSrNrBridgeConfig BridgeSettings(const NeuralSettings& settings, uint32_t version) {
     MoonSrNrBridgeConfig cfg{};
-    cfg.size = sizeof(cfg);
-    cfg.apiVersion = MOONSR_NR_BRIDGE_API_VERSION;
+    cfg.size = version == MOONSR_NR_BRIDGE_LEGACY_VERSION ? MOONSR_NR_BRIDGE_CONFIG_V4_SIZE : sizeof(cfg);
+    cfg.apiVersion = version;
     cfg.passes = settings.passes;
     cfg.resolutionPercent = settings.resolutionPercent;
     cfg.preset = settings.preset;
@@ -27,7 +27,22 @@ MoonSrNrBridgeConfig BridgeSettings(const NeuralSettings& settings) {
     cfg.detailPercent = settings.detailPercent;
     cfg.colourPercent = settings.colourPercent;
     cfg.autoMask = settings.autoMask ? 1u : 0u;
+    cfg.superlite = settings.superlite ? 1u : 0u;
+    cfg.superliteQuality = settings.superliteQuality;
     return cfg;
+}
+
+bool CheckSuperliteSupport(const NeuralSettings& settings, uint32_t version, std::wstring& error) {
+    if (!settings.superlite) return true;
+    if (version < MOONSR_NR_BRIDGE_SUPERLITE_VERSION) {
+        error = L"NR Superlite requires an updated MoonSR_NrBridge.dll.";
+        return false;
+    }
+    if (version < MOONSR_NR_BRIDGE_API_VERSION && settings.superliteQuality != 0) {
+        error = L"This Superlite preset requires an updated MoonSR_NrBridge.dll.";
+        return false;
+    }
+    return true;
 }
 
 class NeuralBridgeImpl final : public NeuralBridge {
@@ -41,7 +56,8 @@ public:
 
     bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) override {
         if (!updateSettings_) return false;
-        const auto cfg = BridgeSettings(settings);
+        if (!CheckSuperliteSupport(settings, api_->apiVersion, error)) return false;
+        const auto cfg = BridgeSettings(settings, api_->apiVersion);
         const wchar_t* bridgeError = nullptr;
         if (updateSettings_(instance_, &cfg, &bridgeError) == MOONSR_NR_BRIDGE_OK) return true;
         error = bridgeError && *bridgeError ? bridgeError : L"The bridge rejected the model settings.";
@@ -182,14 +198,24 @@ std::unique_ptr<NeuralBridge> NeuralBridge::Create(GpuDevice& device, const std:
         return nullptr;
     }
     const auto getApi = reinterpret_cast<MoonSrNrBridgeGetApiFn>(GetProcAddress(out->module_, "MoonSR_NrBridge_GetApi"));
-    if (!getApi || !(out->api_ = getApi(MOONSR_NR_BRIDGE_API_VERSION)) || out->api_->size < sizeof(MoonSrNrBridgeApi) ||
-        out->api_->apiVersion != MOONSR_NR_BRIDGE_API_VERSION || !out->api_->Create || !out->api_->Destroy || !out->api_->Process) {
-        error = L"MoonSR_NrBridge.dll does not expose the required ABI version 4. Rebuild the bridge.";
+    uint32_t version = MOONSR_NR_BRIDGE_API_VERSION;
+    if (getApi) {
+        for (auto supported : {MOONSR_NR_BRIDGE_API_VERSION, MOONSR_NR_BRIDGE_SUPERLITE_VERSION,
+                               MOONSR_NR_BRIDGE_LEGACY_VERSION}) {
+            version = supported;
+            out->api_ = getApi(version);
+            if (out->api_) break;
+        }
+    }
+    if (!out->api_ || out->api_->size < sizeof(MoonSrNrBridgeApi) || out->api_->apiVersion != version ||
+        !out->api_->Create || !out->api_->Destroy || !out->api_->Process) {
+        error = L"MoonSR_NrBridge.dll does not expose a supported bridge ABI. Rebuild the bridge.";
         return nullptr;
     }
+    if (!CheckSuperliteSupport(settings, version, error)) return nullptr;
     out->updateSettings_ = reinterpret_cast<MoonSrNrBridgeUpdateSettingsFn>(
         GetProcAddress(out->module_, "MoonSR_NrBridge_UpdateSettings"));
-    auto cfg = BridgeSettings(settings);
+    auto cfg = BridgeSettings(settings, version);
     cfg.d3d11Device = device.Device();
     cfg.d3d11Context = device.Context();
     cfg.modelPath = runtime.c_str();

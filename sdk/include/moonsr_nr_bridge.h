@@ -1,10 +1,11 @@
-// MoonSR Neural Rendering bridge ABI, version 4.
+// MoonSR Neural Rendering bridge ABI, version 6.
 //
 // The bridge is a separately built, user-installed DLL. MoonSR deliberately does not carry vendor
 // SDK headers, runtimes, or an implementation of an undocumented vendor ABI. The bridge receives
 // stage input frames plus an original-capture motion guide and returns an enhanced D3D11 texture.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -13,7 +14,9 @@
 #define MOONSR_NR_BRIDGE_EXPORT
 #endif
 
-#define MOONSR_NR_BRIDGE_API_VERSION 4u
+#define MOONSR_NR_BRIDGE_API_VERSION 6u
+#define MOONSR_NR_BRIDGE_SUPERLITE_VERSION 5u
+#define MOONSR_NR_BRIDGE_LEGACY_VERSION 4u
 
 typedef enum MoonSrNrBridgeResult {
     MOONSR_NR_BRIDGE_OK = 0,
@@ -33,7 +36,12 @@ typedef struct MoonSrNrBridgeConfig {
     uint32_t passes, resolutionPercent, preset, style;
     uint32_t intensityPercent, structurePercent, tonePercent, skinPercent;
     uint32_t detailPercent, colourPercent, autoMask;
+    uint32_t superlite; // ABI 5: enable reduced inference and full-size reconstruction
+    uint32_t superliteQuality; // ABI 6: Quality 0 (75%), Balanced 1 (67%), Performance 2 (50%), Ultra Performance 3 (33%)
 } MoonSrNrBridgeConfig;
+
+#define MOONSR_NR_BRIDGE_CONFIG_V4_SIZE offsetof(MoonSrNrBridgeConfig, superlite)
+#define MOONSR_NR_BRIDGE_CONFIG_V5_MIN_SIZE offsetof(MoonSrNrBridgeConfig, superliteQuality)
 
 typedef struct MoonSrNrBridgeFrame {
     uint32_t size;
@@ -71,7 +79,7 @@ typedef struct MoonSrNrBridgeApi {
 // Export exactly this function from MoonSR_NrBridge.dll.
 typedef const MoonSrNrBridgeApi* (*MoonSrNrBridgeGetApiFn)(uint32_t requestedApiVersion);
 
-// Optional ABI 4 export, MoonSR_NrBridge_UpdateSettings. Only the settings fields are read.
+// Optional export, MoonSR_NrBridge_UpdateSettings. Only the settings fields are read.
 // Called on the same thread as Process. Resource changes may take effect at the next Process.
 typedef MoonSrNrBridgeResult (*MoonSrNrBridgeUpdateSettingsFn)(void* instance, const MoonSrNrBridgeConfig* settings,
                                                              const wchar_t** error);

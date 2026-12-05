@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <cstdlib>
 
@@ -22,7 +23,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2 && argc != 3 && argc != 4 && argc != 5 && argc != 6) {
-        fwprintf(stderr, L"Usage: moonsr_nr_engine_smoke <model id | --amd> [order index [live] | passes resolution preset]\n"); return 2;
+        fwprintf(stderr, L"Usage: moonsr_nr_engine_smoke <model id | --amd> [order index [live | superlite | no-fg | superlite-no-fg] | passes resolution preset]\n"); return 2;
     }
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"MoonSrNrEngineSmoke"; RegisterClassW(&wc);
@@ -49,7 +50,10 @@ int wmain(int argc, wchar_t** argv) {
     bool expectNeuralUpscaled = false;
     moonsr::PipelineOrder switchedOrder;
     std::wstring switchedText;
-    const bool exerciseLive = argc == 4 && std::wstring(argv[3]) == L"live";
+    const std::wstring_view mode = argc == 4 ? argv[3] : L"";
+    const bool superlite = mode == L"superlite" || mode == L"superlite-no-fg";
+    const bool noFg = mode == L"no-fg" || mode == L"superlite-no-fg";
+    const bool exerciseLive = mode == L"live" || superlite;
     if (argc == 3 || argc == 4 || argc == 6) {
         using S = moonsr::PipelineStage;
         const std::vector<std::vector<S>> orders{{S::NeuralRendering,S::FrameGeneration,S::Upscaling},
@@ -59,11 +63,12 @@ int wmain(int argc, wchar_t** argv) {
         const int index = _wtoi(argv[2]);
         if (index < 0 || index >= static_cast<int>(orders.size())) return 2;
         cfg.order.stages = orders[static_cast<size_t>(index)];
-        expectNeuralGenerated = std::find(cfg.order.stages.begin(), cfg.order.stages.end(), S::FrameGeneration) <
+        expectNeuralGenerated = !noFg && std::find(cfg.order.stages.begin(), cfg.order.stages.end(), S::FrameGeneration) <
                                 std::find(cfg.order.stages.begin(), cfg.order.stages.end(), S::NeuralRendering);
         expectNeuralUpscaled = std::find(cfg.order.stages.begin(), cfg.order.stages.end(), S::Upscaling) <
                               std::find(cfg.order.stages.begin(), cfg.order.stages.end(), S::NeuralRendering);
         for (const auto stage : cfg.order.stages) {
+            if (noFg && stage == S::FrameGeneration) continue;
             if (!expectedOrder.empty()) expectedOrder += L" > ";
             expectedOrder += moonsr::Engine::StageName(stage);
         }
@@ -80,19 +85,24 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (argc != 3 && argc != 4 && argc != 6) cfg.neuralSettings.passes = 3;
-    cfg.neuralSettings.resolutionPercent = 50;
+    cfg.neuralSettings.resolutionPercent = superlite ? 65 : 50;
+    cfg.neuralSettings.superlite = superlite;
     cfg.neuralSettings.preset = 2;
     if (argc == 5) {
         cfg.neuralSettings.passes = static_cast<uint32_t>(std::clamp(_wtoi(argv[2]), 1, 20));
         cfg.neuralSettings.resolutionPercent = static_cast<uint32_t>(std::clamp(_wtoi(argv[3]), 25, 100));
         cfg.neuralSettings.preset = static_cast<uint32_t>(std::clamp(_wtoi(argv[4]), 0, 2));
     }
-    cfg.frameGen.multiplier = 2;
+    cfg.frameGen.multiplier = noFg ? 1 : 2;
     uint64_t largestMemory = 0;
     bool foundAdapter = false;
+    wchar_t requestedAdapter[256]{};
+    const DWORD adapterLength = GetEnvironmentVariableW(L"MOONSR_NR_SMOKE_ADAPTER", requestedAdapter, ARRAYSIZE(requestedAdapter));
+    const std::wstring_view adapterFilter = adapterLength < ARRAYSIZE(requestedAdapter) ? requestedAdapter : L"";
     const auto vendor = amd ? moonsr::Vendor::Amd : moonsr::Vendor::Nvidia;
     for (const auto& adapter : moonsr::Engine::ListAdapters()) {
         if (adapter.vendor == vendor && !adapter.isSoftware &&
+            adapter.name.find(adapterFilter) != std::wstring::npos &&
             (!foundAdapter || adapter.dedicatedVideoMemory > largestMemory)) {
             foundAdapter = true;
             largestMemory = adapter.dedicatedVideoMemory; cfg.stageAdapters.SetAll(adapter.luid);
@@ -114,6 +124,9 @@ int wmain(int argc, wchar_t** argv) {
     bool orderChanged = false;
     bool neuralResumed = !exerciseLive;
     uint64_t captureAtChange = 0;
+    const auto presentedExpectedFrames = [&] {
+        return stats.framesPresented >= 3 && (noFg ? stats.generatedPresented == 0 : stats.generatedPresented > 0);
+    };
     while (GetTickCount64() - start < 15000 && engine.IsRunning()) {
         MSG msg{}; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         ++g_frame; InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd);
@@ -148,7 +161,7 @@ int wmain(int argc, wchar_t** argv) {
             captureAtChange = stats.framesCaptured;
         }
         if (pictureChanged && neuralResumed && stats.neuralRenderingActive && stats.framesCaptured >= captureAtChange + 3 &&
-            stats.framesPresented >= 3 && stats.generatedPresented >= 1 &&
+            presentedExpectedFrames() &&
             (expectedOrder.empty() || stats.pipelineOrderText == expectedOrder) &&
             (!expectNeuralGenerated || stats.neuralProcessedGeneratedFrames > 0) &&
             (expectedOrder.empty() || (expectNeuralUpscaled ? stats.neuralInputSize.width > stats.inputSize.width :
@@ -156,7 +169,7 @@ int wmain(int argc, wchar_t** argv) {
             break;
     }
     const bool ok = pictureChanged && neuralResumed && stats.neuralRenderingActive && stats.framesCaptured >= captureAtChange + 3 &&
-                    stats.framesPresented >= 3 && stats.generatedPresented >= 1 &&
+                    presentedExpectedFrames() &&
                     (expectedOrder.empty() || stats.pipelineOrderText == expectedOrder) &&
                     (!expectNeuralGenerated || stats.neuralProcessedGeneratedFrames > 0) &&
                     (expectedOrder.empty() || (expectNeuralUpscaled ? stats.neuralInputSize.width > stats.inputSize.width :

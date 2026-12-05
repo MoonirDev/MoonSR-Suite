@@ -42,10 +42,10 @@ struct Kernel {
     ComPtr<ID3D12RootSignature> signature;
     ComPtr<ID3D12PipelineState> pipeline;
     void Initialize(ID3D12Device *, const void *bytecode, size_t bytes);
-    // Uniform table: t0..t4, u0..u1; up to 24 DWORD root constants (OptiScaler layout).
+    // Uniform table: t0..t5, u0..u1; up to 24 DWORD root constants (OptiScaler layout).
     // A buffer Resource is viewed as raw; textures use their declared typed format.
     void Dispatch(ID3D12Device *, Recording &, const void *constants, uint32_t constantBytes,
-                  const std::array<Resource *, 5> &inputs, const std::array<Resource *, 2> &outputs, uint32_t groupsX,
+                  const std::array<Resource *, 6> &inputs, const std::array<Resource *, 2> &outputs, uint32_t groupsX,
                   uint32_t groupsY) const;
 };
 

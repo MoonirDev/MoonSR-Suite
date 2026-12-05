@@ -150,6 +150,7 @@ struct Engine::Impl {
     std::unique_ptr<NeuralBridge> neural;
     bool neuralChangedLive = false;
     bool neuralReset = true;
+    bool neuralScheduledGuide = false;
     uint64_t neuralSequence = 0;
     RectI neuralRect{};
     int64_t neuralQpc = 0;
@@ -270,10 +271,16 @@ struct Engine::Impl {
         return true;
     }
 
+    enum class NeuralGuide { InputCapture, PreservedCapture, ScheduledFrame };
+
     bool NeuralProcess(ID3D11Texture2D*& tex, RectI& rect, int64_t qpc, const PictureSettings& picture,
-                       std::wstring& error, bool inputIsOriginal = false) {
+                       std::wstring& error, NeuralGuide guideSource) {
         ID3D11Texture2D* guide = nullptr;
-        if (NrDevice().Info().vendor == Vendor::Nvidia && !inputIsOriginal) {
+        const bool nvidia = NrDevice().Info().vendor == Vendor::Nvidia;
+        const bool scheduledGuide = guideSource == NeuralGuide::ScheduledFrame;
+        if (nvidia && neuralScheduledGuide != scheduledGuide)
+            neuralReset = true;
+        if (nvidia && guideSource == NeuralGuide::PreservedCapture) {
             const Size size{static_cast<uint32_t>(rect.Width()), static_cast<uint32_t>(rect.Height())};
             if (neuralOriginal && neuralOriginalSize == size) {
                 guide = neuralOriginal.Get();
@@ -291,6 +298,7 @@ struct Engine::Impl {
         neuralCallMsAvg = neuralCallMsAvg <= 0.0 ? ms : neuralCallMsAvg * 0.9 + ms * 0.1;
         neuralCallMsMax = std::max(neuralCallMsMax, ms);
         neuralReset = false;
+        neuralScheduledGuide = scheduledGuide;
         tex = result; rect = resultRect;
         return true;
     }
@@ -980,6 +988,7 @@ struct Engine::Impl {
         recorder.reset(); // finishes writing queued frames
         neural.reset();
         neuralReset = true;
+        neuralScheduledGuide = false;
         neuralSequence = 0;
         neuralRect = {};
         neuralQpc = 0;
@@ -2041,7 +2050,7 @@ struct Engine::Impl {
                     ApplyFiltersBefore(aaBeforeNeural, reliefBeforeNeural, aaBeforeRelief, aaDone, reliefDone, tex, currentRect, phase);
                     const Size neuralInputSize{static_cast<uint32_t>(currentRect.Width()), static_cast<uint32_t>(currentRect.Height())};
                     std::wstring neuralError;
-                    if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError)) {
+                    if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError, NeuralGuide::ScheduledFrame)) {
                         if (!neuralChangedLive) {
                             exitError = L"Neural rendering stopped: " + neuralError; exitState = EngineState::Failed; break;
                         }
@@ -2210,16 +2219,11 @@ struct Engine::Impl {
                 if (splitView) RenderSplitRaw(frame.texture, frame.contentRect);
                 else if (splitTex) { splitTex.Reset(); splitRtv.Reset(); splitValid = false; splitSize = {}; }
                 if (neural && NrDevice().Info().vendor == Vendor::Nvidia) {
+                    // Optical flow compares the frames that reach it. WGC can skip an intermediate capture.
                     neuralReset = neuralReset || frame.contentRect != neuralRect ||
-                        (neuralSequence && frame.sequence != neuralSequence + 1) ||
-                        (neuralQpc && (frame.captureQpc <= neuralQpc || QpcToMs(frame.captureQpc - neuralQpc) > 1000.0));
+                        (neuralSequence && frame.sequence <= neuralSequence) ||
+                        (neuralQpc && (frame.captureQpc <= neuralQpc || QpcToMs(frame.captureQpc - neuralQpc) > 250.0));
                     neuralSequence = frame.sequence; neuralRect = frame.contentRect; neuralQpc = frame.captureQpc;
-                    const bool originalFeedsNeural = neuralBeforeFg && !(upscaleBeforeNeural && settings.enabled) &&
-                                                     !(relief && reliefBeforeNeural);
-                    if (!originalFeedsNeural && !SaveNeuralOriginal(frame.texture, frame.contentRect)) {
-                        capture->ReleaseFrame(); exitError = L"Could not preserve the original frame for neural optical flow.";
-                        exitState = EngineState::Failed; break;
-                    }
                 }
                 if (recorder && recorder->Active()) {
                     RecordedFrameInfo in;
@@ -2274,9 +2278,15 @@ struct Engine::Impl {
                     }
                     ApplyFiltersBefore(aaBeforeNeural, reliefBeforeNeural, aaBeforeRelief, aaDone, reliefDone, pipelineTexture, pipelineRect, 1.0f);
                     const Size neuralInputSize{static_cast<uint32_t>(pipelineRect.Width()), static_cast<uint32_t>(pipelineRect.Height())};
+                    const bool original = pipelineTexture == frame.texture && pipelineRect == frame.contentRect;
+                    if (!original && NrDevice().Info().vendor == Vendor::Nvidia &&
+                        !SaveNeuralOriginal(frame.texture, frame.contentRect)) {
+                        capture->ReleaseFrame(); exitError = L"Could not preserve the original frame for neural optical flow.";
+                        exitState = EngineState::Failed; break;
+                    }
                     std::wstring neuralError;
                     if (!NeuralProcess(pipelineTexture, pipelineRect, frame.captureQpc, pictureSettings, neuralError,
-                                       !capturePreScaled && !reliefDone)) {
+                                       original ? NeuralGuide::InputCapture : NeuralGuide::PreservedCapture)) {
                         if (!neuralChangedLive) {
                             capture->ReleaseFrame(); exitError = L"Neural rendering stopped: " + neuralError;
                             exitState = EngineState::Failed; break;

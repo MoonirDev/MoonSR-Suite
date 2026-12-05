@@ -2,50 +2,13 @@
 #include "pipeline.h"
 #include "amd_colour.h"
 #include "bridge.h"
+#include "compute_state.h"
 #include "initialize_guides.h"
 #include "scene_change.h"
 #include <algorithm>
 
 namespace neural {
 namespace {
-// Save every CS resource slot: D3D11 hazard handling can unbind aliases implicitly.
-struct StateGuard {
-    ID3D11DeviceContext *context;
-    ID3D11ComputeShader *shader = nullptr;
-    ID3D11ClassInstance *classes[256]{};
-    UINT count = 256;
-    ID3D11ShaderResourceView *srvs[128]{};
-    ID3D11UnorderedAccessView *uavs[8]{};
-    explicit StateGuard(ID3D11DeviceContext *c) : context(c) {
-        c->CSGetShader(&shader, classes, &count);
-        c->CSGetShaderResources(0, 128, srvs);
-        c->CSGetUnorderedAccessViews(0, 8, uavs);
-        ID3D11UnorderedAccessView *none[8]{};
-        c->CSSetUnorderedAccessViews(0, 8, none, nullptr);
-        ID3D11ShaderResourceView *empty[128]{};
-        c->CSSetShaderResources(0, 128, empty);
-    }
-    ~StateGuard() {
-        ID3D11UnorderedAccessView *none[8]{};
-        context->CSSetUnorderedAccessViews(0, 8, none, nullptr);
-        ID3D11ShaderResourceView *empty[128]{};
-        context->CSSetShaderResources(0, 128, empty);
-        context->CSSetShader(shader, classes, count);
-        context->CSSetShaderResources(0, 128, srvs);
-        context->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
-        if (shader)
-            shader->Release();
-        for (UINT i = 0; i < count; i++)
-            if (classes[i])
-                classes[i]->Release();
-        for (auto *p : srvs)
-            if (p)
-                p->Release();
-        for (auto *p : uavs)
-            if (p)
-                p->Release();
-    }
-};
 bool WaitFence(ID3D12Fence *fence, uint64_t value, DWORD timeout) {
     if (!fence || value == 0)
         return true;
@@ -138,8 +101,8 @@ void Pipeline::Initialize(ID3D11Device *device, unsigned w, unsigned h, Encoding
     Check(device->CreateComputeShader(g_bridge, sizeof(g_bridge), nullptr, &bridge_), "Create capture bridge");
     metrics_.width = w;
     metrics_.height = h;
-    metrics_.workingWidth = std::max(1u, w * s.scalePercent / 100);
-    metrics_.workingHeight = std::max(1u, h * s.scalePercent / 100);
+    metrics_.workingWidth = WorkingExtent(w, s.scalePercent, s.superlitePercent);
+    metrics_.workingHeight = WorkingExtent(h, s.scalePercent, s.superlitePercent);
     const unsigned ww = metrics_.workingWidth, wh = metrics_.workingHeight;
     D3D12_QUERY_HEAP_DESC q{};
     q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -156,7 +119,6 @@ void Pipeline::Initialize(ID3D11Device *device, unsigned w, unsigned h, Encoding
         if (!s.amd) {
             slot.flowInput = Share(w, h);
             slot.flowProxy = gpu_.Texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            slot.flowKeep = gpu_.Texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             slot.model = gpu_.Texture(ww, wh, DXGI_FORMAT_R16G16B16A16_FLOAT);
             if (s.passes > 1)
                 slot.modelScratch = gpu_.Texture(ww, wh, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -180,6 +142,10 @@ void Pipeline::Initialize(ID3D11Device *device, unsigned w, unsigned h, Encoding
         return;
     }
     depth_ = gpu_.Texture(ww, wh, DXGI_FORMAT_R32_FLOAT);
+    if (s.composition.superlite && s.passes >= 3 && (ww != w || wh != h) && encoding_ == Encoding::Sdr709) {
+        firstPassTone_ = gpu_.Texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        passToneCorrection_ = gpu_.Texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    }
     scene_.Initialize(gpu_.device.Get(), g_scene_change, sizeof(g_scene_change));
     guides_.Initialize(gpu_.device.Get(), g_initialize_guides, sizeof(g_initialize_guides));
     const NV_OF_PERF_LEVEL levels[] = {NV_OF_PERF_LEVEL_SLOW, NV_OF_PERF_LEVEL_MEDIUM, NV_OF_PERF_LEVEL_FAST};
@@ -253,6 +219,7 @@ void Pipeline::ReadTimings(Slot &s) {
     s.hasTimings = false;
 }
 void Pipeline::SetAppearance(const ModelSettings &settings) {
+    canBlendPrevious_ = false;
     settings_.model = settings;
     model_.SetAppearance(settings);
     auto extra = settings;
@@ -353,7 +320,7 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     ComPtr<ID3D11UnorderedAccessView> target;
     Check(device11_->CreateUnorderedAccessView(static_cast<ID3D11Texture2D *>(frame.output), nullptr, &target),
           "View current handoff");
-    StateGuard guard(ctx);
+    ComputeStateGuard guard(ctx);
     Copy(ctx, original.Get(), slot.input.uav.Get());
     slot.separateFlowGuide = guide != nullptr;
     if (guide) Copy(ctx, guide.Get(), slot.flowInput.uav.Get());
@@ -365,17 +332,17 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     prep.Begin(gpu_.fence.Get());
     const unsigned query = index * 5;
     prep.list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query);
-    composition_.Encode(gpu_, prep, slot.input.texture, slot.proxy, slot.keep, encoding_, settings);
+    composition_.Encode(gpu_, prep, slot.input.texture, slot.proxy, encoding_, settings, &slot.keep);
     slot.input.texture.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_COMMON);
     // At native resolution the downsample shader would only copy the encoded texture.
     Resource& working = slot.working.object ? slot.working : slot.proxy;
-    if (slot.working.object) composition_.Downsample(gpu_, prep, slot.proxy, working);
+    if (slot.working.object) composition_.Downsample(gpu_, prep, slot.proxy, working, settings.superlite);
     if (amd_) {
         ConvertAmdColour(prep, working, amdLinear_, false);
         amd_->RecordInput(prep, amdLinear_, settings_.model, settings_.passes);
     } else {
         if (slot.separateFlowGuide) {
-            composition_.Encode(gpu_, prep, slot.flowInput.texture, slot.flowProxy, slot.flowKeep, encoding_, settings);
+            composition_.Encode(gpu_, prep, slot.flowInput.texture, slot.flowProxy, encoding_, settings);
             slot.flowInput.texture.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_COMMON);
         }
         flow_.Prepare(gpu_, prep, slot.FlowProxy(), index);
@@ -414,6 +381,7 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
         resolve.colour *= settings_.model.intensity;
     } else {
         model_.Evaluate(finish, working, depth_, slot.motion, slot.model, reset);
+        if (firstPassTone_.object) composition_.MeasurePassTone(gpu_, finish, working, *result, firstPassTone_);
         for (size_t pass = 0; pass < extraModels_.size(); ++pass) {
             Resource *next = result == &slot.model ? &slot.modelScratch : &slot.model;
             try {
@@ -423,9 +391,20 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
             }
             result = next;
         }
+        if (firstPassTone_.object)
+            composition_.MeasurePassTone(gpu_, finish, working, *result, passToneCorrection_, &firstPassTone_);
     }
     finish.list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query + 3);
-    composition_.Resolve(gpu_, finish, working, *result, slot.keep, slot.output.texture, encoding_, resolve);
+    Resource *previousOriginal = nullptr;
+    Resource *previousModel = nullptr;
+    if (!amd_ && !reset && canBlendPrevious_) {
+        auto &previous = slots_[previous_];
+        previousOriginal = &previous.keep;
+        // Each extra pass switches textures. Use the previous raw result, before composition or picture controls.
+        previousModel = extraModels_.size() % 2 == 0 ? &previous.model : &previous.modelScratch;
+    }
+    composition_.Resolve(gpu_, finish, working, *result, slot.keep, slot.output.texture, encoding_, resolve,
+                         previousOriginal, previousModel, passToneCorrection_.object ? &passToneCorrection_ : nullptr);
     slot.output.texture.Transition(finish.list.Get(), D3D12_RESOURCE_STATE_COMMON);
     finish.list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query + 4);
     finish.list->ResolveQueryData(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query, 5, slot.timings.object.Get(), 0);
@@ -451,6 +430,7 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     lastSequence_ = frame.sequence;
     lastFrameTick_ = now;
     reset_ = false;
+    canBlendPrevious_ = true;
     ++metrics_.accepted;
     if (reset)
         ++metrics_.resets;

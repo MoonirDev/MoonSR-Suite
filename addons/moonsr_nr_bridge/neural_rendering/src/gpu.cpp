@@ -69,8 +69,8 @@ uint32_t Recording::Allocate(uint32_t count) {
 }
 void Kernel::Initialize(ID3D12Device *device, const void *code, size_t bytes) {
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
-    ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
-    ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
+    ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0, 0, 0};
+    ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 6};
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = {0, 0, 24};
@@ -99,12 +99,12 @@ void Kernel::Initialize(ID3D12Device *device, const void *code, size_t bytes) {
     Check(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pipeline)), "Create compute pipeline");
 }
 void Kernel::Dispatch(ID3D12Device *device, Recording &rec, const void *constants, uint32_t bytes,
-                      const std::array<Resource *, 5> &inputs, const std::array<Resource *, 2> &outputs, uint32_t gx,
+                      const std::array<Resource *, 6> &inputs, const std::array<Resource *, 2> &outputs, uint32_t gx,
                       uint32_t gy) const {
     if (bytes > 96 || bytes % 4)
         throw std::runtime_error("Invalid shader constants");
-    const uint32_t base = rec.Allocate(7);
-    for (uint32_t i = 0; i < 5; ++i) {
+    const uint32_t base = rec.Allocate(static_cast<uint32_t>(inputs.size() + outputs.size()));
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
         Resource *r = inputs[i];
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -132,7 +132,8 @@ void Kernel::Dispatch(ID3D12Device *device, Recording &rec, const void *constant
             d.Format = r ? r->format : DXGI_FORMAT_R16G16B16A16_FLOAT;
             d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         }
-        device->CreateUnorderedAccessView(r ? r->object.Get() : nullptr, nullptr, &d, rec.Cpu(base + 5 + i));
+        device->CreateUnorderedAccessView(r ? r->object.Get() : nullptr, nullptr, &d,
+                                          rec.Cpu(base + static_cast<uint32_t>(inputs.size()) + i));
     }
     auto *heap = rec.descriptors.Get();
     rec.list->SetDescriptorHeaps(1, &heap);

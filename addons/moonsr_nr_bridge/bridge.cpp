@@ -16,6 +16,7 @@
 namespace {
 using Microsoft::WRL::ComPtr;
 thread_local std::wstring errorText;
+constexpr unsigned kSuperlitePercents[] = {75, 67, 50, 33};
 
 MoonSrNrBridgeResult Fail(const wchar_t** error, const std::wstring& message) {
     errorText = message;
@@ -81,8 +82,8 @@ struct Bridge {
         if (intel) {
             neural::Check(device->CreateUnorderedAccessView(output.Get(), nullptr, &outputUav), "Create NR output UAV");
             intelModel = std::make_unique<neural::IntelModel>();
-            intelModel->Initialize(device.Get(), settings.modelPath, w, h, settings.scalePercent, settings.model,
-                                   settings.composition.colour);
+            intelModel->Initialize(device.Get(), settings.modelPath, w, h, settings.scalePercent,
+                                   settings.superlitePercent, settings.model, settings.composition.colour);
         } else {
             pipeline = std::make_unique<neural::Pipeline>();
             pipeline->Initialize(device.Get(), w, h, neural::Encoding::Sdr709, settings);
@@ -91,6 +92,15 @@ struct Bridge {
         width = w; height = h; format = f;
     }
 };
+bool ValidConfig(const MoonSrNrBridgeConfig& config) {
+    if (config.size < MOONSR_NR_BRIDGE_CONFIG_V4_SIZE) return false;
+    if (config.apiVersion == MOONSR_NR_BRIDGE_LEGACY_VERSION)
+        return true;
+    if (config.size < MOONSR_NR_BRIDGE_CONFIG_V5_MIN_SIZE || config.superlite > 1) return false;
+    if (config.apiVersion == MOONSR_NR_BRIDGE_SUPERLITE_VERSION) return true;
+    return config.apiVersion == MOONSR_NR_BRIDGE_API_VERSION && config.size >= sizeof(config) &&
+           config.superliteQuality < std::size(kSuperlitePercents);
+}
 bool ValidSettings(const MoonSrNrBridgeConfig& config) {
     return config.passes >= 1 && config.passes <= neural::PipelineSettings::MaxPasses &&
            config.resolutionPercent >= 25 && config.resolutionPercent <= 100 &&
@@ -100,11 +110,22 @@ bool ValidSettings(const MoonSrNrBridgeConfig& config) {
 }
 void ApplySettings(Bridge& b, const MoonSrNrBridgeConfig& config) {
     auto& s = b.settings;
-    // The Intel runtime changes scale live and has one pass and one network, so it never needs a rebuild here.
-    b.rebuild = b.rebuild || (!b.intel && (s.scalePercent != config.resolutionPercent ||
-                (!s.amd && (s.passes != config.passes || s.model.preset != config.preset))));
+    const bool superlite = config.apiVersion >= MOONSR_NR_BRIDGE_SUPERLITE_VERSION && config.superlite != 0;
+    const unsigned quality = config.apiVersion == MOONSR_NR_BRIDGE_API_VERSION ? config.superliteQuality : 0;
+    const unsigned superlitePercent = superlite ? kSuperlitePercents[quality] : 100;
+    const unsigned scale = config.resolutionPercent;
+    b.rebuild = b.rebuild || s.superlitePercent != superlitePercent;
+    if (b.intel) {
+        // With Superlite the bridge owns the reduced buffers. The runtime's own scale can change live.
+        b.rebuild = b.rebuild || (superlite && s.scalePercent != scale);
+    } else {
+        b.rebuild = b.rebuild || s.scalePercent != scale ||
+                    (!s.amd && (s.passes != config.passes || s.model.preset != config.preset));
+    }
     s.passes = config.passes;
-    s.scalePercent = config.resolutionPercent;
+    s.scalePercent = scale;
+    s.superlitePercent = superlitePercent;
+    s.composition.superlite = superlite;
     s.model.preset = config.preset;
     s.model.style = config.style;
     s.model.intensity = config.intensityPercent / 100.0f;
@@ -118,13 +139,13 @@ void ApplySettings(Bridge& b, const MoonSrNrBridgeConfig& config) {
         b.pipeline->SetAppearance(s.model);
         b.pipeline->SetPasses(s.passes);
     }
-    if (b.intelModel) {
-        b.intelModel->SetScale(s.scalePercent);
+    if (b.intelModel && !b.rebuild) {
+        if (!superlite) b.intelModel->SetScale(s.scalePercent);
         b.intelModel->SetAppearance(s.model, s.composition.colour);
     }
 }
 MoonSrNrBridgeResult Create(const MoonSrNrBridgeConfig* config, void** instance, const wchar_t** error) {
-    if (!config || config->size < sizeof(*config) || config->apiVersion != MOONSR_NR_BRIDGE_API_VERSION ||
+    if (!config || !ValidConfig(*config) ||
         !config->d3d11Device || !config->d3d11Context || !config->modelPath || !instance)
         return Fail(error, L"Invalid neural bridge configuration.");
     *instance = nullptr;
@@ -214,8 +235,10 @@ MoonSrNrBridgeResult Process(void* instance, const MoonSrNrBridgeFrame* frame, M
         if (trace && !b.intel && frame->sequence % 20 == 0) {
             const auto m = b.pipeline->Metrics();
             fprintf(stderr, "NR trace %llu: queue priority %d (capture %d), slot wait %.2f ms, GPU prepare %.2f flow %.2f "
-                            "model %.2f compose %.2f ms\n", static_cast<unsigned long long>(frame->sequence),
-                    m.nrQueuePriority, m.captureGpuPriority, m.slotWaitMs, m.prepareMs, m.flowMs, m.modelMs, m.compositionMs);
+                            "model %.2f compose %.2f ms, working %ux%u, history resets %llu, cuts %llu\n",
+                    static_cast<unsigned long long>(frame->sequence), m.nrQueuePriority, m.captureGpuPriority, m.slotWaitMs,
+                    m.prepareMs, m.flowMs, m.modelMs, m.compositionMs, m.workingWidth, m.workingHeight,
+                    static_cast<unsigned long long>(m.resets), static_cast<unsigned long long>(m.cuts));
         }
         D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
         b.context->RSSetViewports(1, &vp);
@@ -242,14 +265,17 @@ MoonSrNrBridgeResult Process(void* instance, const MoonSrNrBridgeFrame* frame, M
     } catch (const std::exception& e) { return Fail(error, Widen(e.what())); }
 }
 const MoonSrNrBridgeApi api{sizeof(api), MOONSR_NR_BRIDGE_API_VERSION, Create, Destroy, Process};
+const MoonSrNrBridgeApi superliteApi{sizeof(superliteApi), MOONSR_NR_BRIDGE_SUPERLITE_VERSION, Create, Destroy, Process};
+const MoonSrNrBridgeApi legacyApi{sizeof(legacyApi), MOONSR_NR_BRIDGE_LEGACY_VERSION, Create, Destroy, Process};
 }
 extern "C" MOONSR_NR_BRIDGE_EXPORT const MoonSrNrBridgeApi* MoonSR_NrBridge_GetApi(uint32_t version) {
+    if (version == MOONSR_NR_BRIDGE_LEGACY_VERSION) return &legacyApi;
+    if (version == MOONSR_NR_BRIDGE_SUPERLITE_VERSION) return &superliteApi;
     return version == MOONSR_NR_BRIDGE_API_VERSION ? &api : nullptr;
 }
 extern "C" MOONSR_NR_BRIDGE_EXPORT MoonSrNrBridgeResult MoonSR_NrBridge_UpdateSettings(
     void* instance, const MoonSrNrBridgeConfig* settings, const wchar_t** error) {
-    if (!instance || !settings || settings->size < sizeof(*settings) ||
-        settings->apiVersion != MOONSR_NR_BRIDGE_API_VERSION || !ValidSettings(*settings))
+    if (!instance || !settings || !ValidConfig(*settings) || !ValidSettings(*settings))
         return Fail(error, L"Invalid live neural rendering settings.");
     ApplySettings(*static_cast<Bridge*>(instance), *settings);
     return MOONSR_NR_BRIDGE_OK;

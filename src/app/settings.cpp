@@ -161,6 +161,8 @@ AppSettings LoadSettings() {
     nr.detailPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Detail", 100), 0, 400);
     nr.colourPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Colour", 100), 0, 400);
     nr.autoMask = ReadSignedInt(path, L"Neural", L"AutoSkin", 1) != 0;
+    nr.superlite = ReadInt(path, L"Neural", L"Superlite", 0) != 0;
+    nr.superliteQuality = std::clamp(ReadSignedInt(path, L"Neural", L"SuperliteQuality", 0), 0, 3);
     auto& pic = s.pictureSettings;
     pic.enabled = ReadSignedInt(path, L"Picture", L"Enabled", 0) != 0;
     pic.exposure = std::clamp(ReadSignedInt(path, L"Picture", L"Exposure", 0), -400, 400);
@@ -270,6 +272,8 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"Neural", L"Detail", nr.detailPercent);
     ok &= WriteInt(path, L"Neural", L"Colour", nr.colourPercent);
     ok &= WriteInt(path, L"Neural", L"AutoSkin", nr.autoMask ? 1 : 0);
+    ok &= WriteInt(path, L"Neural", L"Superlite", nr.superlite ? 1 : 0);
+    ok &= WriteInt(path, L"Neural", L"SuperliteQuality", nr.superliteQuality);
     const auto& pic = s.pictureSettings;
     ok &= WriteInt(path, L"Picture", L"Enabled", pic.enabled ? 1 : 0);
     ok &= WriteInt(path, L"Picture", L"Exposure", pic.exposure);

@@ -18,7 +18,7 @@ struct PipelineSettings {
     CompositionSettings composition;
     PictureSettings picture;
     unsigned passes = 1;
-    unsigned scalePercent = 100, flowGrid = 4, flowQuality = 2;
+    unsigned scalePercent = 100, superlitePercent = 100, flowGrid = 4, flowQuality = 2;
     bool amd = false;
     std::wstring modelPath, forwarderPath, cachePath;
 };
@@ -57,7 +57,7 @@ class Pipeline {
     struct Slot {
         Shared input, output, flowInput;
         Resource proxy, keep, working, model, motion, summary, readback, timings;
-        Resource flowProxy, flowKeep;
+        Resource flowProxy;
         Resource modelScratch; // Allocated only for multipass; working stays the resolve anchor.
         Recording prepare, finish;
         uint64_t consumed = 0;
@@ -74,7 +74,7 @@ class Pipeline {
     ComPtr<ID3D12QueryHeap> queries_;
     uint64_t frequency_ = 0, transferValue_ = 0, lastConsumed_ = 0;
     std::array<Slot, 3> slots_;
-    Resource depth_;
+    Resource depth_, firstPassTone_, passToneCorrection_;
     Resource amdLinear_, amdDisplay_;
     Kernel scene_, guides_;
     Kernel amdColour_;
@@ -89,7 +89,7 @@ class Pipeline {
     Encoding encoding_ = Encoding::Sdr709;
     int previous_ = -1;
     unsigned cursor_ = 0;
-    bool reset_ = true, initialized_ = false;
+    bool reset_ = true, initialized_ = false, canBlendPrevious_ = false;
     uint64_t lastSequence_ = 0, lastFrameTick_ = 0;
     Shared Share(unsigned, unsigned);
     void SharedFence(ComPtr<ID3D11Fence> &, ComPtr<ID3D12Fence> &);

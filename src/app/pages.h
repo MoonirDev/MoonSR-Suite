@@ -61,11 +61,11 @@ struct AppUi {
     ui::Button *modelVerify[kModelRows] = {}, *modelRemove[kModelRows] = {};
     ui::Row* modelEmptyRow = nullptr;
     ui::ComboBox* activeModel = nullptr;
-    ui::ComboBox *nrPreset = nullptr, *nrStyle = nullptr;
+    ui::ComboBox *nrPreset = nullptr, *nrStyle = nullptr, *nrSuperliteQuality = nullptr;
     ui::Slider* nrPasses = nullptr;
     ui::Slider *nrResolution = nullptr, *nrIntensity = nullptr, *nrStructure = nullptr, *nrTone = nullptr,
                *nrSkin = nullptr, *nrDetail = nullptr, *nrColour = nullptr;
-    ui::ToggleSwitch* nrAutoSkin = nullptr;
+    ui::ToggleSwitch *nrAutoSkin = nullptr, *nrSuperlite = nullptr;
     ui::Button* nrReset = nullptr;
     static constexpr int kPictureControls = 10;
     ui::ToggleSwitch* pictureEnabled = nullptr;

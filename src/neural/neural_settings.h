@@ -21,6 +21,8 @@ struct NeuralSettings {
     uint32_t detailPercent = 100;
     uint32_t colourPercent = 100;
     bool autoMask = true;
+    bool superlite = false;
+    uint32_t superliteQuality = 0; // Quality, Balanced, Performance, Ultra Performance
     bool operator==(const NeuralSettings&) const = default;
 };
 }

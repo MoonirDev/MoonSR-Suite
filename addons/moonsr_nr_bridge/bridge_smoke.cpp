@@ -223,20 +223,54 @@ int wmain(int argc, wchar_t** argv) {
         if (api->Create(&cfg, &instance, &error) != MOONSR_NR_BRIDGE_OK) {
             fwprintf(stderr, L"Create: %ls\n", error ? error : L"unknown"); throw std::runtime_error("Create failed");
         }
-        for (unsigned frameIndex = 0; frameIndex < 4; ++frameIndex) {
+        const unsigned frames = scenario == 0 && usingFixture ? 11 : scenario == 0 && amd ? 9 : 4;
+        unsigned expectedCalls = 0;
+        for (unsigned frameIndex = 0; frameIndex < frames; ++frameIndex) {
             if (usingFixture && scenario == 0 && frameIndex == 1) {
                 cfg.tonePercent = 65;
                 check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "Update live appearance");
                 auto invalid = cfg;
                 invalid.resolutionPercent = 0;
                 check(updateSettings(instance, &invalid, &error) != MOONSR_NR_BRIDGE_OK, "Reject invalid live settings");
+                invalid = cfg;
+                invalid.superliteQuality = 4;
+                check(updateSettings(instance, &invalid, &error) != MOONSR_NR_BRIDGE_OK, "Reject an unknown Superlite preset");
             }
             if ((usingFixture || amd) && scenario == 0 && frameIndex == 2) {
-                cfg.resolutionPercent = 50;
-                cfg.passes = 2;
-                check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "Update live model resources");
+                cfg.superlite = 1;
+                check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "Enable Superlite live at 100%");
             }
-            const unsigned width = frameIndex == 3 ? 352 : 320, height = 240;
+            if ((usingFixture || amd) && scenario == 0 && frameIndex == 3) {
+                cfg.resolutionPercent = 75;
+                cfg.passes = 2;
+                check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "Change Superlite resolution and passes");
+            }
+            if ((usingFixture || amd) && scenario == 0 && frameIndex >= 4 && frameIndex <= 6) {
+                cfg.superliteQuality = frameIndex - 3;
+                check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "Change Superlite preset live");
+            }
+            if ((usingFixture || amd) && scenario == 0 && frameIndex == 7) {
+                cfg.superlite = 0;
+                check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "Disable Superlite live at 75%");
+            }
+            if ((usingFixture || amd) && scenario == 0 && frameIndex == 8) {
+                auto old = cfg;
+                old.size = MOONSR_NR_BRIDGE_CONFIG_V5_MIN_SIZE;
+                old.apiVersion = MOONSR_NR_BRIDGE_SUPERLITE_VERSION;
+                old.superlite = 1;
+                check(getApi(old.apiVersion) && updateSettings(instance, &old, &error) == MOONSR_NR_BRIDGE_OK,
+                      "ABI 5 keeps the Quality multiplier");
+                cfg.superlite = 1;
+                cfg.superliteQuality = 0;
+            }
+            if (usingFixture && scenario == 0 && frameIndex >= 9) {
+                cfg.passes = frameIndex - 6;
+                check(updateSettings(instance, &cfg, &error) == MOONSR_NR_BRIDGE_OK,
+                      "Enable the three- and four-pass Superlite tone path");
+            }
+            constexpr double multipliers[] = {0.75, 0.67, 0.50, 0.33};
+            const double workingPercent = cfg.resolutionPercent * (cfg.superlite ? multipliers[cfg.superliteQuality] : 1.0);
+            const unsigned width = frameIndex >= 3 ? 352 : 320, height = 240;
             std::vector<unsigned char> pixels(width * height * 4);
             for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
                 size_t i = (size_t(y) * width + x) * 4;
@@ -266,15 +300,14 @@ int wmain(int argc, wchar_t** argv) {
             }
             if (usingFixture) {
                 const unsigned activePasses = cfg.passes;
-                const unsigned expectedCalls = scenario == 0 && frameIndex >= 2 ?
-                    2 + (frameIndex - 1) * activePasses : (frameIndex + 1) * activePasses;
+                expectedCalls += activePasses;
                 check(live() == activePasses, "Incorrect active pass count");
                 check(evaluates() == expectedCalls, "Incorrect evaluation count");
                 const auto* calls = trace() + expectedCalls - activePasses;
                 check(std::abs(calls[0].localTone - cfg.tonePercent / 100.0f) < 0.0001f,
                       "Model tone setting was not applied");
-                check(calls[0].colour->GetDesc().Width == width * cfg.resolutionPercent / 100 &&
-                      calls[0].colour->GetDesc().Height == height * cfg.resolutionPercent / 100, "Wrong working resolution");
+                check(calls[0].colour->GetDesc().Width == static_cast<unsigned>(width * workingPercent / 100) &&
+                      calls[0].colour->GetDesc().Height == static_cast<unsigned>(height * workingPercent / 100), "Wrong working resolution");
                 for (unsigned pass = 1; pass < activePasses; ++pass)
                     check(calls[pass].colour == calls[pass - 1].output && calls[pass].feature != calls[pass - 1].feature &&
                           calls[pass].localTone == 0, "Incorrect multipass chain");
@@ -282,6 +315,7 @@ int wmain(int argc, wchar_t** argv) {
             check(out.texture && out.right == static_cast<int>(width) && out.bottom == static_cast<int>(height), "Output dimensions");
             auto* texture = static_cast<ID3D11Texture2D*>(out.texture);
             D3D11_TEXTURE2D_DESC stagingDesc{}; texture->GetDesc(&stagingDesc);
+            check(stagingDesc.Width == width && stagingDesc.Height == height, "Output texture dimensions");
             check(stagingDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "Output format");
             stagingDesc.Usage = D3D11_USAGE_STAGING; stagingDesc.BindFlags = 0; stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             ComPtr<ID3D11Texture2D> staging; hrcheck(device->CreateTexture2D(&stagingDesc, nullptr, &staging), "Create readback");
@@ -298,7 +332,7 @@ int wmain(int argc, wchar_t** argv) {
                 maxDiff = std::max(maxDiff, std::abs(int(value) - int(pixels[size_t(y) * width * 4 + x])));
             }
             context->Unmap(staging.Get(), 0);
-            printf("%u passes %u%% frame %u: max channel difference %d\n", cfg.passes, cfg.resolutionPercent, frameIndex, maxDiff);
+            printf("%u passes %g%% frame %u: max channel difference %d\n", cfg.passes, workingPercent, frameIndex, maxDiff);
             fflush(stdout);
             if (amd && scenario == 0 && maxDiff > 1) ++amdAltered;
             if ((usingFixture || amdFixture) && !(scenario == 3 && frameIndex == 2)) check(maxDiff <= 3, "Unexpected bridge pixels");
@@ -317,6 +351,8 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         api->Destroy(instance); instance = nullptr;
+        cfg.superlite = 0;
+        cfg.superliteQuality = 0;
         if (usingFixture) check(live() == 0, "Features remained live after bridge destruction");
         }
         if (amd && !amdFixture) check(amdAltered >= 2, "AMDNR did not enhance the test frames");

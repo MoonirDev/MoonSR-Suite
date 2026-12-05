@@ -1,3 +1,4 @@
+#include "../../shaders/superlite.hlsli"
 
 #ifdef VK_MODE
 [[vk::binding(0, 0)]]
@@ -6,7 +7,7 @@ cbuffer Params : register(b0, space0)
 cbuffer Params : register(b0)
 #endif
 {
-    uint  gMode;
+    uint  gMode;          // MoonSR mode 5 resolves with the previous frame's source and raw model output
     float gWhitePoint;
     uint  gWidth;
     uint  gHeight;
@@ -23,12 +24,13 @@ cbuffer Params : register(b0)
     float gCompareSplit; // where the wipe cuts, 0..1
     float gCompareZoom;  // side by side: 1 fits the frame, 2 fills the half
     uint  gCompareSwap;  // put the edited frame on the other side
-    uint  gTransfer;     // 0 classic, 1 matched residual -- how a below-size model comes back
+    uint  gTransfer;     // 0 classic, 1 matched residual, 2 NR Superlite
     float gDebugScale;   // what the debug views are scaled by, held still while the meter moves
     uint  gReversibleMode; // 0 knee, 1 Neutwo+composed, 2 Neutwo+replace, 3 hybrid+composed, 4 hybrid+replace
     uint  gApplyModel;     // 0 output the clean frame (pass still runs), 1 apply the model's edit
     uint  gUseGameExposure;// D3D12 source-1 only: 1 = read the game's live exposure in-shader (t4)
     float gExposurePreMul; // preExposure * trim, so the live white point is gExposurePreMul / exposure
+    uint  gSkipKeep;       // MoonSR: the separate optical-flow guide only needs gTarget
 };
 
 // Bringing an impossible colour back into a possible one.
@@ -221,13 +223,14 @@ Texture2D<float4>   gOriginal : register(t2);  // resolve: the untouched frame.
 #ifdef VK_MODE
 [[vk::binding(4, 0)]]
 #endif
-Texture2D<float4>   gMotion   : register(t3);  // resolve, accumulating: the game's motion vectors.
+Texture2D<float4>   gMotionOrPreviousOriginal : register(t3);
 
 // The game's 1x1 exposure texture, bound at t4 (DispatchPass's "prev edit" SRV slot). D3D12 only:
 // Vulkan has no eighth descriptor for it and keeps computing the white point on the CPU, so the whole
 // live path is compiled out under VK_MODE and gUseGameExposure is never set on that backend.
 #ifndef VK_MODE
-Texture2D<float4>   gExposure : register(t4);
+Texture2D<float4>   gExposureOrPreviousModel : register(t4);
+Texture2D<float4>   gPassTone : register(t5); // MoonSR: first-pass measurement or the resolved brightness correction
 #endif
 #ifdef VK_MODE
 [[vk::binding(5, 0)]]
@@ -236,11 +239,46 @@ RWTexture2D<float4> gTarget   : register(u0);  // encode: the proxy. resolve: th
 #ifdef VK_MODE
 [[vk::binding(6, 0)]]
 #endif
-RWTexture2D<float4> gKeep     : register(u1);  // encode: the untouched copy. unused by the resolve.
+RWTexture2D<float4> gKeep     : register(u1);  // encode: the untouched copy for the resolve.
 #ifdef VK_MODE
 [[vk::binding(7, 0)]]
 #endif
 SamplerState        gLinear   : register(s0);  // so the edit can be read at a different size
+
+#ifndef VK_MODE
+float MaxChannelChange(float3 betweenFrames)
+{
+    const float3 delta = abs(betweenFrames);
+    return max(delta.r, max(delta.g, delta.b));
+}
+
+float3 StableModelEdit(int2 p, float2 uv, float3 original, float3 currentModel, out float sourceChange)
+{
+    // Reuse only one raw result. Compare a small patch in the original capture so a moving edge or
+    // a large lighting change gets the current edit immediately. The previous result never accumulates.
+    sourceChange = MaxChannelChange(original - gMotionOrPreviousOriginal.Load(int3(p, 0)).rgb);
+    if (sourceChange >= 3.0 / 255.0)
+        return 0.0;
+
+    static const int2 offsets[4] = {int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)};
+    const int2 limit = int2(gWidth, gHeight) - 1;
+    [unroll] for (uint tap = 0; tap < 4; ++tap)
+    {
+        const int3 at = int3(clamp(p + offsets[tap], 0, limit), 0);
+        sourceChange = max(sourceChange, MaxChannelChange(gOriginal.Load(at).rgb - gMotionOrPreviousOriginal.Load(at).rgb));
+    }
+    if (sourceChange >= 3.0 / 255.0)
+        return 0.0;
+
+    const float3 modelChange = gExposureOrPreviousModel.SampleLevel(gLinear, uv, 0).rgb - currentModel;
+    if (!all(isfinite(modelChange)))
+        return 0.0;
+
+    const float weight = 0.5 * (1.0 - smoothstep(1.0, 3.0, sourceChange * 255.0)) *
+                         (1.0 - smoothstep(8.0, 20.0, MaxChannelChange(modelChange) * 255.0));
+    return weight * modelChange;
+}
+#endif
 
 // The picture white point. Sources 0 (paper white) and 2 (scan) resolve it on the CPU and pass it in
 // gWhitePoint; source 1 (the game's own exposure) also passes a CPU value in gWhitePoint as a fallback,
@@ -253,7 +291,7 @@ float WhitePoint()
 #ifndef VK_MODE
     if (gUseGameExposure != 0)
     {
-        float e = gExposure.Load(int3(0, 0, 0)).r;
+        float e = gExposureOrPreviousModel.Load(int3(0, 0, 0)).r;
         if (e > 1e-6 && e < 1e6)
             return clamp(gExposurePreMul / e, 0.01, 4096.0);
         // A missing or absurd sample falls through to the CPU value the meter path still maintains.
@@ -469,9 +507,70 @@ float3 CubeScaleResidual(float3 P, float3 T)
     return P + saturate(alpha) * d;
 }
 
+#ifndef VK_MODE
+groupshared float2 gToneSums[64];
+
+float PassToneWeight(float luma)
+{
+    return smoothstep(0.02, 0.09, luma) * (1.0 - smoothstep(0.88, 0.99, luma));
+}
+
+void MeasurePassTone(uint threadIndex, bool compareWithFirst)
+{
+    const uint2 grid = uint2(64, 32);
+    float2 sum = 0.0;
+    for (uint i = threadIndex; i < grid.x * grid.y; i += 64)
+    {
+        const float2 uv = (float2(i % grid.x, i / grid.x) + 0.5) / grid;
+        const float sourceLuma = dot(gSource.SampleLevel(gLinear, uv, 0).rgb, kLuma);
+        const float modelLuma = dot(gModel.SampleLevel(gLinear, uv, 0).rgb, kLuma);
+        [flatten] if (isfinite(modelLuma) && modelLuma > 1e-5)
+        {
+            const float weight = PassToneWeight(sourceLuma);
+            sum += float2((modelLuma - sourceLuma) * weight, weight);
+        }
+    }
+    gToneSums[threadIndex] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint stride = 32; stride > 0; stride >>= 1)
+    {
+        if (threadIndex < stride) gToneSums[threadIndex] += gToneSums[threadIndex + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (threadIndex == 0)
+    {
+        const float2 last = gToneSums[0];
+        if (compareWithFirst)
+        {
+            const float2 first = gPassTone.Load(int3(0, 0, 0)).xy;
+            float correction = 0.0;
+            if (min(first.y, last.y) >= 1.0)
+            {
+                const float drift = first.x / first.y - last.x / last.y;
+                // Trust the first pass more when the later passes introduce a clear overall shift.
+                const float strength = lerp(0.65, 0.88, smoothstep(1.5, 4.0, abs(drift) * 255.0));
+                correction = clamp(strength * drift, -6.0 / 255.0, 6.0 / 255.0);
+            }
+            gTarget[uint2(0, 0)] = float4(correction, 0.0, 0.0, 0.0);
+        }
+        else
+        {
+            gTarget[uint2(0, 0)] = float4(last, 0.0, 0.0);
+        }
+    }
+}
+#endif
+
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID)
 {
+#ifndef VK_MODE
+    if (gMode == 6 || gMode == 7)
+    {
+        MeasurePassTone(id.y * 8 + id.x, gMode == 7);
+        return;
+    }
+#endif
     if (id.x >= gWidth || id.y >= gHeight)
         return;
 
@@ -551,7 +650,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         // The motion slot is free here: the meter has no use for motion vectors.
         if (id.x == 0 && id.y == 0)
         {
-            gTarget[id.xy] = float4(gMotion.Load(int3(0, 0, 0)).r, 0.0, 0.0, 1.0);
+            gTarget[id.xy] = float4(gMotionOrPreviousOriginal.Load(int3(0, 0, 0)).r, 0.0, 0.0, 1.0);
             return;
         }
 
@@ -613,7 +712,11 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         const float x1 = ((float) (id.x + 1) * (float) srcW) / (float) gWidth;
         const float y0 = ((float) id.y * (float) srcH) / (float) gHeight;
         const float y1 = ((float) (id.y + 1) * (float) srcH) / (float) gHeight;
-        const float area = (x1 - x0) * (y1 - y0);
+        const bool superlite = gTransfer == 2;
+        const float2 footprint = float2(x1 - x0, y1 - y0);
+        const float2 margin = 0.14 * footprint;
+        const float2 weightedExtent = superlite ? footprint + (footprint - 2.0 * margin) : footprint;
+        const float area = weightedExtent.x * weightedExtent.y;
 
         const int i0 = (int) floor(x0);
         const int i1 = (int) ceil(x1) - 1;
@@ -627,21 +730,25 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             const int jj = clamp(j, 0, (int) srcH - 1);
             const float aY = max(y0, (float) j);
             const float bY = min(y1, (float) j + 1.0);
-            const float wy = max(bY - aY, 0.0);
+            const float wy = superlite ? SuperliteCoverage(aY, bY, y0 + margin.y, y1 - margin.y) : max(bY - aY, 0.0);
 
             for (int i = i0; i <= i1; ++i)
             {
                 const int ii = clamp(i, 0, (int) srcW - 1);
                 const float aX = max(x0, (float) i);
                 const float bX = min(x1, (float) i + 1.0);
-                acc += gSource.Load(int3(ii, jj, 0)).rgb * (max(bX - aX, 0.0) * wy);
+                const float wx = superlite ? SuperliteCoverage(aX, bX, x0 + margin.x, x1 - margin.x) : max(bX - aX, 0.0);
+                const float3 sample = gSource.Load(int3(ii, jj, 0)).rgb;
+                acc += (superlite ? sample * sample : sample) * (wx * wy);
             }
         }
 
         const int acx = clamp((int) floor(((float) id.x + 0.5) * (float) srcW / (float) gWidth), 0, (int) srcW - 1);
         const int acy = clamp((int) floor(((float) id.y + 0.5) * (float) srcH / (float) gHeight), 0, (int) srcH - 1);
 
-        gTarget[id.xy] = float4(acc / area, gSource.Load(int3(acx, acy, 0)).a);
+        // Average in an approximately linear light space so small bright details retain their energy.
+        const float3 mean = acc / area;
+        gTarget[id.xy] = float4(superlite ? sqrt(max(0.0, mean)) : mean, gSource.Load(int3(acx, acy, 0)).a);
         return;
     }
 
@@ -651,7 +758,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         float3 frame = max(source.rgb, float3(0.0, 0.0, 0.0));
 
         // Kept so the resolve has the frame as it was, rather than having to reconstruct it.
-        gKeep[id.xy] = float4(frame, source.a);
+        if (gSkipKeep == 0)
+            gKeep[id.xy] = float4(frame, source.a);
 
         // Some games hand DLSS a frame that has already been through their tonemapper. The game says
         // which in its own DLSS creation flags, and converting one that needs no conversion is pure
@@ -831,7 +939,18 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     gSource.GetDimensions(proxyW, proxyH);
     const bool modelRanSmall = proxyW != gWidth || proxyH != gHeight;
 
-    if (gTransfer == 1 && modelRanSmall)
+    float3 stabilityEdit = 0.0;
+    float sourceChange = 0.0;
+#ifndef VK_MODE
+    if (gMode == 5 || gMode == 9)
+    {
+        stabilityEdit = StableModelEdit(int2(id.xy), cmpUv, originalSample.rgb, modelSample.rgb, sourceChange);
+        if (gTransfer == 0 || !modelRanSmall)
+            model += stabilityEdit;
+    }
+#endif
+
+    if (gTransfer != 0 && modelRanSmall)
     {
         // Saturated, because that is what the encode does and this has to reproduce it exactly.
         //
@@ -861,9 +980,21 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         proxy = fullProxy;
         proxyLuma = dot(proxy, kLuma);
 
+        // The MoonSR bridge feeds the model an SDR proxy. Keep the upstream resolve for other encodings.
+        if (gTransfer == 2 && gPassthrough != 0)
+        {
+            const float sourceActivity = smoothstep(1.0, 3.0, sourceChange * 255.0);
+            edit = SuperliteEdit(gSource, gModel, cmpUv, uint2(proxyW, proxyH), uint2(gWidth, gHeight),
+                                 fullProxy, false, sourceActivity);
+#ifndef VK_MODE
+            if (gMode == 8 || gMode == 9)
+                edit += gPassTone.Load(int3(0, 0, 0)).x * PassToneWeight(proxyLuma);
+#endif
+        }
+
         // At the same rate there is no residual to carry: the model's own picture is already at the
         // frame's resolution, and P + (m - p) collapses to m exactly.
-        model = CubeScaleResidual(fullProxy, fullProxy + edit);
+        model = CubeScaleResidual(fullProxy, fullProxy + edit + stabilityEdit);
     }
 
     // The composition. The model's answer is not treated as a difference to add onto the frame -- it

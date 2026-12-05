@@ -9,6 +9,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +27,10 @@ void Expect(bool ok, const char* what) {
 }
 void Hr(HRESULT hr, const char* what) { if (FAILED(hr)) throw std::runtime_error(what); }
 uint32_t Pixel(unsigned x, unsigned y, unsigned frame) {
+    if (frame == 6) {
+        // Each 2x2 box has the same mean, with distinct detail in each original colour channel.
+        return 0xff000000u | (100 + (x & 1) * 10) << 16 | (40 + (y & 1) * 14) << 8 | (65 + ((x ^ y) & 1) * 6);
+    }
     return 0xff000000u | ((x * 7 + frame * 13) & 255) << 16 | ((y * 5) & 255) << 8 | ((x ^ y) & 255);
 }
 } // namespace
@@ -119,7 +124,7 @@ int wmain(int argc, wchar_t** argv) {
             for (unsigned y = 0; y < h; ++y)
                 std::memcpy(out.data() + size_t(y) * w, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, w * 4);
             context->Unmap(staging.Get(), 0);
-            return o.right - o.left == int(w) && o.bottom - o.top == int(h);
+            return od.Width == w && od.Height == h && o.right - o.left == int(w) && o.bottom - o.top == int(h);
         };
         auto inverseMatches = [&](const std::vector<uint32_t>& out, int left, int top, unsigned w, unsigned h,
                                   unsigned frame) {
@@ -164,6 +169,57 @@ int wmain(int argc, wchar_t** argv) {
 
         ok = run(640, 360, 0, 0, 640, 360, 5, false, false, out);
         Expect(ok && inverseMatches(out, 0, 0, 640, 360, 5) == 0, "resize to 640x360 (uncropped) bit-exact");
+
+        cfg.superlite = 1;
+        cfg.resolutionPercent = 100;
+        Expect(update(bridge, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "enable NR Superlite live");
+        ok = run(640, 360, 0, 0, 640, 360, 6, false, false, out);
+        r = report();
+        Expect(ok && r.find("scale 1.00") != std::string::npos && r.find("extent 480x270") != std::string::npos &&
+               r.find("frames 1 ") != std::string::npos, "Superlite at 100% rebuilds with a 75% input and full-size output");
+        cfg.resolutionPercent = 67; // Rounds to an exact 2:1 pixel ratio for this input size.
+        Expect(update(bridge, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "select a reduced Superlite working resolution");
+        ok = run(336, 216, 8, 4, 320, 200, 6, true, false, out);
+        r = report();
+        Expect(ok && r.find("scale 1.00") != std::string::npos && r.find("extent 160x100") != std::string::npos,
+               "Superlite gives the Intel runtime a half-size image at native scale");
+        if (ok) {
+            // The symmetric 2x2 footprints all have the same weighted mean in light space.
+            for (unsigned c = 0; c < 24; c += 8) {
+                const auto channel = [c](uint32_t pixel) { return int((pixel >> c) & 255); };
+                const int a = channel(Pixel(8, 4, 6)), b = channel(Pixel(9, 4, 6));
+                const int d = channel(Pixel(8, 5, 6)), e = channel(Pixel(9, 5, 6));
+                const int reduced = static_cast<int>(std::lround(std::sqrt((a * a + b * b + d * d + e * e) / 4.0)));
+                const int expected = std::clamp(a + 255 - 2 * reduced, 0, 255);
+                const int actual = channel(out.front());
+                // Rounding a half-integer in the low-resolution RGBA8 texture changes the signed edit by two levels.
+                if (std::abs(actual - expected) > 2) std::printf("  channel %u: expected %d, read %d\n", c / 8, expected, actual);
+                Expect(std::abs(actual - expected) <= 2, "apply the scaled Intel edit to the full-size channel");
+            }
+        }
+        cfg.resolutionPercent = 75;
+        Expect(update(bridge, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "select a live 75% Superlite working resolution");
+        ok = run(321, 201, 0, 0, 321, 201, 7, true, true, out);
+        Expect(ok && std::string(report()).find("extent 180x113") != std::string::npos,
+               "Superlite multiplies 75% to 56.25% with odd dimensions and picture adjustments");
+        cfg.resolutionPercent = 25;
+        Expect(update(bridge, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "select a live 25% Superlite working resolution");
+        ok = run(321, 201, 0, 0, 321, 201, 8, false, false, out);
+        Expect(ok && std::string(report()).find("extent 60x37") != std::string::npos,
+               "Superlite multiplies 25% to 18.75%, below the runtime's internal scale floor");
+        constexpr const char* extents[] = {"extent 53x33", "extent 40x25", "extent 26x16"};
+        for (unsigned i = 0; i < 3; ++i) {
+            cfg.superliteQuality = i + 1;
+            Expect(update(bridge, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "switch Superlite preset at 25%");
+            ok = run(321, 201, 0, 0, 321, 201, 9 + i, false, false, out);
+            Expect(ok && std::string(report()).find(extents[i]) != std::string::npos,
+                   "Superlite applies the selected multiplier and keeps full-size output");
+        }
+        cfg.superlite = 0;
+        Expect(update(bridge, &cfg, &error) == MOONSR_NR_BRIDGE_OK, "disable NR Superlite live");
+        ok = run(321, 201, 0, 0, 321, 201, 12, false, false, out);
+        Expect(ok && inverseMatches(out, 0, 0, 321, 201, 12) == 0 &&
+               std::string(report()).find("extent 321x201") != std::string::npos, "disabling restores the full-size path");
 
         api->Destroy(bridge);
         Expect(hadFilter || GetEnvironmentVariableW(L"VK_LOADER_DRIVERS_SELECT", nullptr, 0) == 0,

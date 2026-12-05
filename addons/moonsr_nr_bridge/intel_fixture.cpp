@@ -14,7 +14,7 @@ namespace {
 struct State {
     float scale = 1, intensity = 0, tone = 0, structure = 0, skin = 0, colour = 0;
     int autoMask = 0, style = 0;
-    unsigned resets = 0, frames = 0;
+    unsigned resets = 0, frames = 0, width = 0, height = 0;
     std::string weights, shaders, devices;
 };
 std::string g_report;
@@ -95,7 +95,10 @@ __declspec(dllexport) int dlss5_process_frame(void* h, uint32_t w, uint32_t hgt,
         dst[i] = uint8_t(255 - src[i]); dst[i + 1] = uint8_t(255 - src[i + 1]); dst[i + 2] = uint8_t(255 - src[i + 2]);
         dst[i + 3] = 255;
     }
-    ++static_cast<State*>(h)->frames;
+    auto* s = static_cast<State*>(h);
+    ++s->frames;
+    s->width = w;
+    s->height = hgt;
     return 0;
 }
 __declspec(dllexport) void dlss5_set_scale(void* h, float scale) { if (h) static_cast<State*>(h)->scale = scale; }
@@ -114,8 +117,8 @@ __declspec(dllexport) const char* intel_fixture_report() {
     const auto* s = static_cast<State*>(h);
     char line[512];
     std::snprintf(line, sizeof(line), "frames %u resets %u scale %.2f intensity %.2f tone %.2f structure %.2f skin %.2f "
-                  "mask %d style %d colour %.2f | ", s->frames, s->resets, s->scale, s->intensity, s->tone,
-                  s->structure, s->skin, s->autoMask, s->style, s->colour);
+                  "mask %d style %d colour %.2f extent %ux%u | ", s->frames, s->resets, s->scale, s->intensity, s->tone,
+                  s->structure, s->skin, s->autoMask, s->style, s->colour, s->width, s->height);
     g_report = line + s->devices + " | weights " + s->weights + " | shaders " + s->shaders;
     return g_report.c_str();
 }

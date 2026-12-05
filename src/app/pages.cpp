@@ -265,6 +265,12 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.nrDetail = p->Make<Slider>(); u.nrDetail->Setup(0, 400, 5, L"%");
         u.nrColour = p->Make<Slider>(); u.nrColour->Setup(0, 400, 5, L"%");
         u.nrAutoSkin = p->Make<ToggleSwitch>();
+        u.nrSuperlite = p->Make<ToggleSwitch>();
+        u.nrSuperliteQuality = p->Make<ComboBox>();
+        u.nrSuperliteQuality->AddItem(L"Quality (75%)", 0);
+        u.nrSuperliteQuality->AddItem(L"Balanced (67%)", 1);
+        u.nrSuperliteQuality->AddItem(L"Performance (50%)", 2);
+        u.nrSuperliteQuality->AddItem(L"Ultra Performance (33%)", 3);
         u.nrReset = p->Make<ui::Button>(); u.nrReset->text = L"Restore defaults";
         u.pictureEnabled = p->Make<ToggleSwitch>();
         u.pictureReset = p->Make<ui::Button>(); u.pictureReset->text = L"Reset picture";
@@ -352,6 +358,10 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddRow(perf, kIconFlow, L"Model network", L"Original (A) or Fast (B). AMDNR uses its fast network by default.", {{u.nrPreset, 220.0f}});
         p->AddRow(perf, kIconRepeat, L"Passes", L"More passes use more GPU time and memory. AMDNR runs up to 3, Intel runs 1.", {{u.nrPasses, 300.0f}});
         p->AddRow(perf, kIconFit, L"Working resolution", L"Percent of the captured image used by the model", {{u.nrResolution, 300.0f}});
+        p->AddRow(perf, kIconFit, L"NR Superlite", L"Runs the model at a lower resolution and upscales the neural effect to full size",
+                  {{u.nrSuperlite, kToggleW}});
+        p->AddRow(perf, 0, L"Superlite quality", L"Percent of the selected Working resolution used on each axis",
+                  {{u.nrSuperliteQuality, 220.0f}});
         p->AddSection(L"Appearance");
         ui::Card& appearance = p->AddCard();
         p->AddRow(appearance, kIconPersonalize, L"Style", L"Select the model's visual style", {{u.nrStyle, 220.0f}});
