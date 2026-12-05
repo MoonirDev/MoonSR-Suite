@@ -1,6 +1,6 @@
 # MoonSR Suite
 
-**Version 1.3.0**
+**Version 1.3.2**
 
 MoonSR brings upscaling, frame generation, and neural rendering (plus more to come) to any game, program or window.
 It then shows the result in a borderless window at monitor resolution. It runs on Windows 10/11 and works across 
@@ -31,6 +31,9 @@ It is an experimental personal project. Quality and speed claims come only from 
   - NVIDIA: your DLSS Neural Rendering model (`nvngx_dlssnr.dll`).
   - AMD: the AMDNR runtime.
   - Intel: the DLSS5_INTEL runtime (experimental and far from real time).
+
+  **NR Superlite** reduces the model's working resolution on each axis and reconstructs the neural effect at full size.
+  Choose Quality (75%), Balanced (67%), Performance (50%), or Ultra Performance (33%).
 
   See [documentation/NR_BRIDGE.md](documentation/NR_BRIDGE.md).
 - **Frame generation hardware acceleration (experimental, off by default):** runs part of the motion analysis on NVIDIA tensor
@@ -118,6 +121,10 @@ Binaries are written to `build\main\bin`:
   tests in `tests/`.
 
 ## Releases
+
+- **1.3.2** (2026-12-05). NR Superlite adds four quality presets that scale the selected Working resolution. It uses
+  the full-size input to guide reconstruction. On NVIDIA, Superlite also reduces accumulated brightness shifts
+  at three or more passes, and Neural Rendering uses a frame-matched motion guide to reduce flicker.
 
 - **1.3.1** (2026-12-04). Temporal anti-aliasing estimates motion independently of Frame Generation and runs on its
   selected GPU. Directional AA handles both diagonal slopes. The AA filter combines coverage and blending into one

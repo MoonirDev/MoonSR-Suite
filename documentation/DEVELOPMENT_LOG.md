@@ -4,6 +4,17 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-12-05: MoonSR 1.3.2 NR Superlite
+
+- NR Superlite is off by default. Its Quality, Balanced, Performance and Ultra Performance presets multiply the
+  selected Working resolution by 75%, 67%, 50% and 33% per axis. The resolve uses the full-size input to guide
+  reconstruction. NVIDIA Superlite also corrects part of the brightness drift that can accumulate over three
+  or more passes.
+- NVIDIA Neural Rendering uses a motion guide matched to each scheduled frame after Frame Generation and
+  stabilizes small changes in stationary areas. The RTX 5060 passed capture and presentation smoke tests
+  with Frame Generation on and off. Four replay frames from four-pass Performance matched the earlier
+  benchmark byte for byte. AMD and Intel checks used simulated runtimes.
+
 ## 2026-12-04: MoonSR 1.3.1 anti-aliasing
 
 - Temporal AA estimates motion from its input on the assigned AA GPU. It works with Frame Generation off and
