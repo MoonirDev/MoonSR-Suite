@@ -8,7 +8,13 @@ ByteAddressBuffer fit          : register(t1);
 Texture2D<float4> prevDepth    : register(t2);
 ByteAddressBuffer frameState   : register(t3);
 SamplerState linClamp          : register(s0);
-RWTexture2D<float4> nextDepth   : register(u0); // inverse depth, confidence, independent motion, support
+RWTexture2D<float4> nextDepth   : register(u0); // inverse depth, confidence, independent motion, distance suppression
+
+float DistanceSuppression(float depth, float confidence)
+{
+    // The estimate is relative to the fitted plane. Unknown depth leaves the material gate in control.
+    return confidence * smoothstep(0.02, 0.10, -depth);
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -26,12 +32,13 @@ void main(uint3 id : SV_DispatchThreadID)
     float4 history = 0.0;
     if ((cFlags & RELIEF_F_DEPTH_HISTORY) && all(prev >= 0.0) && all(prev < float2(cSize)))
         history = prevDepth.SampleLevel(linClamp, prev * cCellInv / float2(cCells), 0);
-    history.yw *= reliable;
+    history.y *= reliable;
     if (mode == 0u || mode == 3u) {
         // Pure rotation and still cameras provide no new depth. An unusable fit
         // fades history quickly; a sound rotation fit keeps its reprojected depth.
-        history.yw *= mode == 0u ? 0.995 : 0.7;
+        history.y *= mode == 0u ? 0.995 : 0.7;
         history.z *= 0.8;
+        history.w = DistanceSuppression(history.x, history.y);
         nextDepth[id.xy] = history;
         return;
     }
@@ -64,6 +71,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const float oldWeight = 0.7 * history.y;
     const float newWeight = confidence * 0.45;
     const float depth = (oldWeight * history.x + newWeight * measured) / max(oldWeight + newWeight, 1e-4);
-    nextDepth[id.xy] = float4(depth, max(confidence, 0.85 * history.y),
-                             max(inconsistent * reliable, 0.8 * history.z), max(reliable, 0.85 * history.w));
+    const float fusedConfidence = max(confidence, 0.85 * history.y);
+    nextDepth[id.xy] = float4(depth, fusedConfidence, max(inconsistent * reliable, 0.8 * history.z),
+                             DistanceSuppression(depth, fusedConfidence));
 }

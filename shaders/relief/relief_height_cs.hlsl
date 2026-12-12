@@ -42,7 +42,7 @@ void HeightPixel(int2 p, bool cut)
             const int2 cell = min(int2((float2(p) + 0.5) * cCellInv), int2(cCells) - 1);
             const float4 f = flowTex.Load(int4(cell, 1, 0)); // slice 1: newest -> previous
             prevPos += f.xy;
-            alpha = lerp(1.0, cHistoryAlpha, saturate(f.z));
+            alpha = lerp(1.0, cHistoryAlpha, saturate(f.z) * ReliefMotionMatch(f.w));
         } else if (!pixelChanged) {
             alpha = cHistoryAlpha;
         }

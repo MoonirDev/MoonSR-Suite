@@ -80,6 +80,9 @@ float3 LinearToSrgb3(float3 c) { return float3(LinearToSrgb(c.r), LinearToSrgb(c
 // The logistic form of tanh uses one base-2 exponential on Shader Model 5.
 float ReliefTanh(float x) { return 2.0 / (1.0 + exp2(-2.885390082 * x)) - 1.0; }
 
+// Flow carries a normalised matching residual in w, alongside its confidence in z.
+float ReliefMotionMatch(float residual) { return 1.0 - smoothstep(0.22, 0.65, residual); }
+
 uint RsSlot(uint2 gid) { return (gid.x * 7u + gid.y * 13u) & (RS_SLOTS - 1u); }
 
 static const float3 kRec709 = float3(0.2126, 0.7152, 0.0722);

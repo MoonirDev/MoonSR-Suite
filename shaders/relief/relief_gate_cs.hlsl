@@ -22,6 +22,9 @@ Texture2D<float2>  abTex       : register(t1); // half-size (mean_a, mean_b)
 Texture2D<float2>  prevCount   : register(t2); // half-size (count / 64, LEnc(reference L)) of the previous frame
 Texture2D<float>   prevL       : register(t3); // full-size encoded L of the previous frame
 Buffer<uint>       motionStats : register(t4); // MotionFieldView::stats (optional)
+#ifdef RELIEF_MOTION_HUD
+Texture2D<float>   motionHud   : register(t5); // frame-size static overlay mask from frame generation (optional)
+#endif
 SamplerState       linClamp    : register(s0);
 
 RWTexture2D<unorm float4> outG : register(u0); // (hud, edge * tex, changed, SigmaEnc(sigma))
@@ -106,6 +109,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         // Change against the previous frame (frame statistics) and the static counter of this texel.
         const uint k0 = t.y * SIDE + t.x;
         const float l = gsBD[k0].x + gsBD[k0].y;
+        // Bright peaks are weak evidence of raised material. Give locally bright detail
+        // less relief even if it passes the texture-energy test (e.g. a specular highlight).
+        const float peak = l + clamp(gsBD[k0].y, 0.0, 0.25);
+        const float materialGate = texGate * (1.0 - smoothstep(-0.55, -0.25, peak));
         const float signedChange = gsBD[k0].z;
         const float lPrev = l - signedChange;
         const float dl = abs(signedChange);
@@ -127,11 +134,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         outCount[p] = float2(cs.x / 64.0, LEnc(cs.y));
         cmax = cut ? 0.0 : max(cmax, cs.x);
         const float hudGate = (cFlags & RELIEF_F_PROTECT_HUD) ? 1.0 - smoothstep(6.0, 16.0, cmax) : 1.0;
+        float applyHudGate = hudGate;
+#ifdef RELIEF_MOTION_HUD
+        if (!cut) {
+            // Use confident overlay detections while the relief counter is still building up.
+            const float2 uv = (float2(p) * 2.0 + 1.0) / float2(cSize);
+            const float4 hud = motionHud.GatherRed(linClamp, uv);
+            const float overlay = max(max(hud.x, hud.y), max(hud.z, hud.w));
+            applyHudGate = min(hudGate, 1.0 - smoothstep(0.5, 0.9, overlay));
+        }
+#endif
         outEdge[p] = edgeGate;
-        outG[p] = float4(hudGate, edgeGate * texGate, texelChanged ? 1.0 : 0.0, SigmaEnc(sigma));
+        outG[p] = float4(applyHudGate, edgeGate * materialGate, texelChanged ? 1.0 : 0.0, SigmaEnc(sigma));
 
         const uint area = (uint)(min(2, int(cSize.x) - 2 * p.x) * min(2, int(cSize.y) - 2 * p.y)); // pixels covered
-        counts.x = edgeGate * texGate > 0.25 ? area : 0u; // textured share, HUD-protected pixels included
+        counts.x = edgeGate * materialGate > 0.25 ? area : 0u; // eligible texture share, HUD-protected pixels included
         counts.y = (hudGate < 0.5 && texGate > 0.1) ? area : 0u; // static TEXTURED pixels (menu rule)
         counts.z = texelChanged ? area : 0u;
         counts.w = (uint)(min(dl, 8.0) * 32.0) * area;

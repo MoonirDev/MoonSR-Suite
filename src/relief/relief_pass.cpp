@@ -37,6 +37,7 @@
 #include "g_cs_relief_box2.h"
 #include "g_cs_relief_box2_r3.h"
 #include "g_cs_relief_gate.h"
+#include "g_cs_relief_gate_motion_hud.h"
 #include "g_cs_relief_height.h"
 #include "g_cs_relief_luma.h"
 #include "g_cs_relief_motion_depth.h"
@@ -44,8 +45,11 @@
 #include "g_ps_relief_apply.h"
 #include "g_ps_relief_apply_pair.h"
 #include "g_ps_relief_motion_apply.h"
+#include "g_ps_relief_motion_apply_filtered.h"
 #include "g_ps_relief_parallax.h"
+#include "g_ps_relief_parallax_filtered.h"
 #include "g_ps_relief_parallax_pair.h"
+#include "g_ps_relief_parallax_pair_filtered.h"
 #include "g_vs_fullscreen.h"
 
 #include <wrl/client.h>
@@ -123,7 +127,7 @@ struct alignas(16) ApplyCB {
     float parallaxPx;
     float outTexel[2];
     uint32_t protectCharacters, hasMotion, hasHistory, hasDepthHistory;
-    uint32_t filteredParallax, hasSelection, padding[2];
+    uint32_t hasSelection, padding[3];
 };
 static_assert(sizeof(ApplyCB) % 16 == 0);
 
@@ -152,9 +156,11 @@ public:
         ID3D11Device1* d = device_.Device();
         HRESULT hr = d->CreateVertexShader(g_vs_fullscreen, sizeof(g_vs_fullscreen), nullptr, &vs_);
         if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_apply, sizeof(g_ps_relief_apply), nullptr, &psApply_);
-        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_parallax, sizeof(g_ps_relief_parallax), nullptr, &psParallax_);
+        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_parallax, sizeof(g_ps_relief_parallax), nullptr, &psParallax_[0]);
+        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_parallax_filtered, sizeof(g_ps_relief_parallax_filtered), nullptr, &psParallax_[1]);
         if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_apply_pair, sizeof(g_ps_relief_apply_pair), nullptr, &psApplyPair_);
-        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_parallax_pair, sizeof(g_ps_relief_parallax_pair), nullptr, &psParallaxPair_);
+        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_parallax_pair, sizeof(g_ps_relief_parallax_pair), nullptr, &psParallaxPair_[0]);
+        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_relief_parallax_pair_filtered, sizeof(g_ps_relief_parallax_pair_filtered), nullptr, &psParallaxPair_[1]);
         if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_luma, sizeof(g_cs_relief_luma), nullptr, &csLuma_);
         if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_box1, sizeof(g_cs_relief_box1), nullptr, &csBox_[0]);
         if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_box2, sizeof(g_cs_relief_box2), nullptr, &csBox_[1]);
@@ -162,6 +168,8 @@ public:
         if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_box2_r3, sizeof(g_cs_relief_box2_r3), nullptr, &csBoxR3_[1]);
         if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_height, sizeof(g_cs_relief_height), nullptr, &csHeight_);
         if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_gate, sizeof(g_cs_relief_gate), nullptr, &csGate_);
+        if (SUCCEEDED(hr)) hr = d->CreateComputeShader(g_cs_relief_gate_motion_hud, sizeof(g_cs_relief_gate_motion_hud),
+                                                       nullptr, &csGateMotionHud_);
         if (FAILED(hr)) {
             error = L"Smart parallax shaders could not be created: " + HrToString(hr);
             return false;
@@ -291,6 +299,7 @@ public:
         c.flags = (settings_.protectHud ? kFlagHud : 0) | (settings_.protectEdges ? kFlagEdges : 0) |
                   (settings_.autoDisable ? kFlagAuto : 0) | (motionValid_ ? kFlagMotion : 0) |
                   (motionValid_ && motion->stats ? kFlagMotionCut : 0) | (resetPending_ ? kFlagReset : 0);
+        ID3D11ShaderResourceView* motionHud = motionValid_ && settings_.protectHud ? motion->staticMask : nullptr;
         depthHistoryValid_ = useDepth && depthAnalysed_ && !resetPending_;
         if (depthHistoryValid_) c.flags |= kFlagDepthHistory;
         c.sceneCutIndex = motionValid_ ? motion->sceneCutIndex : 0;
@@ -320,9 +329,9 @@ public:
         const auto& boxShaders = c.radius == 3 ? csBoxR3_ : csBox_;
         Dispatch(boxShaders[0].Get(), {l_[cur_].srv.Get()}, {t1_.uav.Get()}, gHx, gHy);
         Dispatch(boxShaders[1].Get(), {t1_.srv.Get()}, {t2_.uav.Get()}, gHx, gHy);
-        Dispatch(csGate_.Get(),
+        Dispatch(motionHud ? csGateMotionHud_.Get() : csGate_.Get(),
                  {l_[cur_].srv.Get(), t2_.srv.Get(), count_[prev].srv.Get(), l_[prev].srv.Get(),
-                  motionValid_ ? motion->stats : nullptr},
+                  motionValid_ ? motion->stats : nullptr, motionHud},
                  {p_[cur_].uav.Get(), stats_.uav.Get(), state_.uav.Get(), count_[cur_].uav.Get(), heightEdge_.uav.Get()}, gHx, gHy);
         Dispatch(csHeight_.Get(),
                  {t2_.srv.Get(), l_[cur_].srv.Get(), nullptr, h_[prev].srv.Get(),
@@ -413,7 +422,6 @@ public:
         c.hasDepthHistory = depthHistoryValid_ ? 1u : 0u;
         c.srcLinear = IsLinearFormat(svd.Format) ? 1u : 0u;
         c.protectCharacters = settings_.protectCharacters ? 1u : 0u;
-        c.filteredParallax = filteredParallax ? 1u : 0u;
         c.hasSelection = selection && hasMotion && historyValid_ && filteredParallax && c.phase < 1.0f &&
                          c.parallaxPx > 0.0f ? 1u : 0u;
         if (hasMotion) {
@@ -429,9 +437,9 @@ public:
             ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx->VSSetShader(vs_.Get(), nullptr, 0);
             const bool pair = hasMotion || (historyValid_ && c.phase < 1.0f);
-            auto* ps = c.parallaxPx > 0.0f ? (pair ? psParallaxPair_.Get() : psParallax_.Get())
+            auto* ps = c.parallaxPx > 0.0f ? (pair ? psParallaxPair_[filteredParallax].Get() : psParallax_[filteredParallax].Get())
                                          : (pair ? psApplyPair_.Get() : psApply_.Get());
-            ctx->PSSetShader(depth ? psMotionDepth_.Get() : ps, nullptr, 0);
+            ctx->PSSetShader(depth ? psMotionDepth_[filteredParallax].Get() : ps, nullptr, 0);
             ctx->RSSetState(nullptr);
             ctx->RSSetViewports(1, &vp);
             ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
@@ -584,7 +592,9 @@ private:
             if (SUCCEEDED(hr))
                 hr = d->CreateComputeShader(g_cs_relief_motion_depth, sizeof(g_cs_relief_motion_depth), nullptr, &csMotionDepth_);
             if (SUCCEEDED(hr))
-                hr = d->CreatePixelShader(g_ps_relief_motion_apply, sizeof(g_ps_relief_motion_apply), nullptr, &psMotionDepth_);
+                hr = d->CreatePixelShader(g_ps_relief_motion_apply, sizeof(g_ps_relief_motion_apply), nullptr, &psMotionDepth_[0]);
+            if (SUCCEEDED(hr))
+                hr = d->CreatePixelShader(g_ps_relief_motion_apply_filtered, sizeof(g_ps_relief_motion_apply_filtered), nullptr, &psMotionDepth_[1]);
             if (SUCCEEDED(hr)) hr = CreateRawBuffer(kDepthFitBytes, motionFit_);
         }
         for (Tex& depth : motionDepth_)
@@ -776,10 +786,10 @@ private:
     GpuDevice& device_;
     ReliefSettings settings_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> psApply_, psParallax_, psApplyPair_, psParallaxPair_;
-    ComPtr<ID3D11ComputeShader> csLuma_, csGate_, csHeight_;
+    ComPtr<ID3D11PixelShader> psApply_, psApplyPair_;
+    std::array<ComPtr<ID3D11PixelShader>, 2> psParallax_, psParallaxPair_, psMotionDepth_;
+    ComPtr<ID3D11ComputeShader> csLuma_, csGate_, csGateMotionHud_, csHeight_;
     ComPtr<ID3D11ComputeShader> csMotionFit_, csMotionDepth_;
-    ComPtr<ID3D11PixelShader> psMotionDepth_;
     std::array<ComPtr<ID3D11ComputeShader>, 2> csBox_, csBoxR3_;
     ComPtr<ID3D11Buffer> cbAnalyse_, cbApply_;
     ComPtr<ID3D11SamplerState> linClamp_;

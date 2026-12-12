@@ -82,6 +82,7 @@ moonsr_add_shader(relief/relief_box_cs.hlsl         cs_5_0 g_cs_relief_box2 DEFI
 moonsr_add_shader(relief/relief_box_cs.hlsl         cs_5_0 g_cs_relief_box1_r3 DEFINES RELIEF_BOX_PASS=1 RELIEF_BOX_RADIUS=3)
 moonsr_add_shader(relief/relief_box_cs.hlsl         cs_5_0 g_cs_relief_box2_r3 DEFINES RELIEF_BOX_PASS=2 RELIEF_BOX_RADIUS=3)
 moonsr_add_shader(relief/relief_gate_cs.hlsl        cs_5_0 g_cs_relief_gate)
+moonsr_add_shader(relief/relief_gate_cs.hlsl        cs_5_0 g_cs_relief_gate_motion_hud DEFINES RELIEF_MOTION_HUD=1)
 moonsr_add_shader(relief/relief_height_cs.hlsl      cs_5_0 g_cs_relief_height)
 moonsr_add_shader(relief/relief_motion_fit_cs.hlsl  cs_5_0 g_cs_relief_motion_fit)
 moonsr_add_shader(relief/relief_motion_depth_cs.hlsl cs_5_0 g_cs_relief_motion_depth)
@@ -90,6 +91,9 @@ moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_parallax 
 moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_apply_pair DEFINES RELIEF_PAIR=1)
 moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_parallax_pair DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1)
 moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_motion_apply DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_MOTION_DEPTH=1)
+moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_parallax_filtered DEFINES RELIEF_PARALLAX=1 RELIEF_FILTERED=1)
+moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_parallax_pair_filtered DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_FILTERED=1)
+moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_motion_apply_filtered DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_MOTION_DEPTH=1 RELIEF_FILTERED=1)
 
 # --- upscaling-engineer: anti-aliasing (src/aa) ---
 # T1 spatial tier: edge mask, run-length coverage weights, neighbourhood blend, hard-edge density.

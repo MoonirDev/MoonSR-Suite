@@ -4,6 +4,12 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-12-12 - Smart Parallax (1.3.3)
+
+- Refined wall and floor displacement, highlight rejection, and relative-distance protection.
+- Matched generated relief height to the selected colour frame and applied HUD protection earlier.
+- Split the regular and post-generation shaders to preserve GPU performance across adapters.
+
 ## 2026-12-05: MoonSR 1.3.2 NR Superlite
 
 - NR Superlite is off by default. Its Quality, Balanced, Performance and Ultra Performance presets multiply the

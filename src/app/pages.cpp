@@ -471,8 +471,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Page* p = view.AddPage(L"Smart parallax (experimental)", kIconReliefNav, L"Smart parallax");
         u.reliefDev = p->Make<ui::InfoBar>();
         u.reliefDev->Set(ui::InfoBar::Severity::Info,
-                         L"Shading adds highlights and shadows to textured surfaces. Parallax also shifts surface detail "
-                         L"by up to a few pixels.");
+                         L"Smart parallax favours rough textures and softens the effect on smooth surfaces and strong highlights. "
+                         L"Parallax also shifts surface detail by up to a few pixels.");
         ui::InfoBar* about = p->Make<ui::InfoBar>();
         about->Set(ui::InfoBar::Severity::Info,
                    L"Experimental. Smart parallax is designed to estimate surface relief from the captured picture and "
@@ -488,8 +488,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.reliefMode->SetSelected(0);
         u.reliefModeNote = p->Make<ui::InfoBar>();
         u.reliefModeNote->Set(ui::InfoBar::Severity::Info,
-                              L"Experimental. Motion depth reuses compatible frame-generation motion when available. "
-                              L"Otherwise it uses Parallax.");
+                              L"Motion depth uses compatible frame-generation motion to reduce relief on surfaces estimated to be farther away. "
+                              L"When that motion is unavailable, it uses Parallax.");
         u.reliefModeNote->visible = false;
         u.reliefStrength = p->Make<Slider>();
         u.reliefStrength->Setup(0, 100, 5, L"%");

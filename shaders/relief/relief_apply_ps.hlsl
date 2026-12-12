@@ -37,7 +37,6 @@ cbuffer ReliefApplyCB : register(b0)
     uint   aHasMotion;
     uint   aHasHistory;
     uint   aHasDepthHistory;
-    uint   aFilteredParallax;
     uint   aHasSelection;
 };
 
@@ -52,7 +51,7 @@ Texture2D<float4> prevDepth    : register(t8);
 #endif
 Texture2D<float>       prevH   : register(t6);
 Texture2D<float4>      prevP   : register(t7);
-#if defined(RELIEF_PAIR) && defined(RELIEF_PARALLAX)
+#if defined(RELIEF_PAIR) && defined(RELIEF_FILTERED)
 Texture2D<float4>      selectionTex : register(t9); // phase motion (xy), frame share and confidence from FG
 #endif
 SamplerState           linClamp : register(s0);
@@ -79,16 +78,18 @@ float4 ReadProtection(Texture2D<float4> gates, float2 uv)
     return p;
 }
 
-float HeightAt(float2 current, float2 previous, float2 offset, bool generated)
+float HeightAt(float2 current, float2 previous, float2 offset, bool generated, float currentShare)
 {
     float h = hTex.SampleLevel(linClamp, current + offset, 0);
 #ifdef RELIEF_PAIR
-    if (generated) h = lerp(prevH.SampleLevel(linClamp, previous + offset, 0), h, aPhase);
+    if (generated) h = lerp(prevH.SampleLevel(linClamp, previous + offset, 0), h, currentShare);
 #endif
     return h;
 }
 
 #ifdef RELIEF_PAIR
+float LengthSquared(float2 v) { return dot(v, v); }
+
 float FlowProtection(int2 cell, float4 backward)
 {
     const int2 hi = int2(aCells) - 1;
@@ -96,10 +97,10 @@ float FlowProtection(int2 cell, float4 backward)
     const float2 right = flowTex.Load(int4(min(cell + int2(1, 0), hi), 1, 0)).xy;
     const float2 up    = flowTex.Load(int4(max(cell - int2(0, 1), 0), 1, 0)).xy;
     const float2 down  = flowTex.Load(int4(min(cell + int2(0, 1), hi), 1, 0)).xy;
-    const float discontinuity = max(max(length(backward.xy - left), length(backward.xy - right)),
-                                    max(length(backward.xy - up), length(backward.xy - down)));
+    const float discontinuity = sqrt(max(max(LengthSquared(backward.xy - left), LengthSquared(backward.xy - right)),
+                                         max(LengthSquared(backward.xy - up), LengthSquared(backward.xy - down))));
     return smoothstep(0.1, 0.65, backward.z) *
-           (1.0 - smoothstep(0.22, 0.65, backward.w)) *
+           ReliefMotionMatch(backward.w) *
            (1.0 - smoothstep(1.5, 5.0, discontinuity));
 }
 #endif
@@ -115,7 +116,7 @@ bool WarpStopped(Texture2D<float4> gates, float2 uv)
 }
 
 float2 ParallaxOffset(float2 local, float2 uv, float2 prevUv, bool generated, float h, float2 gradient,
-                      float protection, float depthGain, float groundHint)
+                      float protection, float depthGain, float groundHint, float curvature, float2 tapScale)
 {
     const float2 halfSize = 0.5 * aContent.zw;
     const float2 fromCentre = local - halfSize;
@@ -125,29 +126,64 @@ float2 ParallaxOffset(float2 local, float2 uv, float2 prevUv, bool generated, fl
     const float2 ray = lerp(wall, float2(0.0, groundY), groundBlend);
     // Give coherent surfaces more displacement at the default cap. Taper the gain towards
     // the maximum setting, where a larger position-driven offset can make textures swim.
-    const float gain = lerp(1.2, 1.14, saturate(aParallaxPx - 2.0));
-    // Limit the rate of change along the ray so the extra displacement does not fold fine detail.
-    const float slope = abs(dot(gradient, ray));
-    const float amplitude = min(gain * aParallaxPx * depthGain, 0.25 / max(slope, 1e-4));
+    const float amplitude = lerp(1.2, 0.94, saturate(aParallaxPx - 2.0)) * aParallaxPx * depthGain;
+    const float slope = amplitude * dot(gradient, ray);
     // Keep strong or poorly resolved height gradients from dragging adjacent detail.
     const float fineDetail = 1.0 - 0.55 * smoothstep(0.04, 0.25, length(gradient));
-    const float displacement = clamp(amplitude * h * protection * fineDetail, -aParallaxPx, aParallaxPx);
-    const float2 offset = ray * displacement;
+    const float response = protection * fineDetail;
+    // Intersect the ray with the local tangent of the height field. Limiting the
+    // scaled slope to 0.25 keeps the denominator positive and suppresses texture folds.
+    const float slopeLimit = max(1.0, 4.0 * abs(slope));
+    const float heightToPixels = amplitude * response / (slopeLimit - response * slope);
+    float displacement = clamp(heightToPixels * h, -aParallaxPx, aParallaxPx);
+#ifndef RELIEF_FILTERED
+    [branch] if (groundBlend > 0.0) {
+        // Near the floor an offset can span a curved height profile. Estimate that bend
+        // from the existing lighting taps and limit the correction to the local height.
+        const float2 travel = ray * displacement * tapScale;
+        const float correction = 0.5 * groundBlend * saturate(dot(travel, travel)) * curvature;
+        const float limit = 0.25 * abs(h);
+        displacement = clamp(displacement + heightToPixels * clamp(correction, -limit, limit), -aParallaxPx, aParallaxPx);
+    }
+#endif
+    float2 offset = ray * displacement;
+#ifndef RELIEF_FILTERED
+    // Clip the ray at the last in-content pixel centre before testing the gates.
+    // This keeps border pixels from dropping an entire step as the view changes.
+    const float2 room = offset < 0.0 ? local - 0.5 : aContent.zw - 0.5 - local;
+    const bool2 crossesBorder = abs(offset) > room;
+    [branch] if (any(crossesBorder)) {
+        const float2 limit = crossesBorder ? room / max(abs(offset), 1e-6) : 1.0;
+        offset *= min(limit.x, limit.y);
+    }
+    const float2 uvOffset = offset / aContent.zw;
+    const float2 screenUv = local / aContent.zw;
+#endif
     float2 accepted = 0.0;
     [unroll] for (int step = 1; step <= 3; ++step) {
-        const float2 candidate = offset * (float(step) / 3.0);
+        const float fraction = float(step) / 3.0;
+        const float2 candidate = offset * fraction;
+#ifdef RELIEF_FILTERED
         const float2 sampleLocal = local + candidate;
         if (any(sampleLocal < 0.5) || any(sampleLocal > aContent.zw - 0.5)) break;
-        const float2 sampleUv = uv + candidate / aContent.zw;
+        const float2 tap = candidate / aContent.zw;
+#else
+        const float2 tap = uvOffset * fraction;
+#endif
         // Check every tap in the gate's bilinear footprint, including the HUD footprint, before
         // accepting the step. At the three-pixel cap each step is at most one output pixel.
-        if (WarpStopped(pTex, sampleUv)) break;
+        if (WarpStopped(pTex, uv + tap)) break;
 #ifdef RELIEF_PAIR
         if (generated) {
-            if (WarpStopped(prevP, prevUv + candidate / aContent.zw)) break;
-            // HUD stays in screen space even if the motion estimate at its boundary follows the game.
+            if (WarpStopped(prevP, prevUv + tap)) break;
+            // Motion can move the gate lookup off a HUD element that stays fixed in screen space.
+#ifdef RELIEF_FILTERED
             const float2 screenUv = sampleLocal / aContent.zw;
             if (any(pTex.GatherRed(linClamp, screenUv) < 0.75) || any(prevP.GatherRed(linClamp, screenUv) < 0.75))
+#else
+            if (aHasMotion != 0 && (any(pTex.GatherRed(linClamp, screenUv + tap) < 0.75) ||
+                                   any(prevP.GatherRed(linClamp, screenUv + tap) < 0.75)))
+#endif
                 break;
         }
 #endif
@@ -159,19 +195,20 @@ float2 ParallaxOffset(float2 local, float2 uv, float2 prevUv, bool generated, fl
 float3 SampleParallax(float3 source, float2 pixel, float2 offset)
 {
     const float3 shifted = srcTex.SampleLevel(linClamp, (pixel + offset) * aOutTexel, 0).rgb;
-    if (aFilteredParallax == 0) return shifted;
-
-    // Shift the lower-frequency colour variation along the accepted segment and retain fine detail from
-    // the frame generator. Every tap stays between the original and protected destination samples.
-    const float3 nearSource = srcTex.SampleLevel(linClamp, (pixel + 0.45 * offset) * aOutTexel, 0).rgb;
-    const float3 nearShifted = srcTex.SampleLevel(linClamp, (pixel + 0.55 * offset) * aOutTexel, 0).rgb;
-    const float3 difference = 0.5 * ((shifted - nearSource) + (nearShifted - source));
-    return clamp(source + difference, min(source, shifted), max(source, shifted));
+#ifdef RELIEF_FILTERED
+    // Limit the colour sweep of larger shifts after interpolation, where a ray can
+    // begin sampling a new source texel as the frame-generation phase changes.
+    const float footprint = max(abs(offset.x), abs(offset.y));
+    const float blend = 0.55 - 0.14 * saturate(footprint - 0.5);
+    return lerp(source, shifted, blend);
+#else
+    return shifted;
+#endif
 }
-#ifdef RELIEF_PAIR
-// Use the generator's smooth-region motion for the height lookup where its neighbouring hypotheses agree.
+#if defined(RELIEF_PAIR) && defined(RELIEF_FILTERED)
+// Use the generator's smooth-region motion and colour weights where neighbouring hypotheses agree.
 // The original flow and the most protective masks still control where lighting and displacement can apply.
-void AlignHeightToSelection(float2 screen, inout float2 currentUv, inout float2 previousUv)
+void AlignHeightToSelection(float2 screen, inout float2 currentUv, inout float2 previousUv, inout float currentShare)
 {
     const int2 last = int2(ceil(0.5 * aGameSize)) - 1;
     const float2 grid = 0.5 * (screen - 1.0);
@@ -182,8 +219,8 @@ void AlignHeightToSelection(float2 screen, inout float2 currentUv, inout float2 
     const float4 bottomLeft = selectionTex.Load(int3(clamp(base + int2(0, 1), 0, last), 0));
     const float4 bottomRight = selectionTex.Load(int3(clamp(base + 1, 0, last), 0));
     const float4 selected = lerp(lerp(topLeft, topRight, f.x), lerp(bottomLeft, bottomRight, f.x), f.y);
-    const float spread = max(max(length(topLeft.xy - selected.xy), length(topRight.xy - selected.xy)),
-                             max(length(bottomLeft.xy - selected.xy), length(bottomRight.xy - selected.xy)));
+    const float spread = sqrt(max(max(LengthSquared(topLeft.xy - selected.xy), LengthSquared(topRight.xy - selected.xy)),
+                                  max(LengthSquared(bottomLeft.xy - selected.xy), LengthSquared(bottomRight.xy - selected.xy))));
     const float weight = smoothstep(0.3, 0.7, selected.w) * (1.0 - smoothstep(0.5, 1.0, spread));
     const float2 current = screen + (1.0 - aPhase) * selected.xy;
     const float2 previous = screen - aPhase * selected.xy;
@@ -191,6 +228,7 @@ void AlignHeightToSelection(float2 screen, inout float2 currentUv, inout float2 
         all(previous >= 0.5) && all(previous <= aGameSize - 0.5)) {
         currentUv = lerp(currentUv, current * aGameTexel, weight);
         previousUv = lerp(previousUv, previous * aGameTexel, weight);
+        currentShare = lerp(currentShare, saturate(selected.z), weight);
     }
 }
 #endif
@@ -233,7 +271,7 @@ float4 main(VsOut i) : SV_Target
             const float4 forward = flowTex.Load(int4(cell, 0, 0));
             previous -= aPhase * forward.xy;
             g -= (1.0 - aPhase) * backward.xy;
-            const float forwardProtection = smoothstep(0.1, 0.65, forward.z) * (1.0 - smoothstep(0.22, 0.65, forward.w));
+            const float forwardProtection = smoothstep(0.1, 0.65, forward.z) * ReliefMotionMatch(forward.w);
             // The older frame's confidence matters less as the generated frame approaches the newest real one.
             motionProtection = lerp(min(forwardProtection, backwardProtection), backwardProtection, aPhase);
         } else {
@@ -280,11 +318,12 @@ float4 main(VsOut i) : SV_Target
         const float4 old = prevDepth.SampleLevel(linClamp, previous * aCellInv / float2(aCells), 0);
         depth.xy = lerp(old.xy, depth.xy, aPhase);
         depth.z = max(old.z, depth.z);
+        depth.w = lerp(old.w, depth.w, aPhase);
     }
     const float4 nearby = motionDepth.GatherRed(linClamp, cellUv);
     const float boundary = max(max(nearby.x, nearby.y), max(nearby.z, nearby.w)) -
                            min(min(nearby.x, nearby.y), min(nearby.z, nearby.w));
-    depthProtection = 1.0 - depth.y * smoothstep(0.15, 0.65, boundary);
+    depthProtection = (1.0 - depth.w) * (1.0 - depth.y * smoothstep(0.15, 0.65, boundary));
     if (aProtectCharacters != 0) {
         const float4 moving = motionDepth.GatherBlue(linClamp, cellUv);
         depthProtection *= 1.0 - max(depth.z, max(max(moving.x, moving.y), max(moving.z, moving.w)));
@@ -303,16 +342,17 @@ float4 main(VsOut i) : SV_Target
     // Protected, faded-out or unprocessed pixels skip the height taps (normal output only; debug views need them).
     if ((aDebug == DBG_NONE || aDebug == DBG_SPLIT) && prot.w * fade <= 0.0) return src;
     float2 heightUv = uv, prevHeightUv = prevUv;
-#if defined(RELIEF_PAIR) && defined(RELIEF_PARALLAX)
+    float currentShare = aPhase;
+#if defined(RELIEF_PAIR) && defined(RELIEF_FILTERED)
     if (generated && aHasSelection != 0 && asfloat(state.Load(RST_CUT)) < 0.5)
-        AlignHeightToSelection(local / aContent.zw * aGameSize, heightUv, prevHeightUv);
+        AlignHeightToSelection(local / aContent.zw * aGameSize, heightUv, prevHeightUv, currentShare);
 #endif
-    const float h0 = HeightAt(heightUv, prevHeightUv, 0.0, generated);
+    const float h0 = HeightAt(heightUv, prevHeightUv, 0.0, generated, currentShare);
     const float4 neighbourhood = smoothstep(0.15, 0.65, pTex.GatherGreen(linClamp, uv));
-    const float hA = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(t.x, t.y), generated), neighbourhood.y);
-    const float hB = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(-t.x, t.y), generated), neighbourhood.x);
-    const float hC = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(t.x, -t.y), generated), neighbourhood.z);
-    const float hD = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(-t.x, -t.y), generated), neighbourhood.w);
+    const float hA = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(t.x, t.y), generated, currentShare), neighbourhood.y);
+    const float hB = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(-t.x, t.y), generated, currentShare), neighbourhood.x);
+    const float hC = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(t.x, -t.y), generated, currentShare), neighbourhood.z);
+    const float hD = lerp(h0, HeightAt(heightUv, prevHeightUv, float2(-t.x, -t.y), generated, currentShare), neighbourhood.w);
 
     const float dhx = 0.25 * ((hA + hC) - (hB + hD));
     const float dhy = 0.25 * ((hA + hB) - (hC + hD));
@@ -333,12 +373,18 @@ float4 main(VsOut i) : SV_Target
     float2 offset = 0.0;
 #ifdef RELIEF_PARALLAX
     if (aParallaxPx > 0.0 && prot.x >= 0.75 && prot.y >= kWarpSurfaceMin && fade > 0.0) {
-        const float2 gradient = float2(dhx, dhy) * aGameSize / (aTapPx * aContent.zw);
+        const float2 tapScale = aGameSize / (aTapPx * aContent.zw);
+        const float2 gradient = float2(dhx, dhy) * tapScale;
         const float warpProtection = prot.x * smoothstep(kWarpSurfaceMin, 1.0, prot.y) * depthProtection * motionProtection * fade;
         // The generator already interpolated fine detail. Use the local height average for most of the
         // displacement after generation, while retaining the centre estimate for lighting and cavity.
-        const float warpHeight = aFilteredParallax != 0 ? lerp(h0, neighbourHeight, 0.65) : h0;
-        offset = ParallaxOffset(local, uv, prevUv, generated, warpHeight, gradient, warpProtection, depthGain, groundHint);
+#ifdef RELIEF_FILTERED
+        const float warpHeight = lerp(h0, neighbourHeight, 0.65);
+#else
+        const float warpHeight = h0;
+#endif
+        offset = ParallaxOffset(local, uv, prevUv, generated, warpHeight, gradient, warpProtection, depthGain,
+                                groundHint, neighbourHeight - h0, tapScale);
         if (any(offset != 0.0) && aDebug != DBG_OFFSET)
             colour.rgb = SampleParallax(src.rgb, i.pos.xy, offset);
     }

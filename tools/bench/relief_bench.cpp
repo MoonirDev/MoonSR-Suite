@@ -771,18 +771,21 @@ struct CameraPose {
     bool orbit = false;
 };
 
-// Trace rays against a flat wall and against the same wall displaced by a known height map.
+// Trace rays against a flat plane and against the same plane displaced by a known height map.
 // The test disables directional lighting and cavity so the metric isolates the offset.
 bool MeasureParallaxPath(GpuDevice& dev, const CameraPose& step, float capPx, double& flatSsim, double& reliefSsim,
-                         double& extraWarpError, const fs::path& exportPrefix, std::string& err) {
+                         double& extraWarpError, const fs::path& exportPrefix, std::string& err, bool floor = false) {
     constexpr int W = 480, H = 270, frames = 24, margin = 16;
     constexpr float focal = 300.0f, halfW = W * 0.5f, halfH = H * 0.5f;
-    const float amplitude = 3.0f / std::hypot(halfW, halfH);
-    auto height = [](float x, float y) {
+    const float amplitude = 3.0f / (floor ? halfH : std::hypot(halfW, halfH));
+    const int yStart = floor ? static_cast<int>(1.4f * halfH) : margin;
+    const int yEnd = floor ? H - margin : H / 2;
+    auto height = [floor](float x, float y) {
+        if (floor) return 0.6f * std::sin(31.0f * x) * std::cos(25.0f * y) + 0.4f * std::sin(15.0f * x + 19.0f * y);
         return 0.6f * std::sin(113.0f * x) * std::cos(93.0f * y) + 0.4f * std::sin(63.0f * x + 71.0f * y);
     };
     auto tone = [&](float x, float y) {
-        return 128.0f + 52.0f * height(x, y);
+        return 128.0f + (floor ? 48.0f : 52.0f) * height(x, y);
     };
     Harness hs;
     if (!hs.Init(dev, W, H, err)) return false;
@@ -804,19 +807,20 @@ bool MeasureParallaxPath(GpuDevice& dev, const CameraPose& step, float capPx, do
         return std::lerp(std::lerp(float(a[0]), float(a[4]), dx), std::lerp(float(b[0]), float(b[4]), dx), dy);
     };
     for (int frame = 0; frame < frames; ++frame) {
-        const float t = static_cast<float>(frame);
-        const float yaw = step.yaw * t;
+        const float frameTime = static_cast<float>(frame);
+        const float yaw = step.yaw * frameTime;
         const float c = std::cos(yaw), s = std::sin(yaw);
         // Orbit the wall centre at (0, 1), with the camera continually facing it.
         const CameraPose p = step.orbit ? CameraPose{-s, 1.0f - c, yaw}
-                                       : CameraPose{step.x * t, step.z * t, yaw};
+                                       : CameraPose{step.x * frameTime, step.z * frameTime, yaw};
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x) {
                 const float u = (static_cast<float>(x) + 0.5f - halfW) / focal;
                 const float v = (static_cast<float>(y) + 0.5f - halfH) / focal;
                 const float rx = c * u + s, rz = c - s * u;
-                const float d = (1.0f - p.z) / rz;
-                const auto code = static_cast<uint8_t>(std::lround(tone(p.x + rx * d, v * d)));
+                const float d = floor ? 1.0f / std::max(v, 0.06f) : (1.0f - p.z) / rz;
+                const float flatCode = floor && v <= 0.06f ? 128.0f : tone(p.x + rx * d, floor ? p.z + rz * d : v * d);
+                const auto code = static_cast<uint8_t>(std::lround(flatCode));
                 auto* dst = input.Row(static_cast<uint32_t>(y)) + 4 * x;
                 dst[0] = dst[1] = dst[2] = code;
                 dst[3] = 255;
@@ -829,30 +833,51 @@ bool MeasureParallaxPath(GpuDevice& dev, const CameraPose& step, float capPx, do
             ref.clear();
             flat.clear();
             relief.clear();
-            // Use only the upper half, where the wall model applies.
-            for (int y = margin; y < H / 2; ++y)
+            // Measure where the corresponding screen-space projection is fully active.
+            for (int y = yStart; y < yEnd; ++y)
                 for (int x = margin; x < W - margin; ++x) {
                     const float u = (static_cast<float>(x) + 0.5f - halfW) / focal;
                     const float v = (static_cast<float>(y) + 0.5f - halfH) / focal;
                     const float rx = c * u + s, rz = c - s * u;
-                    const float d = (1.0f - p.z) / rz;
+                    const float d = floor ? 1.0f / v : (1.0f - p.z) / rz;
                     const float wx = p.x + rx * d, wy = v * d;
+                    const float wz = floor ? p.z + rz * d : 1.0f;
                     float hit = d;
-                    for (int i = 0; i < 8; ++i)
-                        hit = (1.0f - p.z - amplitude * height(p.x + rx * hit, v * hit)) / rz;
-                    ref.push_back(tone(p.x + rx * hit, v * hit));
+                    if (floor) {
+                        // Grazing rays can hit several ridges. Bracket the first hit before refining it.
+                        const float start = (1.0f - amplitude) / v, end = (1.0f + amplitude) / v;
+                        const auto behind = [&](float t) {
+                            return v * t + amplitude * height(p.x + rx * t, p.z + rz * t) >= 1.0f;
+                        };
+                        float lo = start, hi = end;
+                        for (int i = 1; i <= 32; ++i) {
+                            const float t = std::lerp(start, end, static_cast<float>(i) / 32.0f);
+                            if (behind(t)) { hi = t; break; }
+                            lo = t;
+                        }
+                        for (int i = 0; i < 8; ++i) {
+                            const float t = 0.5f * (lo + hi);
+                            if (behind(t)) hi = t;
+                            else lo = t;
+                        }
+                        hit = 0.5f * (lo + hi);
+                    } else {
+                        for (int i = 0; i < 8; ++i)
+                            hit = (1.0f - p.z - amplitude * height(p.x + rx * hit, v * hit)) / rz;
+                    }
+                    ref.push_back(tone(p.x + rx * hit, floor ? p.z + rz * hit : v * hit));
                     flat.push_back(input.Row(static_cast<uint32_t>(y))[4 * x]);
                     relief.push_back(output.Row(static_cast<uint32_t>(y))[4 * x]);
 
-                    const float dx = wx - prevPose.x, dz = 1.0f - prevPose.z;
+                    const float dx = wx - prevPose.x, dz = wz - prevPose.z;
                     const float prevZ = prevS * dx + prevC * dz;
                     const float prevX = focal * (prevC * dx - prevS * dz) / prevZ + halfW - 0.5f;
                     const float prevY = focal * wy / prevZ + halfH - 0.5f;
                     warpDelta += std::abs(relief.back() - sample(prevOutput, prevX, prevY)) -
                                  std::abs(flat.back() - sample(prevInput, prevX, prevY));
                 }
-            flatSsim += SsimPlanes(flat, ref, W - 2 * margin, H / 2 - margin);
-            reliefSsim += SsimPlanes(relief, ref, W - 2 * margin, H / 2 - margin);
+            flatSsim += SsimPlanes(flat, ref, W - 2 * margin, yEnd - yStart);
+            reliefSsim += SsimPlanes(relief, ref, W - 2 * margin, yEnd - yStart);
             extraWarpError += warpDelta / static_cast<double>(ref.size());
         }
         prevInput = input;
@@ -864,7 +889,7 @@ bool MeasureParallaxPath(GpuDevice& dev, const CameraPose& step, float capPx, do
     extraWarpError /= frames - 8;
     if (!exportPrefix.empty()) {
         Image crop;
-        crop.Alloc(W - 2 * margin, H / 2 - margin);
+        crop.Alloc(W - 2 * margin, yEnd - yStart);
         const std::pair<const char*, const std::vector<float>*> planes[] = {
             {"-reference.png", &ref}, {"-shading.png", &flat}, {"-parallax.png", &relief},
         };
@@ -1014,7 +1039,8 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
         return x >= static_cast<float>(area.left) && x < static_cast<float>(area.right) &&
                y >= static_cast<float>(area.top) && y < static_cast<float>(area.bottom);
     };
-    auto upload = [&](bool rotation, uint32_t cut, bool still = false, float forwardConfidence = 1.0f) {
+    auto upload = [&](bool rotation, uint32_t cut, bool still = false, float forwardConfidence = 1.0f,
+                      float residual = 0.0f) {
         for (uint32_t y = 0; y < cells.height; ++y)
             for (uint32_t x = 0; x < cells.width; ++x) {
                 const float px = (static_cast<float>(x) + 0.5f) * cellPx;
@@ -1033,7 +1059,7 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
                     if (within(px, py, foreground)) dx = 5.0f;
                     if (within(px, py, independent)) dy = 7.0f;
                 }
-                vectors[static_cast<size_t>(y) * cells.width + x] = {dx, dy, 1.0f, 0.0f};
+                vectors[static_cast<size_t>(y) * cells.width + x] = {dx, dy, 1.0f, residual};
             }
         auto* ctx = dev->Context();
         ctx->UpdateSubresource(flow.Get(), 1, nullptr, vectors.data(), cells.width * 4 * sizeof(float), 0);
@@ -1095,13 +1121,14 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     rs.tier = ReliefTier::Parallax;
     hs.pass->SetSettings(rs);
     if (!render(&motion, 84)) return 1;
-    auto delta = [&](const Image& image, const RectI& area) {
+    auto delta = [&](const Image& image, const RectI& area, const Image* source = nullptr) {
+        const Image& reference = source ? *source : frame.img;
         double sum = 0.0;
         for (int y = area.top; y < area.bottom; ++y)
             for (int x = area.left; x < area.right; ++x)
                 for (int c = 0; c < 3; ++c)
                     sum += std::abs(int(image.Row(static_cast<uint32_t>(y))[4 * x + c]) -
-                                    int(frame.img.Row(static_cast<uint32_t>(y))[4 * x + c]));
+                                    int(reference.Row(static_cast<uint32_t>(y))[4 * x + c]));
         return sum / (3.0 * area.Width() * area.Height());
     };
     const double plainChange = delta(out, independentInterior);
@@ -1110,6 +1137,13 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
            plainChange, guardedChange);
     check(plainChange > 0.0 && guardedChange < 0.6 * plainChange,
           "motion mask reduces relief changes on the moving object");
+    const double nearChange = delta(depthOutput, foregroundInterior);
+    const double farChange = delta(depthOutput, background);
+    const double nearPlain = delta(out, foregroundInterior), farPlain = delta(out, background);
+    printf("  relative-depth relief retained: near %.3f, far %.3f\n", nearChange / std::max(nearPlain, 1e-6),
+           farChange / std::max(farPlain, 1e-6));
+    check(nearChange > 0.0 && farPlain > 0.0 && farChange < 0.30 * farPlain,
+          "retains nearby rough relief and attenuates the farther surface");
     const ReliefStats base = hs.pass->Stats();
     printf("  %ux%u GPU timestamp medians: analyse %.4f ms, apply %.4f ms (Motion depth)\n",
            W, H, cost.analyseGpuMs, cost.applyGpuMs);
@@ -1160,8 +1194,8 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     if (SUCCEEDED(hr)) hr = dev->Device()->CreateShaderResourceView(selection.Get(), nullptr, &selectionView);
     if (FAILED(hr)) { printf("error: synthetic selection resource creation failed (0x%08lx)\n", static_cast<unsigned long>(hr)); return 1; }
     std::vector<std::array<float, 4>> hypotheses(static_cast<size_t>(selectionDesc.Width) * selectionDesc.Height);
-    auto setSelection = [&](float confidence) {
-        std::fill(hypotheses.begin(), hypotheses.end(), std::array{5.0f, 0.0f, 0.5f, confidence});
+    auto setSelection = [&](float confidence, float dx = 5.0f, float currentShare = 0.5f) {
+        std::fill(hypotheses.begin(), hypotheses.end(), std::array{dx, 0.0f, currentShare, confidence});
         dev->Context()->UpdateSubresource(selection.Get(), 0, nullptr, hypotheses.data(),
                                          selectionDesc.Width * static_cast<UINT>(sizeof(hypotheses.front())), 0);
     };
@@ -1178,6 +1212,34 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
         !hs.Apply(1.0f, true, selectionView.Get()) || !hs.Read(out)) return 1;
     check(out.px == baseline.px, "interpolation selection leaves real frames pixel-exact");
 
+    // A one-sided selection must use the height from the same frame as the selected colour.
+    rs.debugView = ReliefDebugView::Height;
+    hs.pass->SetSettings(rs);
+    Image previousHeight, currentHeight;
+    if (!hs.Apply() || !hs.Read(previousHeight)) return 1;
+    Frame shifted;
+    RenderFrame(world, W, H, 4.0f, 0.0f, false, shifted);
+    hs.Upload(shifted.img);
+    if (!hs.Analyse(&motion) || !hs.Apply() || !hs.Read(currentHeight)) return 1;
+    setSelection(1.0f, 0.0f, 0.0f);
+    if (!hs.Apply(0.5f, true, selectionView.Get()) || !hs.Read(out)) return 1;
+    check(out.px == previousHeight.px && previousHeight.px != currentHeight.px,
+          "previous-only selection uses previous relief height");
+    setSelection(1.0f, 0.0f, 1.0f);
+    if (!hs.Apply(0.5f, true, selectionView.Get()) || !hs.Read(out)) return 1;
+    check(out.px == currentHeight.px, "current-only selection uses current relief height");
+
+    // A poor motion match should leave no stale height for the next reliable frame to reuse.
+    upload(false, 0, true, 1.0f, 1.0f);
+    Image rejectedHistory;
+    if (!hs.Analyse(&motion) || !hs.Apply() || !hs.Read(rejectedHistory)) return 1;
+    hs.pass->Reset();
+    if (!hs.Analyse(&motion) || !hs.Apply() || !hs.Read(out)) return 1;
+    check(rejectedHistory.px == out.px, "high motion residual discards mismatched height history");
+
+    hs.Upload(frame.img);
+    setSelection(1.0f);
+    rs.debugView = ReliefDebugView::None;
     rs.shading = rs.cavity = 1.0f;
 
     rs.tier = ReliefTier::MotionDepth;
@@ -1257,6 +1319,57 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
         }
     }
     check(hudExact && hudPixels > 0 && out.px != overlay.img.px, "selected motion leaves opaque HUD pixels untouched");
+
+    // Exercise protection before the relief pass has accumulated its own static history.
+    D3D11_TEXTURE2D_DESC hudDesc = selectionDesc;
+    hudDesc.Width = W;
+    hudDesc.Height = H;
+    hudDesc.Format = DXGI_FORMAT_R8_UNORM;
+    std::vector<uint8_t> hudMask(static_cast<size_t>(W) * H);
+    for (int y = foreground.top; y < foreground.bottom; ++y)
+        std::fill_n(hudMask.data() + y * W + foreground.left, foreground.Width(), uint8_t{255});
+    const D3D11_SUBRESOURCE_DATA hudData{hudMask.data(), W, 0};
+    ComPtr<ID3D11Texture2D> hud;
+    ComPtr<ID3D11ShaderResourceView> hudView;
+    hr = dev->Device()->CreateTexture2D(&hudDesc, &hudData, &hud);
+    if (SUCCEEDED(hr)) hr = dev->Device()->CreateShaderResourceView(hud.Get(), nullptr, &hudView);
+    if (FAILED(hr)) return 1;
+    motion.staticMask = hudView.Get();
+    hs.Upload(frame.img);
+    hs.pass->Reset();
+    if (!render(&motion, 7)) return 1;
+    check(delta(out, foregroundInterior) == 0.0 && delta(out, background) > 0.0,
+          "frame generation HUD mask protects relief before the static counter fills");
+    rs.protectHud = false;
+    hs.pass->SetSettings(rs);
+    if (!render(&motion, 1)) return 1;
+    check(delta(out, foregroundInterior) > 0.0, "borrowed HUD protection follows the relief setting");
+
+    // Give both inputs the same relative contrast so both present measurable texture detail.
+    const auto renderMaterial = [&](float level, double& change) {
+        Image input;
+        input.Alloc(W, H);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const float pattern = 0.6f * std::sin(0.31f * x) * std::cos(0.25f * y) +
+                                      0.4f * std::sin(0.24f * x + 0.27f * y);
+                const auto code = static_cast<uint8_t>(std::lround(level * (1.0f + 0.09f * pattern)));
+                auto* pixel = input.Row(y) + 4 * x;
+                pixel[0] = pixel[1] = pixel[2] = code;
+                pixel[3] = 255;
+            }
+        hs.pass->Reset();
+        hs.Upload(input);
+        if (!render(nullptr, 10)) return false;
+        change = delta(out, foregroundInterior, &input);
+        return true;
+    };
+    double roughChange = 0.0, highlightChange = 0.0;
+    if (!renderMaterial(136.0f, roughChange) || !renderMaterial(232.0f, highlightChange)) return 1;
+    printf("  material mean RGB change: rough %.3f, highlight-like %.3f code values\n", roughChange, highlightChange);
+    check(roughChange > 0.5 && highlightChange < 0.25 * roughChange,
+          "highlight-like texture gets less relief than rough midtones without motion");
+
     printf("Motion depth checks: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
@@ -1472,6 +1585,21 @@ int RunReliefBench(const ReliefBenchOptions& o, const moonsr::AdapterInfo& adapt
                 if (step.yaw == 0.0f) check(relief > flat, std::string(path) + ": offset improves SSIM to the displaced wall");
                 check(warpError <= 0.5, std::string(path) + ": mean extra warp error <= 0.5 code values");
             }
+        }
+
+        printf("\nFloor displacement reference (shading/cavity off, SSIM and mean extra 8-bit warp error)\n");
+        for (const auto& [path, step] : {std::pair{"strafe", CameraPose{0.0025f, 0.0f, 0.0f}},
+                                        std::pair{"dolly", CameraPose{0.0f, 0.0035f, 0.0f}}}) {
+            double flat = 0.0, relief = 0.0, warpError = 0.0;
+            std::string err;
+            const fs::path exportPrefix = o.saveImages ? o.outDir / (std::string("floor-") + path) : fs::path{};
+            if (!MeasureParallaxPath(*dev, step, 3.0f, flat, relief, warpError, exportPrefix, err, true)) {
+                printf("error: %s\n", err.c_str());
+                return 1;
+            }
+            printf("  %-7s SSIM %.6f -> %.6f, extra warp error %+.4f code values\n", path, flat, relief, warpError);
+            check(relief > flat, std::string(path) + ": offset improves SSIM to the displaced floor");
+            check(warpError <= 0.65, std::string(path) + ": floor extra warp error <= 0.65 code values");
         }
     }
 
