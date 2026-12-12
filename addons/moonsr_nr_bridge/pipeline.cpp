@@ -4,6 +4,7 @@
 #include "bridge.h"
 #include "compute_state.h"
 #include "initialize_guides.h"
+#include "shared_motion.h"
 #include "scene_change.h"
 #include <algorithm>
 
@@ -37,11 +38,11 @@ bool WaitFence(ID3D12Fence *fence, uint64_t value, DWORD timeout) {
     return ok;
 }
 } // namespace
-Pipeline::Shared Pipeline::Share(unsigned w, unsigned h) {
+Pipeline::Shared Pipeline::Share(unsigned w, unsigned h, DXGI_FORMAT format) {
     Shared s;
     s.texture.width = w;
     s.texture.height = h;
-    s.texture.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    s.texture.format = format;
     D3D11_TEXTURE2D_DESC d{};
     d.Width = w;
     d.Height = h;
@@ -117,8 +118,6 @@ void Pipeline::Initialize(ID3D11Device *device, unsigned w, unsigned h, Encoding
         if (ww != w || wh != h)
             slot.working = gpu_.Texture(ww, wh, DXGI_FORMAT_R16G16B16A16_FLOAT);
         if (!s.amd) {
-            slot.flowInput = Share(w, h);
-            slot.flowProxy = gpu_.Texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             slot.model = gpu_.Texture(ww, wh, DXGI_FORMAT_R16G16B16A16_FLOAT);
             if (s.passes > 1)
                 slot.modelScratch = gpu_.Texture(ww, wh, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -148,8 +147,7 @@ void Pipeline::Initialize(ID3D11Device *device, unsigned w, unsigned h, Encoding
     }
     scene_.Initialize(gpu_.device.Get(), g_scene_change, sizeof(g_scene_change));
     guides_.Initialize(gpu_.device.Get(), g_initialize_guides, sizeof(g_initialize_guides));
-    const NV_OF_PERF_LEVEL levels[] = {NV_OF_PERF_LEVEL_SLOW, NV_OF_PERF_LEVEL_MEDIUM, NV_OF_PERF_LEVEL_FAST};
-    flow_.Initialize(gpu_, w, h, s.flowGrid, levels[s.flowQuality - 1]);
+    sharedMotion_.Initialize(gpu_.device.Get(), g_shared_motion, sizeof(g_shared_motion));
     auto &rec = slots_[0].prepare;
     rec.Begin(gpu_.fence.Get());
     depth_.Transition(rec.list.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -273,8 +271,13 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     auto &slot = slots_[index];
     cursor_ = (index + 1) % 3;
     ReadTimings(slot);
+    D3D11_TEXTURE2D_DESC guideDesc{};
+    if (flowGuide && flowGuide != frame.original && !amd_) flowGuide->GetDesc(&guideDesc);
+    const bool shared = guideDesc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+    slot.usesSharedMotion = shared;
     const uint64_t now = GetTickCount64();
-    bool reset = reset_ || previous_ < 0 || frame.sequence != lastSequence_ + 1 || now - lastFrameTick_ > 250;
+    bool reset = reset_ || previous_ < 0 || frame.sequence != lastSequence_ + 1 || now - lastFrameTick_ > 250 ||
+                 slots_[previous_].usesSharedMotion != shared;
     // Consume completed scene comparisons without making command submission wait on the GPU.
     // A detected cut resets the next available frame; explicit discontinuities still reset immediately.
     const bool discontinuity = reset;
@@ -310,12 +313,24 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     Check(device11_->CreateShaderResourceView(static_cast<ID3D11Texture2D *>(frame.original), &sd, &original),
           "View current original");
     ComPtr<ID3D11ShaderResourceView> guide;
-    if (flowGuide && flowGuide != frame.original && !amd_) {
-        D3D11_TEXTURE2D_DESC gd{};
-        flowGuide->GetDesc(&gd);
-        if (gd.Width != td.Width || gd.Height != td.Height || gd.Format != td.Format)
-            throw std::runtime_error("NR flow guide must match input dimensions and format");
-        Check(device11_->CreateShaderResourceView(flowGuide, &sd, &guide), "View original flow guide");
+    if (guideDesc.Format != DXGI_FORMAT_UNKNOWN) {
+        const auto& gd = guideDesc;
+        if (shared) {
+            if (gd.Width < 2 || gd.Height % 2 != 1 || gd.MipLevels != 1 || gd.ArraySize != 1 || gd.SampleDesc.Count != 1)
+                throw std::runtime_error("Invalid shared NR motion field");
+            if (slot.sharedMotion.texture.width != gd.Width || slot.sharedMotion.texture.height != gd.Height)
+                slot.sharedMotion = Share(gd.Width, gd.Height, gd.Format);
+            ctx->CopyResource(slot.sharedMotion.texture11.Get(), flowGuide);
+        } else {
+            if (gd.Width != td.Width || gd.Height != td.Height || gd.Format != td.Format)
+                throw std::runtime_error("NR flow guide must match input dimensions and format");
+            Check(device11_->CreateShaderResourceView(flowGuide, &sd, &guide), "View original flow guide");
+        }
+    }
+    if (!amd_ && !shared && !flowInitialized_) {
+        const NV_OF_PERF_LEVEL levels[] = {NV_OF_PERF_LEVEL_SLOW, NV_OF_PERF_LEVEL_MEDIUM, NV_OF_PERF_LEVEL_FAST};
+        flow_.Initialize(gpu_, metrics_.width, metrics_.height, settings_.flowGrid, levels[settings_.flowQuality - 1]);
+        flowInitialized_ = true;
     }
     ComPtr<ID3D11UnorderedAccessView> target;
     Check(device11_->CreateUnorderedAccessView(static_cast<ID3D11Texture2D *>(frame.output), nullptr, &target),
@@ -323,7 +338,13 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     ComputeStateGuard guard(ctx);
     Copy(ctx, original.Get(), slot.input.uav.Get());
     slot.separateFlowGuide = guide != nullptr;
-    if (guide) Copy(ctx, guide.Get(), slot.flowInput.uav.Get());
+    if (guide) {
+        if (!slot.flowProxy.object) {
+            slot.flowInput = Share(metrics_.width, metrics_.height);
+            slot.flowProxy = gpu_.Texture(metrics_.width, metrics_.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        }
+        Copy(ctx, guide.Get(), slot.flowInput.uav.Get());
+    }
     const uint64_t transfer = ++transferValue_;
     Check(context->Signal(capture11_.Get(), transfer), "Signal original capture");
     ctx->Flush();
@@ -340,7 +361,7 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     if (amd_) {
         ConvertAmdColour(prep, working, amdLinear_, false);
         amd_->RecordInput(prep, amdLinear_, settings_.model, settings_.passes);
-    } else {
+    } else if (!shared) {
         if (slot.separateFlowGuide) {
             composition_.Encode(gpu_, prep, slot.flowInput.texture, slot.flowProxy, encoding_, settings);
             slot.flowInput.texture.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_COMMON);
@@ -348,12 +369,24 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
         flow_.Prepare(gpu_, prep, slot.FlowProxy(), index);
     }
     slot.hasSceneSummary = !amd_ && !discontinuity;
-    if (slot.hasSceneSummary) {
+    if (shared) {
+        auto& inputMotion = slot.sharedMotion.texture;
+        inputMotion.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        slot.motion.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        slot.summary.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const unsigned constants[] = {slot.motion.width, slot.motion.height, unsigned(reset), 0};
+        sharedMotion_.Dispatch(gpu_.device.Get(), prep, constants, sizeof(constants), {&inputMotion},
+                               {&slot.motion, &slot.summary}, (slot.motion.width + 7) / 8, (slot.motion.height + 7) / 8);
+        inputMotion.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_COMMON);
+    }
+    if (slot.hasSceneSummary && !shared) {
         slot.summary.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         auto& previousGuide = slots_[previous_].FlowProxy();
         previousGuide.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         scene_.Dispatch(gpu_.device.Get(), prep, nullptr, 0, {&slot.FlowProxy(), &previousGuide}, {&slot.summary},
                         1, 1);
+    }
+    if (slot.hasSceneSummary) {
         slot.summary.Transition(prep.list.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
         prep.list->CopyBufferRegion(slot.readback.object.Get(), 0, slot.summary.object.Get(), 0, 8);
     }
@@ -361,12 +394,12 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     const uint64_t ready = gpu_.Submit(prep);
     if (amd_) {
         amd_->Enqueue(gpu_);
-    } else {
+    } else if (!shared) {
         flow_.Execute(gpu_, index, previous_ < 0 ? unsigned(index) : unsigned(previous_), reset, ready);
     }
     auto &finish = slot.finish;
     finish.Begin(gpu_.fence.Get());
-    if (!amd_) flow_.Convert(gpu_, finish, slot.motion, reset);
+    if (!amd_ && !shared) flow_.Convert(gpu_, finish, slot.motion, reset);
     finish.list->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query + 2);
     Resource amdOutput;
     Resource* result = &slot.model;

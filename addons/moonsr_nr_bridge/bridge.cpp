@@ -273,6 +273,9 @@ extern "C" MOONSR_NR_BRIDGE_EXPORT const MoonSrNrBridgeApi* MoonSR_NrBridge_GetA
     if (version == MOONSR_NR_BRIDGE_SUPERLITE_VERSION) return &superliteApi;
     return version == MOONSR_NR_BRIDGE_API_VERSION ? &api : nullptr;
 }
+extern "C" MOONSR_NR_BRIDGE_EXPORT uint32_t MoonSR_NrBridge_SupportsSharedMotion() {
+    return 1;
+}
 extern "C" MOONSR_NR_BRIDGE_EXPORT MoonSrNrBridgeResult MoonSR_NrBridge_UpdateSettings(
     void* instance, const MoonSrNrBridgeConfig* settings, const wchar_t** error) {
     if (!instance || !settings || !ValidConfig(*settings) || !ValidSettings(*settings))

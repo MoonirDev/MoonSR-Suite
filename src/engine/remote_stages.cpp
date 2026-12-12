@@ -31,8 +31,8 @@ class RemoteFrameGeneratorFull final : public FrameGenerator {
 public:
     RemoteFrameGeneratorFull(GpuDevice& main, GpuDevice& remote) : main_(main), remote_(remote) {}
 
-    bool Init(std::wstring& error) {
-        inner_ = FrameGenerator::Create(remote_, error);
+    bool Init(std::wstring& error, bool sharedMotion) {
+        inner_ = FrameGenerator::Create(remote_, error, sharedMotion);
         if (!inner_) return false;
         up_ = CrossAdapterLink::Create(main_, remote_, error);
         if (!up_) return false;
@@ -49,7 +49,15 @@ public:
         inner_->SetSettings(s);
     }
 
-    bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override {
+    bool PushFrame(ID3D11Texture2D* src, const RectI& rect, int64_t qpc) override {
+        return Push(src, rect, qpc, nullptr);
+    }
+
+    bool PushFrameWithMotion(ID3D11Texture2D* src, const RectI& rect, int64_t qpc, const MotionSample& motion) override {
+        return Push(src, rect, qpc, &motion);
+    }
+
+    bool Push(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc, const MotionSample* motion) {
         pushed_ = false;
         if (!src || srcRect.Empty()) return false;
         const Size size{static_cast<uint32_t>(srcRect.Width()), static_cast<uint32_t>(srcRect.Height())};
@@ -60,7 +68,10 @@ public:
         std::wstring error;
         ID3D11Texture2D* remoteFrame = up_->Transfer(src, srcRect, error);
         if (!remoteFrame) return Fail(error);
-        if (!inner_->PushFrame(remoteFrame, RectI{0, 0, srcRect.Width(), srcRect.Height()}, qpc)) return false;
+        const RectI full{0, 0, srcRect.Width(), srcRect.Height()};
+        const bool pushed = motion ? inner_->PushFrameWithMotion(remoteFrame, full, qpc, *motion)
+                                   : inner_->PushFrame(remoteFrame, full, qpc);
+        if (!pushed) return false;
         // Keep the real frame on the main device too: RealFrame() must not cross back.
         newest_ ^= 1u;
         const D3D11_BOX box{static_cast<UINT>(srcRect.left), static_cast<UINT>(srcRect.top), 0,
@@ -321,6 +332,7 @@ public:
     }
 
     bool SupportsLiveSettings() const override { return inner_->SupportsLiveSettings(); }
+    bool SupportsSharedMotion() const override { return inner_->SupportsSharedMotion(); }
     bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) override {
         return inner_->UpdateSettings(settings, error);
     }
@@ -386,7 +398,7 @@ private:
 
 // Pipe protocol between HostedNeuralBridge and NeuralHost. Both ends are built from this file; the version and the
 // fixed message sizes guard against a stale MoonSR_NrHost.exe beside a newer executable.
-constexpr uint32_t kHostProtocol = 4;
+constexpr uint32_t kHostProtocol = 5;
 enum class HostOp : uint32_t { Create = 1, Update = 2, Process = 3, Quit = 4 };
 struct HostRequest {
     uint32_t protocol = kHostProtocol;
@@ -406,6 +418,7 @@ struct HostRequest {
 struct HostReply {
     uint32_t ok = 0;
     uint32_t liveSettings = 0;
+    uint32_t sharedMotion = 0;
     uint32_t signalled = 0; // Process: the helper's context signals fromHost = fenceValue after all of its work
     int32_t width = 0, height = 0;
     wchar_t error[512]{};
@@ -559,6 +572,7 @@ public:
         if (!Transact(create, reply, error, kHostSlowTimeoutMs)) return false;
         if (!reply.ok) return Fail(error, reply.error);
         live_ = reply.liveSettings != 0;
+        sharedMotion_ = reply.sharedMotion != 0;
         if (sameGpu_)
             MSR_LOG_INFO(L"Neural rendering runs on '{}' (the main GPU) in a helper process", remote_.Info().name);
         else
@@ -568,6 +582,7 @@ public:
     }
 
     bool SupportsLiveSettings() const override { return live_; }
+    bool SupportsSharedMotion() const override { return sharedMotion_; }
 
     bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) override {
         HostRequest update;
@@ -873,6 +888,7 @@ private:
     bool texturesChanged_ = false;
     bool slowNext_ = true; // the first frame creates the model's features
     bool live_ = false;
+    bool sharedMotion_ = false;
     bool broken_ = false;
 };
 
@@ -886,6 +902,7 @@ public:
         : main_(main), nr_(nr), inner_(std::move(inner)), modelPath_(modelPath), settings_(settings) {}
 
     bool SupportsLiveSettings() const override { return inner_ && inner_->SupportsLiveSettings(); }
+    bool SupportsSharedMotion() const override { return inner_ && inner_->SupportsSharedMotion(); }
 
     bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) override {
         settings_ = settings;
@@ -994,6 +1011,7 @@ private:
         if (!bridge_) return SetReplyError(reply, error);
         reply.ok = 1;
         reply.liveSettings = bridge_->SupportsLiveSettings() ? 1u : 0u;
+        reply.sharedMotion = bridge_->SupportsSharedMotion() ? 1u : 0u;
     }
 
     void Update(const HostRequest& request, HostReply& reply) {
@@ -1073,9 +1091,9 @@ private:
 } // namespace
 
 std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuDevice& remote, bool drawOnMain,
-                                                           std::wstring& error, bool* drawsOnMain) {
+                                                           std::wstring& error, bool* drawsOnMain, bool sharedMotion) {
     if (drawsOnMain) *drawsOnMain = false;
-    if (drawOnMain) {
+    if (drawOnMain && !sharedMotion) {
         auto split = std::make_unique<RemoteFrameGenerator>(main, remote);
         if (split->Init(error)) {
             MSR_LOG_INFO(L"Frame generation: interpolated frames are drawn on '{}'", main.Info().name);
@@ -1087,7 +1105,7 @@ std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuD
         error.clear();
     }
     auto full = std::make_unique<RemoteFrameGeneratorFull>(main, remote);
-    if (!full->Init(error)) return nullptr;
+    if (!full->Init(error, sharedMotion)) return nullptr;
     MSR_LOG_INFO(L"Frame generation: interpolated frames are drawn on '{}'", remote.Info().name);
     return full;
 }

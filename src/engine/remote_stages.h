@@ -43,7 +43,7 @@ class GpuDevice;
 // Both devices must outlive the generator. If drawing on the main GPU cannot be set up, it draws on the remote one;
 // `drawsOnMain` (optional) receives which one it is.
 std::unique_ptr<FrameGenerator> CreateRemoteFrameGenerator(GpuDevice& main, GpuDevice& remote, bool drawOnMain,
-                                                           std::wstring& error, bool* drawsOnMain = nullptr);
+                                                           std::wstring& error, bool* drawsOnMain = nullptr, bool sharedMotion = false);
 
 // `inner` was created on `remote`. Both devices must outlive the returned bridge.
 std::unique_ptr<NeuralBridge> CreateRemoteNeuralBridge(GpuDevice& main, GpuDevice& remote,

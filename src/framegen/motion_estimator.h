@@ -93,11 +93,28 @@ struct MotionFieldView {
     uint32_t sceneCutIndex = 0;
 };
 
+// Pair metadata and device-local views, in the pixel coordinates of a consumer's content rectangle.
+struct MotionSample {
+    FramePairInfo pair;
+    MotionFieldView field;
+    FrameGenAcceleration acceleration = FrameGenAcceleration::None;
+};
+
+// Capture-grid signed relative inverse depth, confidence, independent motion, and distance suppression.
+// The depth is scene-local and can be unknown (zero confidence). Views sample normalized content UVs
+// after multiplying by uvScale to account for the partial final cell.
+struct MotionDepthView {
+    ID3D11ShaderResourceView* current = nullptr;
+    ID3D11ShaderResourceView* previous = nullptr;
+    float uvScale[2]{};
+};
+
 // Use from the thread that owns the device's immediate context.
 class MotionEstimator {
 public:
     // GPU-only consumers may omit CPU statistics readback. The GPU field and cut flag are still produced.
     static std::unique_ptr<MotionEstimator> Create(GpuDevice& device, std::wstring& error, bool readbackStats = true);
+    static std::unique_ptr<MotionEstimator> CreateFrameHistory(GpuDevice& device, std::wstring& error);
     virtual ~MotionEstimator() = default;
 
     virtual void SetSettings(const FrameGenSettings& settings) = 0;
@@ -106,6 +123,9 @@ public:
     // afterwards) and analyses the (previous, newest) pair. A size change resets the history.
     // `qpc` is the frame's capture time. Returns false on a D3D failure (see log).
     virtual bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) = 0;
+
+    virtual bool PushFrameWithMotion(ID3D11Texture2D*, const RectI&, int64_t, const MotionSample&) { return false; }
+    virtual ID3D11ShaderResourceView* RealFrameSrv(uint32_t) const { return nullptr; }
 
     // Drops all history (e.g. after a pipeline reset).
     virtual void Reset() = 0;

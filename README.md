@@ -123,6 +123,10 @@ Binaries are written to `build\main\bin`:
 
 ## Releases
 
+- **1.3.5** (2026-12-12) shares one motion estimate per capture pair across Frame Generation, MoonSR upscaling,
+  Temporal AA, Smart Parallax, and the bundled NVIDIA bridge when compatible. Smart Parallax and MoonSR upscaling
+  also reuse relative depth estimated from capture motion.
+
 - **1.3.4** (2026-12-12). Smart Parallax improves surface displacement, filters strong highlights and distant surfaces, and protects the HUD earlier.
 - **1.3.2** (2026-12-05). NR Superlite adds four quality presets that scale the selected Working resolution. It uses
   the full-size input to guide reconstruction. On NVIDIA, Superlite also reduces accumulated brightness shifts

@@ -232,7 +232,9 @@ public:
         if (tierChanged || scaleChanged) Reset(); // history of a different band-pass is not reusable
     }
 
-    bool Analyse(ID3D11Texture2D* capture, const RectI& rect, const MotionFieldView* motion, int64_t qpc) override {
+    bool Analyse(ID3D11Texture2D* capture, const RectI& rect, const MotionFieldView* motion, int64_t qpc,
+                 const MotionDepthView* depth) override {
+        if (lastQpc_ && (qpc <= lastQpc_ || QpcToMs(qpc - lastQpc_) > 250.0)) Reset();
         if (!capture || rect.Empty() || rect.left < 0 || rect.top < 0) return false;
         if (settings_.tier == ReliefTier::Off) return false;
         D3D11_TEXTURE2D_DESC cd{};
@@ -280,7 +282,10 @@ public:
         motionFlow_ = motionValid_ ? motion->flow : nullptr; // kept (AddRef) for Apply of generated frames
         motionCells_ = motionValid_ ? motion->cells : Size{};
         motionCellPx_ = motionValid_ ? motion->cellSizePx : 0.0f;
-        const bool useDepth = settings_.tier == ReliefTier::MotionDepth && motionValid_ && EnsureMotionDepth(motionCells_);
+        const bool wantDepth = settings_.tier == ReliefTier::MotionDepth && motionValid_;
+        const bool useDepth = wantDepth && (depth ? depth->current && EnsureDepthApply() : EnsureMotionDepth(motionCells_));
+        sharedDepthCurrent_ = useDepth && depth ? depth->current : nullptr;
+        sharedDepthPrevious_ = useDepth && depth ? depth->previous : nullptr;
 
         AnalyseCB c{};
         c.srcOffset[0] = srcOffset[0];
@@ -300,7 +305,7 @@ public:
                   (settings_.autoDisable ? kFlagAuto : 0) | (motionValid_ ? kFlagMotion : 0) |
                   (motionValid_ && motion->stats ? kFlagMotionCut : 0) | (resetPending_ ? kFlagReset : 0);
         ID3D11ShaderResourceView* motionHud = motionValid_ && settings_.protectHud ? motion->staticMask : nullptr;
-        depthHistoryValid_ = useDepth && depthAnalysed_ && !resetPending_;
+        depthHistoryValid_ = useDepth && !resetPending_ && (depth ? sharedDepthPrevious_ != nullptr : depthAnalysed_);
         if (depthHistoryValid_) c.flags |= kFlagDepthHistory;
         c.sceneCutIndex = motionValid_ ? motion->sceneCutIndex : 0;
         if (motionValid_) {
@@ -339,7 +344,7 @@ public:
                   p_[cur_].srv.Get(), heightEdge_.srv.Get()},
                  {h_[cur_].uav.Get()}, gFullX, gFullY);
         depthAnalysed_ = useDepth;
-        if (useDepth) {
+        if (useDepth && !depth) {
             Dispatch(csMotionFit_.Get(), {motionFlow_.Get(), p_[cur_].srv.Get()}, {motionFit_.uav.Get(), state_.uav.Get()}, 1, 1);
             Dispatch(csMotionDepth_.Get(), {motionFlow_.Get(), motionFit_.srv.Get(), motionDepth_[prev].srv.Get(), state_.srv.Get()},
                      {motionDepth_[cur_].uav.Get()}, (motionCells_.width + 7) / 8, (motionCells_.height + 7) / 8);
@@ -448,10 +453,10 @@ public:
             const uint32_t prev = cur_ ^ 1u;
             ID3D11ShaderResourceView* srvs[] = {src, h_[cur_].srv.Get(), p_[cur_].srv.Get(), state_.srv.Get(),
                                                hasMotion ? motionFlow_.Get() : nullptr,
-                                               depth ? motionDepth_[cur_].srv.Get() : nullptr,
+                                               depth ? (sharedDepthCurrent_ ? sharedDepthCurrent_.Get() : motionDepth_[cur_].srv.Get()) : nullptr,
                                                historyValid_ ? h_[prev].srv.Get() : nullptr,
                                                historyValid_ ? p_[prev].srv.Get() : nullptr,
-                                               depth && depthHistoryValid_ ? motionDepth_[prev].srv.Get() : nullptr,
+                                               depth && depthHistoryValid_ ? (sharedDepthCurrent_ ? sharedDepthPrevious_.Get() : motionDepth_[prev].srv.Get()) : nullptr,
                                                c.hasSelection ? selection : nullptr};
             ctx->PSSetShaderResources(0, static_cast<UINT>(std::size(srvs)), srvs);
             ctx->PSSetConstantBuffers(0, 1, cbApply_.GetAddressOf());
@@ -473,6 +478,8 @@ public:
         depthHistoryValid_ = false;
         historyValid_ = false;
         motionFlow_.Reset();
+        sharedDepthCurrent_.Reset();
+        sharedDepthPrevious_.Reset();
         lastQpc_ = 0;
     }
 
@@ -491,8 +498,8 @@ public:
         std::wstring why;
         if (settings_.tier == ReliefTier::MotionDepth && !depthAnalysed_)
             why = depthFailed_ ? L"Motion depth resources unavailable. Using Parallax."
-                               : L"Compatible frame-generation motion is unavailable. Using Parallax.";
-        else if (depthAnalysed_ && haveState && stateVals_[kMotionFit] > 2.5f && stateVals_[kCut] < 0.5f)
+                               : L"Motion depth is unavailable. Using Parallax.";
+        else if (depthAnalysed_ && !sharedDepthCurrent_ && haveState && stateVals_[kMotionFit] > 2.5f && stateVals_[kCut] < 0.5f)
             why = L"Motion depth is waiting for reliable flow.";
         auto add = [&why](const wchar_t* s) {
             if (!why.empty()) why += L' ';
@@ -581,6 +588,21 @@ private:
         return hr;
     }
 
+    bool EnsureDepthApply() {
+        if (depthFailed_) return false;
+        if (psMotionDepth_[0] && psMotionDepth_[1]) return true;
+        auto* d = device_.Device();
+        HRESULT hr = d->CreatePixelShader(g_ps_relief_motion_apply, sizeof(g_ps_relief_motion_apply), nullptr, &psMotionDepth_[0]);
+        if (SUCCEEDED(hr))
+            hr = d->CreatePixelShader(g_ps_relief_motion_apply_filtered, sizeof(g_ps_relief_motion_apply_filtered),
+                                      nullptr, &psMotionDepth_[1]);
+        if (FAILED(hr)) {
+            depthFailed_ = true;
+            MSR_LOG_WARN(L"Smart parallax: Motion depth apply shader failed ({}); using Parallax", HrToString(hr));
+        }
+        return !depthFailed_;
+    }
+
     bool EnsureMotionDepth(Size cells) {
         if (depthFailed_) return false;
         if (cells == depthCells_) return true;
@@ -591,10 +613,7 @@ private:
             hr = d->CreateComputeShader(g_cs_relief_motion_fit, sizeof(g_cs_relief_motion_fit), nullptr, &csMotionFit_);
             if (SUCCEEDED(hr))
                 hr = d->CreateComputeShader(g_cs_relief_motion_depth, sizeof(g_cs_relief_motion_depth), nullptr, &csMotionDepth_);
-            if (SUCCEEDED(hr))
-                hr = d->CreatePixelShader(g_ps_relief_motion_apply, sizeof(g_ps_relief_motion_apply), nullptr, &psMotionDepth_[0]);
-            if (SUCCEEDED(hr))
-                hr = d->CreatePixelShader(g_ps_relief_motion_apply_filtered, sizeof(g_ps_relief_motion_apply_filtered), nullptr, &psMotionDepth_[1]);
+            if (SUCCEEDED(hr) && !EnsureDepthApply()) hr = E_FAIL;
             if (SUCCEEDED(hr)) hr = CreateRawBuffer(kDepthFitBytes, motionFit_);
         }
         for (Tex& depth : motionDepth_)
@@ -819,7 +838,7 @@ private:
     uint32_t cur_ = 0;
     bool resetPending_ = true, historyValid_ = false;
 
-    ComPtr<ID3D11ShaderResourceView> motionFlow_;
+    ComPtr<ID3D11ShaderResourceView> motionFlow_, sharedDepthCurrent_, sharedDepthPrevious_;
     Size motionCells_;
     float motionCellPx_ = 0.0f;
     bool motionValid_ = false;

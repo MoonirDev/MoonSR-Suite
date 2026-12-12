@@ -2,6 +2,7 @@
 #include "engine/frame_pacing.h"
 #include "engine/gpu_priority.h"
 #include "engine/remote_stages.h"
+#include "engine/shared_motion.h"
 
 #include "capture/capture_source.h"
 #include "core/log.h"
@@ -91,32 +92,36 @@ struct Engine::Impl {
     GpuDevice* fgDevice = nullptr;
     GpuDevice* nrDevice = nullptr;
     GpuDevice* reliefDevice = nullptr; // null when disabled, otherwise owns the relief context
-    std::unique_ptr<GpuDevice> ownedReliefDevice;
+    std::shared_ptr<GpuDevice> ownedReliefDevice;
     GpuDevice* aaDevice = nullptr;     // null when anti-aliasing is off, otherwise its own context
-    std::unique_ptr<GpuDevice> ownedAaDevice;
+    std::shared_ptr<GpuDevice> ownedAaDevice;
     // The adapter driving the output monitor (the "Auto" GPU, also where MoonSR.exe's Direct2D UI device lives).
     // NVIDIA neural rendering anywhere else runs in a helper process (see StartNeural).
     LUID outputMonitorAdapter{};
     bool fgIsRemote = false;
+    std::unique_ptr<SharedMotion> sharedMotion;
     GpuDevice& NrDevice() { return nrDevice ? *nrDevice : *device; }
+    bool UsesNvidiaNeuralRuntime() { return NrDevice().Info().vendor == Vendor::Nvidia; }
 
     std::unique_ptr<FrameGenerator> CreateGenerator(std::wstring& error) {
         fgIsRemote = fgDevice != nullptr;
-        return fgIsRemote ? CreateRemoteFrameGenerator(*device, *fgDevice, false, error) : FrameGenerator::Create(*device, error);
+        return fgIsRemote ? CreateRemoteFrameGenerator(*device, *fgDevice, false, error, nullptr, true)
+                          : FrameGenerator::Create(*device, error, true);
     }
 
     MotionEstimator* PushAlsrMotion(ID3D11Texture2D* input, const RectI& rect, int64_t qpc) {
         if (!alsrMotion && !alsrMotionFailed) {
             std::wstring error;
-            alsrMotion = MotionEstimator::Create(*device, error);
+            alsrMotion = MotionEstimator::CreateFrameHistory(*device, error);
             if (!alsrMotion) {
                 alsrMotionFailed = true;
-                MSR_LOG_ERROR(L"MoonSR motion estimator unavailable: {}", error);
+                MSR_LOG_ERROR(L"MoonSR colour history unavailable: {}", error);
             }
         }
         if (!alsrMotion) return nullptr;
-        alsrMotion->SetSettings(alsrMotionSettings);
-        if (alsrMotion->PushFrame(input, rect, qpc)) return alsrMotion.get();
+        const Size size{static_cast<uint32_t>(rect.Width()), static_cast<uint32_t>(rect.Height())};
+        const auto motion = sharedMotion ? sharedMotion->ForStage(*device, size, alsrProtectHud) : MotionSample{};
+        if (alsrMotion->PushFrameWithMotion(input, rect, qpc, motion)) return alsrMotion.get();
         alsrMotion->Reset();
         return nullptr;
     }
@@ -153,6 +158,8 @@ struct Engine::Impl {
     bool neuralChangedLive = false;
     bool neuralReset = true;
     bool neuralScheduledGuide = false;
+    int64_t neuralMotionPairQpc = 0;
+    float neuralMotionPhase = 1.0f;
     uint64_t neuralSequence = 0;
     RectI neuralRect{};
     int64_t neuralQpc = 0;
@@ -276,13 +283,34 @@ struct Engine::Impl {
     enum class NeuralGuide { InputCapture, PreservedCapture, ScheduledFrame };
 
     bool NeuralProcess(ID3D11Texture2D*& tex, RectI& rect, int64_t qpc, const PictureSettings& picture,
-                       std::wstring& error, NeuralGuide guideSource) {
+                       std::wstring& error, NeuralGuide guideSource, float phase = 1.0f) {
         ID3D11Texture2D* guide = nullptr;
-        const bool nvidia = NrDevice().Info().vendor == Vendor::Nvidia;
+        const bool nvidia = UsesNvidiaNeuralRuntime();
         const bool scheduledGuide = guideSource == NeuralGuide::ScheduledFrame;
-        if (nvidia && neuralScheduledGuide != scheduledGuide)
+        const bool usesSharedMotion = nvidia && neural->SupportsSharedMotion() && sharedMotion;
+        const auto pair = usesSharedMotion ? sharedMotion->Pair() : FramePairInfo{};
+        if (usesSharedMotion) {
+            const int64_t captureQpc = scheduledGuide ? pendingRealArrivalQpc : qpc;
+            float previousPhase = 0.0f;
+            bool compatible = false;
+            if (pair.valid && pair.currQpc == captureQpc) {
+                if (neuralMotionPairQpc == pair.currQpc) {
+                    previousPhase = neuralMotionPhase;
+                    compatible = phase > previousPhase;
+                } else {
+                    compatible = neuralMotionPairQpc == pair.prevQpc && neuralMotionPhase == 1.0f;
+                }
+            }
+            neuralReset = neuralReset || !compatible || pair.sceneCut;
+            guide = sharedMotion->NeuralGuide(phase, previousPhase, compatible);
+            if (!guide) {
+                error = L"Could not prepare the shared neural motion guide.";
+                return false;
+            }
+        } else if (nvidia && neuralScheduledGuide != scheduledGuide) {
             neuralReset = true;
-        if (nvidia && guideSource == NeuralGuide::PreservedCapture) {
+        }
+        if (nvidia && !usesSharedMotion && guideSource == NeuralGuide::PreservedCapture) {
             const Size size{static_cast<uint32_t>(rect.Width()), static_cast<uint32_t>(rect.Height())};
             if (neuralOriginal && neuralOriginalSize == size) {
                 guide = neuralOriginal.Get();
@@ -301,6 +329,10 @@ struct Engine::Impl {
         neuralCallMsMax = std::max(neuralCallMsMax, ms);
         neuralReset = false;
         neuralScheduledGuide = scheduledGuide;
+        if (usesSharedMotion) {
+            neuralMotionPairQpc = scheduledGuide ? pendingRealArrivalQpc : qpc;
+            neuralMotionPhase = phase;
+        }
         tex = result; rect = resultRect;
         return true;
     }
@@ -363,9 +395,8 @@ struct Engine::Impl {
     bool pendingAaDone = false;
     AaSettings appliedAa;
     ScaleSettings aaScaleSettings;
-    std::unique_ptr<MotionEstimator> aaMotion;
-    bool aaMotionFailed = false;
     bool aaRealFrame = true;
+    int64_t lastAaFrameQpc = 0;
     int64_t aaFrameQpc = 0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> aaSceneOutput; // reused for cursor-only redraws
     bool aaScenePrepared = false;
@@ -410,6 +441,7 @@ struct Engine::Impl {
         reliefUpload.reset();
         reliefCaptureUpload.reset();
         reliefDownload.reset();
+        if (sharedMotion && ownedReliefDevice && reliefDevice != aaDevice) sharedMotion->ForgetDevice(reliefDevice);
         reliefDevice = nullptr;
         ownedReliefDevice.reset();
         reliefCopyFailed = reliefCopyProblem = false;
@@ -418,7 +450,7 @@ struct Engine::Impl {
         reliefPhase = 1.0f;
         appliedRelief = ReliefSettings{};
         sceneSrv.Reset();
-        if (!cursor && !aaInScene) { // the scene texture existed only for relief
+        if (!WantScene()) {
             sceneRtv.Reset();
             scene.Reset();
             sceneSize = {};
@@ -426,24 +458,31 @@ struct Engine::Impl {
         }
     }
 
-    bool StartRelief(std::wstring& error) {
-        const LUID requested = config.stageAdapters.relief;
+    GpuDevice* ResolveFilterDevice(const LUID& requested, const std::shared_ptr<GpuDevice>& otherFilter,
+                                   std::shared_ptr<GpuDevice>& owned, std::wstring& error) {
         const LUID luid = LuidIsZero(requested) ? outputMonitorAdapter : requested;
-        reliefDevice = device.get();
-        if (!LuidIsZero(luid) && !LuidEqual(luid, device->Info().luid)) {
-            for (const auto& d : extraDevices)
-                if (LuidEqual(luid, d->Info().luid)) reliefDevice = d.get();
-            if (reliefDevice == device.get()) {
-                ownedReliefDevice = GpuDevice::Create(&luid, error);
-                if (!ownedReliefDevice && !LuidIsZero(requested)) return false;
-                if (ownedReliefDevice) {
-                    reliefDevice = ownedReliefDevice.get();
-                    wchar_t value[16]{};
-                    const DWORD len = GetEnvironmentVariableW(L"MOONSR_GPU_PRIORITY", value, 16);
-                    if (!len || len >= 16 || _wcsicmp(value, L"normal") != 0) RaiseGpuPriority(reliefDevice->Device());
-                }
-            }
+        if (LuidIsZero(luid) || LuidEqual(luid, device->Info().luid)) return device.get();
+        for (const auto& d : extraDevices)
+            if (LuidEqual(luid, d->Info().luid)) return d.get();
+        if (otherFilter && LuidEqual(luid, otherFilter->Info().luid)) {
+            owned = otherFilter;
+            return owned.get();
         }
+        owned = GpuDevice::Create(&luid, error);
+        if (!owned) {
+            if (!LuidIsZero(requested)) return nullptr;
+            error.clear();
+            return device.get();
+        }
+        wchar_t value[16]{};
+        const DWORD len = GetEnvironmentVariableW(L"MOONSR_GPU_PRIORITY", value, 16);
+        if (!len || len >= 16 || _wcsicmp(value, L"normal") != 0) RaiseGpuPriority(owned->Device());
+        return owned.get();
+    }
+
+    bool StartRelief(std::wstring& error) {
+        reliefDevice = ResolveFilterDevice(config.stageAdapters.relief, ownedAaDevice, ownedReliefDevice, error);
+        if (!reliefDevice) return false;
         if (reliefDevice != device.get()) {
             // The original capture and the stage input can have different sizes. Keep separate
             // transfer caches so a stage after upscaling does not recreate resources every frame.
@@ -501,8 +540,7 @@ struct Engine::Impl {
         reliefCopyProblem = true;
     }
 
-    // Borrow capture-size frame-generation motion on the same device.
-    void ReliefAnalyse(const CapturedFrame& frame, const MotionFieldView* motion) {
+    void ReliefAnalyse(const CapturedFrame& frame) {
         if (!relief) return;
         reliefFrameSelection.Reset();
         reliefUsesFrameGenFlow = false;
@@ -517,10 +555,13 @@ struct Engine::Impl {
                 return;
             }
             rect = {0, 0, rect.Width(), rect.Height()};
-            motion = nullptr; // a main-device SRV cannot be bound on the relief GPU
         }
-        reliefUsesFrameGenFlow = motion != nullptr;
-        reliefAnalysed = relief->Analyse(input, rect, motion, frame.captureQpc);
+        const auto motion = sharedMotion ? sharedMotion->ForStage(*reliefDevice, sharedMotion->CaptureSize(),
+                                                                 appliedRelief.protectHud) : MotionSample{};
+        const auto depth = sharedMotion && appliedRelief.tier == ReliefTier::MotionDepth
+            ? sharedMotion->DepthForStage(*reliefDevice) : MotionDepthView{};
+        reliefAnalysed = relief->Analyse(input, rect, motion.field.valid ? &motion.field : nullptr, frame.captureQpc, &depth);
+        if (!reliefAnalysed) ResetReliefHistory();
     }
 
     bool EnsureReliefTargets(Size size, DXGI_FORMAT format) {
@@ -615,7 +656,6 @@ struct Engine::Impl {
     void ReleaseAa() {
         if (aa && scale) scale->ResetSourceCache();
         aa.reset();
-        aaMotion.reset();
         aaSceneOutput.Reset();
         aaInputSrv.Reset();
         aaInput.Reset();
@@ -627,15 +667,16 @@ struct Engine::Impl {
         aaFormat = DXGI_FORMAT_UNKNOWN;
         aaUpload.reset();
         aaDownload.reset();
+        if (sharedMotion && ownedAaDevice && aaDevice != reliefDevice) sharedMotion->ForgetDevice(aaDevice);
         aaDevice = nullptr;
         ownedAaDevice.reset();
         aaCopyFailed = aaCopyProblem = false;
         aaInScene = false;
         pendingAaDone = false;
-        aaMotionFailed = false;
+        lastAaFrameQpc = 0;
         aaScenePrepared = false;
         appliedAa = AaSettings{};
-        if (!cursor && !reliefInScene) {
+        if (!WantScene()) {
             sceneSrv.Reset();
             sceneRtv.Reset();
             scene.Reset();
@@ -645,23 +686,8 @@ struct Engine::Impl {
     }
 
     bool StartAa(std::wstring& error) {
-        const LUID requested = config.stageAdapters.antiAliasing;
-        const LUID luid = LuidIsZero(requested) ? outputMonitorAdapter : requested;
-        aaDevice = device.get();
-        if (!LuidIsZero(luid) && !LuidEqual(luid, device->Info().luid)) {
-            for (const auto& d : extraDevices)
-                if (LuidEqual(luid, d->Info().luid)) aaDevice = d.get();
-            if (aaDevice == device.get()) {
-                ownedAaDevice = GpuDevice::Create(&luid, error);
-                if (!ownedAaDevice && !LuidIsZero(requested)) return false;
-                if (ownedAaDevice) {
-                    aaDevice = ownedAaDevice.get();
-                    wchar_t value[16]{};
-                    const DWORD len = GetEnvironmentVariableW(L"MOONSR_GPU_PRIORITY", value, 16);
-                    if (!len || len >= 16 || _wcsicmp(value, L"normal") != 0) RaiseGpuPriority(aaDevice->Device());
-                }
-            }
-        }
+        aaDevice = ResolveFilterDevice(config.stageAdapters.antiAliasing, ownedReliefDevice, ownedAaDevice, error);
+        if (!aaDevice) return false;
         if (aaDevice != device.get()) {
             aaUpload = CrossAdapterLink::Create(*device, *aaDevice, error);
             if (!aaUpload) return false;
@@ -697,8 +723,7 @@ struct Engine::Impl {
         }
         if (aa && !(requested == appliedAa)) {
             aa->SetSettings(requested);
-            aaMotion.reset();
-            aaMotionFailed = false;
+            lastAaFrameQpc = 0;
             appliedAa = requested;
         }
     }
@@ -707,10 +732,23 @@ struct Engine::Impl {
         if (!aaCopyFailed) MSR_LOG_WARN(L"Anti-aliasing frame transfer or target failed: {}", error);
         aaCopyFailed = true;
         aaCopyProblem = true;
-        if (aaMotion && aaRealFrame) {
-            aaMotion->Reset();
+        if (aaRealFrame) {
             aa->Reset();
+            lastAaFrameQpc = 0;
         }
+    }
+
+    bool WantsAaMotion() const {
+        return aa && appliedAa.mode == AaMode::Temporal && appliedAa.strength > 0.0f &&
+               appliedAa.debugView != AaDebugView::EdgeMask && appliedAa.debugView != AaDebugView::BlendWeight;
+    }
+
+    FrameGenSettings AaMotionSettings() const {
+        FrameGenSettings settings;
+        settings.flowScale = appliedAa.quality == AaQuality::Quality ? 0.5f : 0.25f;
+        settings.preciseMotion = appliedAa.quality != AaQuality::Performance;
+        settings.hudProtection = appliedAa.protectHud;
+        return settings;
     }
 
     bool EnsureAaTargets(Size size, DXGI_FORMAT format) {
@@ -775,42 +813,27 @@ struct Engine::Impl {
         }
         AaMotionInput motion;
         motion.realFrame = aaRealFrame;
-        if (appliedAa.mode == AaMode::Temporal && aaRealFrame && appliedAa.strength > 0.0f &&
-            appliedAa.debugView != AaDebugView::EdgeMask && appliedAa.debugView != AaDebugView::BlendWeight) {
-            if (!aaMotion && !aaMotionFailed) {
-                aaMotion = MotionEstimator::Create(*aaDevice, error, false);
-                if (aaMotion) {
-                    FrameGenSettings settings;
-                    settings.flowScale = appliedAa.quality == AaQuality::Quality ? 0.5f : 0.25f;
-                    settings.preciseMotion = appliedAa.quality != AaQuality::Performance;
-                    settings.hudProtection = appliedAa.protectHud;
-                    aaMotion->SetSettings(settings);
-                } else {
-                    aaMotionFailed = true;
-                    MSR_LOG_WARN(L"Anti-aliasing motion estimator unavailable: {}", error);
-                }
-            }
-            if (aaMotion) {
-                if (aaMotion->PushFrame(source, contentInRect, aaFrameQpc)) {
-                    const auto field = aaMotion->MotionField();
-                    motion.flow = field.flow;
-                    motion.cells = field.cells;
-                    motion.cellSizePx = field.cellSizePx;
-                    motion.frameSize = aaMotion->FrameSize();
-                    motion.staticMask = field.staticMask;
-                    motion.stats = field.stats;
-                    motion.sceneCutIndex = field.sceneCutIndex;
-                    motion.seedHistory = true;
-                } else {
-                    aaMotion->Reset();
-                }
+        if (WantsAaMotion() && aaRealFrame) {
+            motion.seedHistory = true;
+            const auto pair = sharedMotion ? sharedMotion->Pair() : FramePairInfo{};
+            if (pair.valid && pair.prevQpc == lastAaFrameQpc && pair.currQpc == aaFrameQpc) {
+                const Size frameSize = sharedMotion->CaptureSize();
+                const auto field = sharedMotion->ForStage(*aaDevice, frameSize, appliedAa.protectHud).field;
+                motion.frameSize = frameSize;
+                motion.flow = field.flow;
+                motion.cells = field.cells;
+                motion.cellSizePx = field.cellSizePx;
+                motion.staticMask = field.staticMask;
+                motion.stats = field.stats;
+                motion.sceneCutIndex = field.sceneCutIndex;
             }
         }
         if (!aa->Apply(sourceSrv, size, aaOutputRtv.Get(), size, contentInRect, outputPixelScale, &motion)) {
-            if (aaMotion) aaMotion->Reset();
             aa->Reset();
+            lastAaFrameQpc = 0;
             return nullptr;
         }
+        if (aaRealFrame && motion.seedHistory) lastAaFrameQpc = aaFrameQpc;
         aaCopyProblem = false;
         if (!aaDownload) return aaOutput.Get();
         ID3D11Texture2D* result = aaDownload->Transfer(aaOutput.Get(), full, error);
@@ -885,10 +908,10 @@ struct Engine::Impl {
     };
     std::unique_ptr<FrameGenerator> fg;
 
-    // MoonSR temporal upscaler (ALSR) owns motion history when its input is separate from frame generation.
+    // ALSR retains stage-local colour history and reads the capture pair’s shared motion.
     std::unique_ptr<AlsrUpscaler> alsr;
     std::unique_ptr<MotionEstimator> alsrMotion;
-    FrameGenSettings alsrMotionSettings;
+    bool alsrProtectHud = true;
     bool alsrMotionFailed = false;
     bool alsrFailed = false;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> alsrOut, alsrGen;
@@ -926,6 +949,20 @@ struct Engine::Impl {
         }
         alsrSize = size;
         return true;
+    }
+
+    bool RenderAlsr(const MotionEstimator& motion, Size size, const AlsrSettings& alsrSettings) {
+        AlsrDepthInput depth;
+        if (sharedMotion && motion.MotionField().valid) {
+            const auto view = sharedMotion->DepthForStage(*device);
+            depth.current = view.current;
+            depth.previous = view.previous;
+            depth.relativeInverseDepth = true;
+            depth.relativeThreshold = 0.18f;
+            depth.uvScale[0] = view.uvScale[0];
+            depth.uvScale[1] = view.uvScale[1];
+        }
+        return alsr->Render(motion, alsrOutRtv.Get(), size, alsrSettings, nullptr, nullptr, &depth);
     }
 
     void ReleaseAlsr() {
@@ -1022,6 +1059,8 @@ struct Engine::Impl {
         neural.reset();
         neuralReset = true;
         neuralScheduledGuide = false;
+        neuralMotionPairQpc = 0;
+        neuralMotionPhase = 1.0f;
         neuralSequence = 0;
         neuralRect = {};
         neuralQpc = 0;
@@ -1054,6 +1093,7 @@ struct Engine::Impl {
         presenter.reset();
         fgDevice = nrDevice = nullptr;
         fgIsRemote = false;
+        sharedMotion.reset();
         extraDevices.clear(); // after every stage that used them
         device.reset();
     }
@@ -1896,8 +1936,7 @@ struct Engine::Impl {
             }
             const bool wantAlsr = settings.enabled && settings.scaler == ScalerKind::MoonALSR && !alsrFailed;
             alsrSettings.sharpness = settings.sharpness;
-            alsrMotionSettings = fgCfg.settings;
-            alsrMotionSettings.hardwareAcceleration = false;
+            alsrProtectHud = fgCfg.settings.hudProtection;
             if (fgWanted && !fg && !fgCreateFailed) {
                 std::wstring fgError;
                 fg = CreateGenerator(fgError);
@@ -1909,9 +1948,10 @@ struct Engine::Impl {
                 // Finish the old schedule so the last real frame is shown.
                 ResetFrameGen();
             }
-            // MoonSR v2 and Smart parallax can consume a local generator field and expect shader motion.
-            runtimeFgSettings.hardwareAcceleration = runtimeFgSettings.hardwareAcceleration && fgWanted &&
-                (fgIsRemote || (!wantAlsr && reliefSettings.tier == ReliefTier::Off));
+            // Hardware motion runs on the capture adapter with the rest of shared analysis.
+            runtimeFgSettings.hardwareAcceleration = runtimeFgSettings.hardwareAcceleration && fgWanted && !fgIsRemote &&
+                !wantAlsr && reliefSettings.tier == ReliefTier::Off && !(aaSettings.mode == AaMode::Temporal) &&
+                !(neural && neural->SupportsSharedMotion());
             if (fg) fg->SetSettings(runtimeFgSettings);
             if (wantAlsr && !alsr) {
                 std::wstring alsrError;
@@ -1937,7 +1977,8 @@ struct Engine::Impl {
                     ResetReliefHistory();
                     reliefInScene = false;
                     if (aa) aa->Reset();
-                    if (aaMotion) aaMotion->Reset();
+                    lastAaFrameQpc = 0;
+                    if (sharedMotion) sharedMotion->Reset();
                     aaInScene = false;
                     neuralReset = true;
                 }
@@ -2087,7 +2128,7 @@ struct Engine::Impl {
                     ApplyFiltersBefore(aaBeforeUp, reliefBeforeUp, aaBeforeRelief, aaDone, reliefDone, tex, rect, phase);
                     if (p.real) {
                         const auto* motion = PushAlsrMotion(tex, rect, pendingRealArrivalQpc);
-                        if (!motion || !alsr->Render(*motion, alsrOutRtv.Get(), alsrSize, alsrSettings)) return false;
+                        if (!motion || !RenderAlsr(*motion, alsrSize, alsrSettings)) return false;
                         tex = alsrOut.Get();
                     } else {
                         if (!alsr->RenderSingle(tex, alsrGenRtv.Get(), alsrSize, alsrSettings)) return false;
@@ -2122,7 +2163,7 @@ struct Engine::Impl {
                     ApplyFiltersBefore(aaBeforeNeural, reliefBeforeNeural, aaBeforeRelief, aaDone, reliefDone, tex, currentRect, phase);
                     const Size neuralInputSize{static_cast<uint32_t>(currentRect.Width()), static_cast<uint32_t>(currentRect.Height())};
                     std::wstring neuralError;
-                    if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError, NeuralGuide::ScheduledFrame)) {
+                    if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError, NeuralGuide::ScheduledFrame, phase)) {
                         if (!neuralChangedLive) {
                             exitError = L"Neural rendering stopped: " + neuralError; exitState = EngineState::Failed; break;
                         }
@@ -2324,8 +2365,25 @@ struct Engine::Impl {
                 const bool willGenerate = fg && effective > 1;
                 bool reliefDone = false;
                 bool aaDone = false;
-                const bool analyseReliefEarly = reliefBeforeFg || !willGenerate;
-                if (analyseReliefEarly) ReliefAnalyse(frame, nullptr);
+                const bool depthMotion = relief && appliedRelief.tier == ReliefTier::MotionDepth;
+                const bool neuralMotion = neural && UsesNvidiaNeuralRuntime() && neural->SupportsSharedMotion();
+                if (willGenerate || useAlsr || WantsAaMotion() || depthMotion || neuralMotion) {
+                    if (!sharedMotion) sharedMotion = std::make_unique<SharedMotion>(*device);
+                    auto motionSettings = willGenerate ? runtimeFgSettings : fgCfg.settings;
+                    if (WantsAaMotion()) {
+                        const auto aaMotionSettings = AaMotionSettings();
+                        if (!willGenerate && !useAlsr && !neuralMotion) motionSettings = aaMotionSettings;
+                        motionSettings.flowScale = std::max(motionSettings.flowScale, aaMotionSettings.flowScale);
+                        motionSettings.preciseMotion |= aaMotionSettings.preciseMotion;
+                        motionSettings.hudProtection |= aaMotionSettings.hudProtection;
+                    }
+                    motionSettings.hardwareAcceleration = willGenerate && runtimeFgSettings.hardwareAcceleration;
+                    motionSettings.hudProtection |= relief && appliedRelief.protectHud;
+                    sharedMotion->Push(frame, motionSettings, depthMotion || useAlsr);
+                } else if (sharedMotion) {
+                    sharedMotion->Reset();
+                }
+                ReliefAnalyse(frame);
                 bool capturePreScaled = false;
                 bool captureNeuralDone = false;
                 // If neural rendering follows upscaling but precedes frame generation, both operations must
@@ -2339,7 +2397,7 @@ struct Engine::Impl {
                         if (useAlsr) {
                             const auto* motion = !ds.Empty() && EnsureAlsrTargets(ds)
                                 ? PushAlsrMotion(pipelineTexture, pipelineRect, frame.captureQpc) : nullptr;
-                            capturePreScaled = motion && alsr->Render(*motion, alsrOutRtv.Get(), ds, alsrSettings);
+                            capturePreScaled = motion && RenderAlsr(*motion, ds, alsrSettings);
                             if (capturePreScaled) pipelineTexture = alsrOut.Get();
                         } else {
                             ScaleSettings fill = settings; fill.fit = FitMode::Stretch;
@@ -2356,7 +2414,7 @@ struct Engine::Impl {
                     ApplyFiltersBefore(aaBeforeNeural, reliefBeforeNeural, aaBeforeRelief, aaDone, reliefDone, pipelineTexture, pipelineRect, 1.0f);
                     const Size neuralInputSize{static_cast<uint32_t>(pipelineRect.Width()), static_cast<uint32_t>(pipelineRect.Height())};
                     const bool original = pipelineTexture == frame.texture && pipelineRect == frame.contentRect;
-                    if (!original && NrDevice().Info().vendor == Vendor::Nvidia &&
+                    if (!original && UsesNvidiaNeuralRuntime() && !neuralMotion &&
                         !SaveNeuralOriginal(frame.texture, frame.contentRect)) {
                         capture->ReleaseFrame(); exitError = L"Could not preserve the original frame for neural optical flow.";
                         exitState = EngineState::Failed; break;
@@ -2395,7 +2453,7 @@ struct Engine::Impl {
                         if (useAlsr) {
                             const auto* motion = !ds.Empty() && EnsureAlsrTargets(ds)
                                 ? PushAlsrMotion(pipelineTexture, pipelineRect, frame.captureQpc) : nullptr;
-                            preScaledNow = motion && alsr->Render(*motion, alsrOutRtv.Get(), ds, alsrSettings);
+                            preScaledNow = motion && RenderAlsr(*motion, ds, alsrSettings);
                         } else {
                             preScaledNow = !ds.Empty() && EnsurePreScaled(ds) &&
                                            scale->Render(pipelineTexture, pipelineRect, preScaledRtv.Get(), ds, fill, nullptr);
@@ -2414,16 +2472,27 @@ struct Engine::Impl {
                     }
                     haveFgInputMode = true;
                     lastFgPreScaled = preScaledNow;
-                    const bool pushed = fg->PushFrame(fgInput, fgRect, frame.captureQpc);
+                    const Size fgContent{static_cast<uint32_t>(fgRect.Width()), static_cast<uint32_t>(fgRect.Height())};
+                    auto& generationDevice = fgIsRemote ? *fgDevice : *device;
+                    const auto motion = sharedMotion->ForStage(generationDevice, fgContent, runtimeFgSettings.hudProtection);
+                    const bool pushed = fg->PushFrameWithMotion(fgInput, fgRect, frame.captureQpc, motion);
+                    reliefUsesFrameGenFlow = pushed && motion.field.valid && fg->PairInfo().valid &&
+                        !fgIsRemote && reliefDevice == device.get() && fgContent == sharedMotion->CaptureSize();
                     if (pushed) {
                         pendingPreScaled = preScaledNow;
                         pendingNeuralDone = captureNeuralDone;
                         pendingReliefDone = reliefDone;
                         pendingAaDone = aaDone;
+                    } else if (aaDone && !aaDoneBeforePush && WantsAaMotion() &&
+                               (capturePreScaled || (!preScaledNow && aaBeforeUp)) && aa->Stats().historyFrames > 0) {
+                        // This AA output also fits the direct path. Keep the real frame and its Temporal history
+                        // when only the generator rejects it. Speculative scaling can change the AA stage below.
+                        pipelineTexture = fgInput;
+                        pipelineRect = fgRect;
                     } else {
-                        if (aaDone && !aaDoneBeforePush && aaMotion) {
-                            aaMotion->Reset();
+                        if (aaDone && !aaDoneBeforePush && aa) {
                             aa->Reset();
+                            lastAaFrameQpc = 0;
                         }
                         reliefDone = reliefDoneBeforePush;
                         aaDone = aaDoneBeforePush;
@@ -2445,7 +2514,7 @@ struct Engine::Impl {
                                 pendingAlsrAfterNeural = true;
                             } else if (!alsrAfterNeural && !ds.Empty() && EnsureAlsrTargets(ds) &&
                                        (motionSource = fgIsRemote ? PushAlsrMotion(fgInput, fgRect, frame.captureQpc) : fg.get()) &&
-                                       alsr->Render(*motionSource, alsrOutRtv.Get(), ds, alsrSettings)) {
+                                       RenderAlsr(*motionSource, ds, alsrSettings)) {
                                 pendingAlsr = true;
                             } else {
                                 MSR_LOG_ERROR(L"MoonSR failed to render; switching to Lanczos-3 for this session");
@@ -2462,18 +2531,6 @@ struct Engine::Impl {
                         continue;
                     }
                     if (pushed) {
-                        // Smart parallax analyses the original capture (still held). The generator's motion field is
-                        // passed only when it measured this real frame on the main device in capture pixels: local
-                        // generator, fed with a capture-sized image (not pre-scaled; neural output keeps the geometry).
-                        if (relief && !analyseReliefEarly) {
-                            MotionFieldView motion;
-                            const Size content{static_cast<uint32_t>(frame.contentRect.Width()),
-                                               static_cast<uint32_t>(frame.contentRect.Height())};
-                            const bool motionMatches = !fgIsRemote && !preScaledNow && !capturePreScaled &&
-                                                       fg->FrameSize() == content;
-                            if (motionMatches) motion = fg->MotionField();
-                            ReliefAnalyse(frame, motionMatches && motion.valid ? &motion : nullptr);
-                        }
                         capture->ReleaseFrame();
                         fgFailStreak = 0;
                         fgHasHistory = true;
@@ -2571,7 +2628,6 @@ struct Engine::Impl {
 
                 pendingAlsr = false;
                 pendingAlsrAfterNeural = false;
-                if (!analyseReliefEarly) ReliefAnalyse(frame, nullptr);
                 ApplyFiltersBefore(aaBeforeUp && !capturePreScaled, reliefBeforeUp && !capturePreScaled, aaBeforeRelief,
                                    aaDone, reliefDone, pipelineTexture, pipelineRect, 1.0f);
                 if (useAlsr && !capturePreScaled) {
@@ -2580,7 +2636,7 @@ struct Engine::Impl {
                     const Size ds{static_cast<uint32_t>(dr.Width()), static_cast<uint32_t>(dr.Height())};
                     const auto* motion = !ds.Empty() && EnsureAlsrTargets(ds)
                         ? PushAlsrMotion(pipelineTexture, pipelineRect, frame.captureQpc) : nullptr;
-                    if (motion && alsr->Render(*motion, alsrOutRtv.Get(), ds, alsrSettings)) {
+                    if (motion && RenderAlsr(*motion, ds, alsrSettings)) {
                         pipelineTexture = alsrOut.Get();
                         pipelineRect = {0, 0, dr.Width(), dr.Height()};
                         capturePreScaled = true;
@@ -2721,8 +2777,7 @@ struct Engine::Impl {
                         stats.pipelineOrderNote += L"Upscaling could not run before frame generation; using frame generation first.";
                     } else if (upscaleFirst && settings.enabled && activeMultiplier > 1) {
                         if (!stats.pipelineOrderNote.empty()) stats.pipelineOrderNote += L" ";
-                        stats.pipelineOrderNote += L"Upscaling runs before frame generation: motion analysis works at output "
-                                                   L"resolution, which costs more GPU time than the default order.";
+                        stats.pipelineOrderNote += L"Upscaling runs before frame generation, so interpolation runs at output resolution.";
                     }
                 }
                 stats.frameGenAcceleration = fg && fgWanted ? fg->Acceleration() : FrameGenAcceleration::None;
@@ -3000,7 +3055,7 @@ const wchar_t* Engine::StageDescription(PipelineStage stage) {
     case PipelineStage::FrameGeneration:
         return L"Before upscaling it interpolates at the game's resolution (lighter); after it, at output resolution (heavier).";
     case PipelineStage::Relief:
-        return L"Adds shading and surface displacement. Motion depth can estimate motion independently.";
+        return L"Adds shading and surface displacement. Motion depth uses shared capture analysis.";
     case PipelineStage::AntiAliasing:
         return L"Smooths jagged edges. After upscaling it runs at output resolution; before it, at game resolution (cheaper).";
     default:

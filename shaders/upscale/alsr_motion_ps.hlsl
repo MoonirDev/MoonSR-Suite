@@ -36,6 +36,8 @@ Texture2D<float> gHud : register(t3);
 Buffer<uint> gStats : register(t4);
 Texture2D<float4> gCells : register(t5);
 Texture2D<float> gRef : register(t6); // registration reference from the previous history (alsr_refluma)
+Texture2D<float4> gDepthCur : register(t7);
+Texture2D<float4> gDepthPrev : register(t8);
 
 float LPrev(float2 pos)
 {
@@ -52,6 +54,7 @@ struct PsOut
 {
     float4 motion : SV_Target0;
     float2 layer : SV_Target1;
+    float4 historyMotion : SV_Target2;
 };
 
 // Overlay layer (development flag 2048 disables it): r = 1 on static-overlay pixels (mask >= 0.5), g = 1 on the
@@ -91,6 +94,7 @@ PsOut Out(float4 m, float2 l)
     PsOut o;
     o.motion = m;
     o.layer = l;
+    o.historyMotion = m;
     return o;
 }
 
@@ -240,5 +244,17 @@ PsOut main(VsOut i)
         vo *= 1.0 - h;
         conf = lerp(conf, 1.0, h);
     }
-    return Out(float4(vo, conf, bestErr), Layer(px));
+    PsOut o = Out(float4(vo, conf, bestErr), Layer(px));
+    [branch] if (gP8.w < 0.0 && conf > 0.0) {
+        // Relative depth is a capture-grid guide. Sample at the same motion precision
+        // as the source-resolution field that history reprojection will read.
+        const float2 prev = x + f16tof32(f32tof16(vo));
+        const float2 gridPerPixel = gIn.zw * gP8.xy;
+        const float4 current = gDepthCur.SampleLevel(gPoint, x * gridPerPixel, 0);
+        const float4 previous = gDepthPrev.SampleLevel(gPoint, prev * gridPerPixel, 0);
+        const float confidence = min(current.y, previous.y);
+        o.historyMotion.z = f16tof32(f32tof16(conf)) * (1.0 - smoothstep(0.45, 0.85, confidence) *
+            smoothstep(gP8.z, 2.0 * gP8.z, previous.x - current.x));
+    }
+    return o;
 }

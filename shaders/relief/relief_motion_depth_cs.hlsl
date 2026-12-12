@@ -1,12 +1,20 @@
 // Fuse coarse relative inverse depth from residual parallax in capture-sized cell flow.
 // Depth is relative to the fitted plane; its scale is deliberately bounded and scene-local.
+#ifdef SHARED_DEPTH
+#define RELIEF_NO_ANALYSE_CB
+#include "relief/shared_depth.hlsli"
+#endif
 #include "relief/relief_common.hlsli"
 #include "relief/relief_motion.hlsli"
 
 Texture2DArray<float4> flowTex  : register(t0);
 ByteAddressBuffer fit          : register(t1);
 Texture2D<float4> prevDepth    : register(t2);
-ByteAddressBuffer frameState   : register(t3);
+#ifdef SHARED_DEPTH
+Buffer<uint> motionStats      : register(t3);
+#else
+ByteAddressBuffer frameState  : register(t3);
+#endif
 SamplerState linClamp          : register(s0);
 RWTexture2D<float4> nextDepth   : register(u0); // inverse depth, confidence, independent motion, distance suppression
 
@@ -20,7 +28,12 @@ float DistanceSuppression(float depth, float confidence)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= cCells)) return;
-    if (asfloat(frameState.Load(RST_CUT)) > 0.5) {
+#ifdef SHARED_DEPTH
+    const bool cut = motionStats[cSceneCutIndex] != 0;
+#else
+    const bool cut = asfloat(frameState.Load(RST_CUT)) > 0.5;
+#endif
+    if (cut) {
         nextDepth[id.xy] = 0.0;
         return;
     }

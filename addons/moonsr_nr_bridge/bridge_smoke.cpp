@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <algorithm>
+#include <array>
 #include <chrono>
 using Microsoft::WRL::ComPtr;
 static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -20,6 +21,8 @@ int wmain(int argc, wchar_t** argv) {
     // --priority applies MoonSR's GPU priority policy (engine/gpu_priority.h) to the capture device, as the engine does.
     bool priority = false;
     if (argc > 1 && std::wstring_view(argv[1]) == L"--priority") { priority = true; --argc; ++argv; }
+    const bool sharedMotion = argc > 1 && std::wstring_view(argv[1]) == L"--shared-motion";
+    if (sharedMotion) { --argc; ++argv; }
     const bool timing = argc > 2 && std::wstring_view(argv[1]) == L"--timing";
     if (timing) { --argc; ++argv; }
     // --first-device <adapter name substring>: regression check for NGX's oldest-device rule (see
@@ -43,7 +46,7 @@ int wmain(int argc, wchar_t** argv) {
         const bool amd = amdFixture || (argc > 1 && std::wstring_view(argv[1]) == L"--amd");
         const int modelArg = amd ? 2 : 1;
         check(argc <= modelArg + 2 && (!amd || argc > modelArg),
-              "Usage: MoonSR_NrBridgeSmoke.exe [--priority] [--timing | --first-device <adapter>] [--amd] "
+              "Usage: MoonSR_NrBridgeSmoke.exe [--priority] [--shared-motion] [--timing | --first-device <adapter>] [--amd] "
               "[runtime path [adapter name substring]]");
         check(!firstDevice || (!amd && !timing && argc > 1), "--first-device needs an NVIDIA runtime path");
         const bool usingFixture = argc == 1;
@@ -65,6 +68,8 @@ int wmain(int argc, wchar_t** argv) {
         check(module != nullptr, "Load bridge");
         auto getApi = reinterpret_cast<MoonSrNrBridgeGetApiFn>(GetProcAddress(module, "MoonSR_NrBridge_GetApi"));
         check(getApi && (api = getApi(MOONSR_NR_BRIDGE_API_VERSION)), "Get bridge API");
+        if (sharedMotion) check(GetProcAddress(module, "MoonSR_NrBridge_SupportsSharedMotion") != nullptr,
+                                "Get shared motion support export");
         auto updateSettings = reinterpret_cast<MoonSrNrBridgeUpdateSettingsFn>(
             GetProcAddress(module, "MoonSR_NrBridge_UpdateSettings"));
         check(updateSettings != nullptr, "Get live settings export");
@@ -288,6 +293,18 @@ int wmain(int argc, wchar_t** argv) {
             ComPtr<ID3D11Texture2D> separateGuide;
             if (usingFixture && frameIndex == 1) {
                 hrcheck(device->CreateTexture2D(&desc, &data, &separateGuide), "Create separate flow guide");
+                frame.flowGuide = separateGuide.Get();
+            } else if (sharedMotion && !amd) {
+                constexpr unsigned cellsX = 4, cellsY = 3;
+                std::vector<std::array<float, 4>> motion(cellsX * (cellsY * 2 + 1), {-8.0f, 0.0f, 1.0f, 0.0f});
+                motion[cellsX * 2 * cellsY] = {float(width), float(height), float(width) / cellsX, float(frameIndex == 4)};
+                motion[cellsX * 2 * cellsY + 1] = {0.75f, 0.25f, 0.0f, 0.0f};
+                auto flowDesc = desc;
+                flowDesc.Width = cellsX;
+                flowDesc.Height = 2 * cellsY + 1;
+                flowDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                const D3D11_SUBRESOURCE_DATA flowData{motion.data(), cellsX * sizeof(motion.front()), 0};
+                hrcheck(device->CreateTexture2D(&flowDesc, &flowData, &separateGuide), "Create shared motion guide");
                 frame.flowGuide = separateGuide.Get();
             }
             frame.right = width; frame.bottom = height; frame.sequence = frameIndex + 1; frame.reset = frameIndex == 0 || frameIndex == 3;

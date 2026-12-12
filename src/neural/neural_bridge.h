@@ -18,10 +18,13 @@ public:
     static std::wstring AmdRuntimePath();
     // intel-nr\d5c_chain.dll beside MoonSR.exe when that folder also holds gemm.spv and dlssnr-logical.safetensors.
     static std::wstring IntelRuntimePath();
+    static std::unique_ptr<NeuralBridge> CreateShader(GpuDevice& device, const NeuralSettings& settings,
+                                                     std::wstring& error);
     static std::unique_ptr<NeuralBridge> Create(GpuDevice& device, const std::wstring& modelPath,
                                                const NeuralSettings& settings, std::wstring& error);
     virtual ~NeuralBridge() = default;
     virtual bool SupportsLiveSettings() const = 0;
+    virtual bool SupportsSharedMotion() const { return false; }
     virtual bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) = 0;
 
     // Processes an original capture. The returned texture is borrowed and remains valid until the next call.

@@ -48,7 +48,7 @@ float4 Overlay(int2 p, float3 current)
     const float3 difference = abs(current - FromWork(gWorkPrev.Load(int3(p, 0)).rgb));
     const float rgbError = max(difference.r, max(difference.g, difference.b));
     const float meanError = abs(luma - prev.y);
-    const bool observed = gHud.Load(int3(p, 0)) >= 0.5;
+    const bool observed = gHud.SampleLevel(gLinear, (p + 0.5) * gIn.zw, 0) >= 0.5;
     // Keep slow support only for repeated mask observations with a stable screen-space colour.
     // Large changes immediately erase the mask, including when a HUD element disappears.
     const bool unchanged = rgbError < 1.5 / 255.0;
@@ -66,14 +66,11 @@ float4 Overlay(int2 p, float3 current)
 float Overlay(int2 p, float3 g)
 {
     if (gU2.z == 0) return 0.0;
-    const float m = gHud.Load(int3(p, 0));
+    const float m = gHud.SampleLevel(gLinear, (p + 0.5) * gIn.zw, 0);
     if (gU2.y == 0) return 0.0;
-    const float e = round(gOvlPrev.Load(int3(p, 0)) * 255.0);
-    // Without the mask the evidence only decreases: at 8 or less it is 0 whether or not the pixel changed. Most pixels
-    // end here, before the gamma encoding of the previous pixel.
-    [branch] if (m < 0.5 && e <= 8.0) return 0.0;
     const float3 d = abs(g - FromWork(gWorkPrev.Load(int3(p, 0)).rgb)) * 255.0;
     if (max(d.r, max(d.g, d.b)) >= 1.5) return 0.0;
+    const float e = round(gOvlPrev.Load(int3(p, 0)) * 255.0);
     return (m >= 0.5 ? min(e + 32.0, 255.0) : max(e - 8.0, 0.0)) / 255.0;
 }
 

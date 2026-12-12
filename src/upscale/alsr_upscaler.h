@@ -84,6 +84,9 @@ struct AlsrDepthInput {
     float farPlane = 1000.0f;
     float relativeThreshold = 0.1f;
     bool inverted = false;
+    // Capture-estimated relative inverse depth and confidence in the shared grid.
+    bool relativeInverseDepth = false;
+    float uvScale[2]{};
 };
 
 enum class AlsrPass : uint32_t { Prep, CellRefine, Motion, Reproject, SeedBlend, Residual, Update, Final, ReferenceLuma, ReferenceBlur, Sampling, Count };

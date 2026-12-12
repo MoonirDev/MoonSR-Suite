@@ -31,7 +31,7 @@ struct MotionPacket {
 
 class FrameGenerator : public MotionEstimator {
 public:
-    static std::unique_ptr<FrameGenerator> Create(GpuDevice& device, std::wstring& error);
+    static std::unique_ptr<FrameGenerator> Create(GpuDevice& device, std::wstring& error, bool sharedMotion = false);
     ~FrameGenerator() override = default;
 
     // Synthesises the frame at phase t in (0,1) between RealFrame(1) (t = 0) and RealFrame(0) (t = 1) into `dst`,

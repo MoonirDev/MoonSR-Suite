@@ -55,7 +55,7 @@ class Pipeline {
         ComPtr<ID3D11UnorderedAccessView> uav;
     };
     struct Slot {
-        Shared input, output, flowInput;
+        Shared input, output, flowInput, sharedMotion;
         Resource proxy, keep, working, model, motion, summary, readback, timings;
         Resource flowProxy;
         Resource modelScratch; // Allocated only for multipass; working stays the resolve anchor.
@@ -64,6 +64,7 @@ class Pipeline {
         bool hasTimings = false;
         bool hasSceneSummary = false;
         bool separateFlowGuide = false;
+        bool usesSharedMotion = false;
         Resource& FlowProxy() { return separateFlowGuide ? flowProxy : proxy; }
     };
     Gpu gpu_; // Must outlive all resources/engines.
@@ -76,11 +77,12 @@ class Pipeline {
     std::array<Slot, 3> slots_;
     Resource depth_, firstPassTone_, passToneCorrection_;
     Resource amdLinear_, amdDisplay_;
-    Kernel scene_, guides_;
+    Kernel scene_, guides_, sharedMotion_;
     Kernel amdColour_;
     Composition composition_;
     Picture picture_;
     OpticalFlow flow_;
+    bool flowInitialized_ = false;
     std::unique_ptr<AmdModel> amd_;
     Model model_;
     std::vector<std::unique_ptr<Model>> extraModels_;
@@ -91,7 +93,7 @@ class Pipeline {
     unsigned cursor_ = 0;
     bool reset_ = true, initialized_ = false, canBlendPrevious_ = false;
     uint64_t lastSequence_ = 0, lastFrameTick_ = 0;
-    Shared Share(unsigned, unsigned);
+    Shared Share(unsigned, unsigned, DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT);
     void SharedFence(ComPtr<ID3D11Fence> &, ComPtr<ID3D12Fence> &);
     void Copy(ID3D11DeviceContext *, ID3D11ShaderResourceView *, ID3D11UnorderedAccessView *);
     void ReadTimings(Slot &);

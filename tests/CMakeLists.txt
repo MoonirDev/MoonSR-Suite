@@ -15,3 +15,6 @@ add_subdirectory(cost_benchmark_smoke)
 
 add_executable(moonsr_screen_shader_settings_smoke screen_shader_settings_smoke.cpp ../src/app/settings.cpp)
 target_link_libraries(moonsr_screen_shader_settings_smoke PRIVATE moonsr_core)
+
+add_executable(moonsr_shared_motion_smoke shared_motion_smoke.cpp)
+target_link_libraries(moonsr_shared_motion_smoke PRIVATE moonsr_engine)

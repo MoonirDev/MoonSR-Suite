@@ -28,12 +28,13 @@ struct ID3D11RenderTargetView;
 namespace moonsr {
 
 struct MotionFieldView;
+struct MotionDepthView;
 
 enum class ReliefTier : uint32_t {
     Off = 0,
     Shading = 1,     // T1: relief lighting and cavity darkening from the estimated height
     Parallax = 2,    // T2: T1 plus a small parallax offset that depends on screen position (<= parallaxMaxPx)
-    MotionDepth = 3, // T3: T2 with coarse depth from motion parallax; needs the frame generator's motion field
+    MotionDepth = 3, // T3: T2 with coarse depth estimated from capture motion parallax
 };
 enum class ReliefLight : uint32_t { Fixed = 0, FollowScene = 1 /* experimental */ };
 enum class ReliefDebugView : uint32_t { None = 0, Height, Normals, Protection, Offset, Depth, Split };
@@ -75,7 +76,9 @@ public:
     // Once per REAL frame, on the ORIGINAL capture at game resolution, before any other stage changes it. `motion`
     // may be null or invalid: Shading and Parallax then run without it. Returns false on failure (logged); the engine
     // then skips Apply for that frame.
-    virtual bool Analyse(ID3D11Texture2D* capture, const RectI& rect, const MotionFieldView* motion, int64_t qpc) = 0;
+    // Supplying a depth view selects shared depth. An empty shared view uses Parallax.
+    virtual bool Analyse(ID3D11Texture2D* capture, const RectI& rect, const MotionFieldView* motion, int64_t qpc,
+                         const MotionDepthView* depth = nullptr) = 0;
 
     // Once per DISPLAYED frame. Reads `src` (the finished image at dstSize) and writes `dst` (same size, different
     // texture). `contentInDst` is where the game image lies inside dst (letterbox excluded). phase: 1 = the newest real

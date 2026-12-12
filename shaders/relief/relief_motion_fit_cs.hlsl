@@ -1,13 +1,22 @@
-// Fit the dominant plane homography to the frame generator's backward flow, then
+// Fit the dominant plane homography to backward flow, then
 // intersect the residual lines to estimate the epipole. No CPU readback or new flow.
+#ifdef SHARED_DEPTH
+#define RELIEF_NO_ANALYSE_CB
+#include "relief/shared_depth.hlsli"
+#endif
 #include "relief/relief_common.hlsli"
 #include "relief/relief_motion.hlsli"
 
 Texture2DArray<float4> flowTex : register(t0);
-Texture2D<float4> gateTex       : register(t1);
 RWByteAddressBuffer outFit      : register(u0);
-RWByteAddressBuffer frameState   : register(u1);
 SamplerState linClamp           : register(s0);
+#ifdef SHARED_DEPTH
+Texture2D<float> hudTex         : register(t1);
+Buffer<uint> motionStats       : register(t2);
+#else
+Texture2D<float4> gateTex       : register(t1);
+RWByteAddressBuffer frameState  : register(u1);
+#endif
 
 #define LANES 64
 #define TERMS 45 // upper triangle of the 8x8 normal matrix, right-hand side, and total weight
@@ -23,7 +32,11 @@ uint2 SampleCell(uint i, uint2 grid)
 
 float SampleWeight(float4 flow, float2 p)
 {
+#ifdef SHARED_DEPTH
+    const float hud = 1.0 - hudTex.SampleLevel(linClamp, p / float2(cSize), 0);
+#else
     const float hud = gateTex.SampleLevel(linClamp, p / float2(cSize), 0).x;
+#endif
     return smoothstep(0.25, 0.75, flow.z) * saturate(1.0 - flow.w) * hud;
 }
 
@@ -162,7 +175,11 @@ void main(uint lane : SV_GroupIndex)
         const float tau = residualSum / max(weightSum, 1e-4);
         uint mode = 3;
         float2 axis = 0.0;
+#ifdef SHARED_DEPTH
+        const bool cut = motionStats[cSceneCutIndex] != 0;
+#else
         const bool cut = asfloat(frameState.Load(RST_CUT)) > 0.5;
+#endif
         if (!cut && fitValid != 0 && weightSum > 0.15 * float(count)) {
             mode = 0;
             if (tau > 0.3) {
@@ -186,6 +203,8 @@ void main(uint lane : SV_GroupIndex)
         outFit.Store2(FIT_AXIS, asuint(axis));
         outFit.Store(FIT_MODE, mode);
         outFit.Store(FIT_SCALE, asuint(max(0.6, 2.5 * tau)));
+#ifndef SHARED_DEPTH
         frameState.Store(RST_MOTION_FIT, asuint(float(mode)));
+#endif
     }
 }

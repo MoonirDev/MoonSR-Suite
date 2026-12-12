@@ -393,7 +393,7 @@ public:
             return false;
         }
         const bool direct = !(settings.sharpness > 0.0f) && debugView_ == AlsrDebugView::None;
-        const bool depthActive = depth && depth->current && depth->previous;
+        const bool depthReady = depth && depth->current && depth->previous;
         const bool adaptivePadded = settings.accumulation == AlsrAccumulation::AdaptivePadded && !settings.robustHistory;
         const bool cachedHull = settings.accumulation == AlsrAccumulation::CachedHull && !settings.robustHistory;
         const bool paddedArea = settings.accumulation == AlsrAccumulation::PaddedArea || adaptivePadded || cachedHull;
@@ -430,13 +430,19 @@ public:
         // The previous frame itself is not read: its blurred luma is kept from the last Render (work_[prev]).
         const bool historyValid = histValid_ && mv.valid && motion.RealFrame(1) && mv.flow && !mv.cells.Empty() &&
                                   EnsureCells(mv.cells);
+        const bool depthActive = depthReady && historyValid;
+        const bool sharedDepth = depthActive && depth->relativeInverseDepth;
+        if (depthActive && (!(depthGateSize_ == frame) || !depthGate_.tex)) {
+            if (!CreateRt(depthGate_, frame, DXGI_FORMAT_R16G16B16A16_FLOAT, L"depth-gated motion")) return false;
+            depthGateSize_ = frame;
+        }
         const uint32_t cw = workCur_ ^ 1u, pw = workCur_;
         workCur_ = cw;
         if (!historyValid) prevCellsValid_ = false;
         const uint32_t cc = cellCur_ ^ 1u, pc = cellCur_;
         if (historyValid) cellCur_ = cc;
 
-        if (!WriteConstants(settings, &mv, historyValid, false, frame, outputSize, depth,
+        if (!WriteConstants(settings, &mv, historyValid, false, frame, outputSize, depthActive ? depth : nullptr,
                             sceneMotionSamples_ >= 4 ? sceneMotionAvg_ : -1.0f)) return false;
         const bool staticFocus = settings.accumulation == AlsrAccumulation::StaticFocus && !settings.robustHistory;
         const bool autoSampling = (UsesSamplingModel(settings.accumulation) && !settings.robustHistory) ||
@@ -493,25 +499,21 @@ public:
         }
         // 2. per-pixel motion (source res)
         {
-            ID3D11RenderTargetView* rt[2] = {motion_.rtv.Get(), layer_.rtv.Get()};
-            ID3D11ShaderResourceView* s[7] = {work_[cw].srv.Get(), historyValid ? work_[pw].srv.Get() : nullptr,
+            ID3D11RenderTargetView* rt[3] = {motion_.rtv.Get(), layer_.rtv.Get(), sharedDepth ? depthGate_.rtv.Get() : nullptr};
+            ID3D11ShaderResourceView* s[9] = {work_[cw].srv.Get(), historyValid ? work_[pw].srv.Get() : nullptr,
                                               historyValid ? mv.flow : nullptr, historyValid ? ovl_[cw].srv.Get() : nullptr,
                                               historyValid ? mv.stats : nullptr, historyValid ? cells_[cc].srv.Get() : nullptr,
-                                              historyValid ? ref_.srv.Get() : nullptr};
+                                              historyValid ? ref_.srv.Get() : nullptr,
+                                              sharedDepth ? depth->current : nullptr, sharedDepth ? depth->previous : nullptr};
             if (observer) observer(user, AlsrPass::Motion, true);
             ID3D11PixelShader* motionShader = settings.affineMotion
                 ? (settings.pixelRefine ? psMotionAffinePixel_.Get() : psMotionAffine_.Get())
                 : (settings.pixelRefine ? psMotionPixel_.Get() : psMotion_.Get());
-            Draw(motionShader, cb_.Get(), rt, 2, s, 7, frame);
+            Draw(motionShader, cb_.Get(), rt, sharedDepth ? 3 : 2, s, 9, frame);
             if (observer) observer(user, AlsrPass::Motion, false);
         }
-        // 2b. Category B depth gate: zero confidence where the reprojected previous depth
-        // belongs to a different surface. Reproject consumes this copy.
-        if (depthActive) {
-            if (!(depthGateSize_ == frame) || !depthGate_.tex) {
-                if (!CreateRt(depthGate_, frame, DXGI_FORMAT_R16G16B16A16_FLOAT, L"depth-gated motion")) return false;
-                depthGateSize_ = frame;
-            }
+        // Supplied projection depth retains its own gate. Capture-estimated depth is gated above.
+        if (depthActive && !sharedDepth) {
             ID3D11RenderTargetView* rt[1] = {depthGate_.rtv.Get()};
             ID3D11ShaderResourceView* s[3] = {motion_.srv.Get(), depth->current, depth->previous};
             Draw(psDepthGate_.Get(), cb_.Get(), rt, 1, s, 3, frame);
@@ -1125,10 +1127,10 @@ private:
         c.p9[1] = tune_.detailMid;
         c.p9[2] = tune_.detailHigh;
         if (depth) {
-            c.p8[0] = depth->nearPlane;
-            c.p8[1] = depth->farPlane;
+            c.p8[0] = depth->relativeInverseDepth ? depth->uvScale[0] : depth->nearPlane;
+            c.p8[1] = depth->relativeInverseDepth ? depth->uvScale[1] : depth->farPlane;
             c.p8[2] = depth->relativeThreshold;
-            c.p8[3] = depth->inverted ? 1.0f : 0.0f;
+            c.p8[3] = depth->relativeInverseDepth ? -1.0f : depth->inverted ? 1.0f : 0.0f;
         } else {
             c.p8[0] = 0.1f;
             c.p8[1] = 1000.0f;

@@ -109,7 +109,7 @@ PsOut main(VsOut i)
     const float3 b = gCurr.Load(int3(yi, 0)).rgb;
     const uint debugView = gU0.x;
 
-    if (gStats[kStatCut] != 0) {
+    if (gStats[gU1.z] != 0) {
         r.color = debugView != 0 ? float4(0.6, 0.0, 0.0, 1.0) : float4(t < 0.5 ? a : b, 1.0);
         return r;
     }
@@ -224,7 +224,7 @@ PsOut main(VsOut i)
     // 5. HUD
     float hud = 0.0;
     if (gU1.x != 0) {
-        hud = gHud.Load(int3(yi, 0));
+        hud = gHud.SampleLevel(gLinear, y * invFrame, 0);
         o = lerp(o, lerp(a, b, t), hud);
     }
 

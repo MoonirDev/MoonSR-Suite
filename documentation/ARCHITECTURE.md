@@ -175,10 +175,20 @@ the pass only while enabled. Analysis stores two game-size height maps and half-
 directional light and cavity darkening. Parallax adds a screen-position-driven colour lookup with an output-pixel
 cap, a gradient limit, and protection checks along the sampling path.
 
-Motion depth reuses capture-size cell flow when frame generation runs earlier on the same GPU. It uses
-Parallax when compatible motion is unavailable. A robust projective fit removes the dominant plane's motion.
-The remaining motion estimates relative depth, geometry boundaries, and independent motion. The pass keeps
-reprojected depth through reliable turns, fades it on unreliable motion, and resets it on cuts.
+One estimator analyses consecutive original captures before the load-order stages run. Frame generation,
+temporal upscaling, Temporal AA and Smart parallax use the same bidirectional field, confidence, HUD mask,
+and scene-cut result. A local resize reads the original field directly. Remote stages on the same adapter
+reuse that adapter's transferred field, mask, and retained depth textures. The bundled NVIDIA bridge uses the
+capture field across real and generated phases. Older bridges retain their original guide path.
+
+Shared depth estimation runs when Motion depth or temporal upscaling is active. A robust projective fit
+removes the dominant plane's motion. The residual estimates scene-relative inverse depth and independent motion.
+The estimator reprojects reliable depth through turns, fades confidence when motion is unreliable, and clears
+depth on cuts. Smart parallax uses the depth for displacement. ALSR uses confident depth changes to reject
+history when the previous sample is likely to belong to a nearer surface. The per-pixel motion pass writes
+this history confidence alongside the original field used for later reconstruction.
+
+Motion depth uses Parallax when compatible motion or depth is unavailable.
 
 When the relief GPU differs from the main device, the original capture and the stage's colour input travel over
 separate size-cached cross-adapter links. A return link supplies the relief result to the rest of the pipeline. The engine

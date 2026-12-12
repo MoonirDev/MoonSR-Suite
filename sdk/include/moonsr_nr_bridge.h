@@ -56,6 +56,10 @@ typedef struct MoonSrNrBridgeFrame {
     int32_t saturation, vibrance, temperature, tint, sharpen;
     // Optional original-capture guide, already resized to the processing image dimensions.
     // Optical flow and scene detection use this instead of the transformed processing image.
+    // Bridges exporting MoonSR_NrBridge_SupportsSharedMotion may also receive a 2D RGBA32F field.
+    // Two stacked grids hold forward and backward capture-pixel XY, confidence, and residual.
+    // The final row contains (capture width, capture height, cell pixels, cut) at x=0 and
+    // (current phase, previous phase, 0, 0) at x=1. A 2x1 field signals unavailable motion.
     void* flowGuide;
 } MoonSrNrBridgeFrame;
 

@@ -53,6 +53,8 @@ public:
     }
 
     bool SupportsLiveSettings() const override { return updateSettings_ != nullptr; }
+    bool SupportsSharedMotion() const override { return sharedMotion_; }
+    bool sharedMotion_ = false;
 
     bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) override {
         if (!updateSettings_) return false;
@@ -213,6 +215,8 @@ std::unique_ptr<NeuralBridge> NeuralBridge::Create(GpuDevice& device, const std:
         return nullptr;
     }
     if (!CheckSuperliteSupport(settings, version, error)) return nullptr;
+    out->sharedMotion_ = device.Info().vendor == Vendor::Nvidia &&
+        GetProcAddress(out->module_, "MoonSR_NrBridge_SupportsSharedMotion") != nullptr;
     out->updateSettings_ = reinterpret_cast<MoonSrNrBridgeUpdateSettingsFn>(
         GetProcAddress(out->module_, "MoonSR_NrBridge_UpdateSettings"));
     auto cfg = BridgeSettings(settings, version);

@@ -162,7 +162,10 @@ struct Buf {
 
 class MotionEstimatorImpl final : public MotionEstimator {
 public:
-    bool Init(GpuDevice& device, std::wstring& error, bool readbackStats) {
+    enum class Mode { Analyse, Interpolate, ColourHistory };
+
+    bool Init(GpuDevice& device, std::wstring& error, bool readbackStats, Mode mode = Mode::Analyse) {
+        mode_ = mode;
         device_ = &device;
         dev_ = device.Device();
         ctx_ = device.Context();
@@ -171,6 +174,7 @@ public:
             error = L"FrameGenerator: feature level 11_0 required";
             return false;
         }
+        if (mode_ == Mode::ColourHistory) return true;
         struct CsDesc {
             const BYTE* data;
             size_t size;
@@ -196,6 +200,7 @@ public:
             {g_cs_fg_scenecut, sizeof(g_cs_fg_scenecut), &csSceneCut_, L"scenecut"},
         };
         for (const auto& c : cs) {
+            if (mode_ == Mode::Interpolate && c.out != std::addressof(csLuma_) && c.out != std::addressof(csDownsample_)) continue;
             const HRESULT hr = dev_->CreateComputeShader(c.data, c.size, nullptr, c.out->GetAddressOf());
             if (FAILED(hr)) return Fail(error, std::wstring(L"CreateComputeShader ") + c.name, hr);
         }
@@ -208,6 +213,7 @@ public:
         HRESULT hr = dev_->CreateSamplerState(&sd, &linear_);
         if (FAILED(hr)) return Fail(error, L"CreateSamplerState", hr);
 
+        if (mode_ == Mode::Interpolate) return true;
         // Stats: 16 counters, cleared per pair; 3-deep staging ring for the asynchronous readback.
         if (!CreateUintBuffer(kStatSlots, stats_, L"stats")) return Fail(error, L"stats buffer", E_FAIL);
         for (auto& h : hist_)
@@ -242,6 +248,24 @@ public:
     }
 
     bool PushFrame(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) override { return Push(src, srcRect, qpc, true); }
+
+    bool PushFrameWithMotion(ID3D11Texture2D* src, const RectI& rect, int64_t qpc,
+                             const MotionSample& motion) override {
+        if (mode_ == Mode::Analyse) return false;
+        borrowed_ = {};
+        if (!Push(src, rect, qpc, false)) return false;
+        if (motion.pair.valid && motion.pair.currQpc == qpc && motion.pair.prevQpc == info_.prevQpc &&
+            histCount_ >= 2 && motion.field.valid && motion.field.flow) {
+            borrowed_ = motion;
+            info_ = motion.pair;
+        }
+        return true;
+    }
+
+    ID3D11ShaderResourceView* RealFrameSrv(uint32_t index) const override {
+        if (index >= histCount_ || index > 1) return nullptr;
+        return frames_[index == 0 ? cur_ : (cur_ ^ 1u)].srv.Get();
+    }
 
     bool PushFrameOnly(ID3D11Texture2D* src, const RectI& srcRect, int64_t qpc) {
         return Push(src, srcRect, qpc, false);
@@ -291,7 +315,7 @@ private:
 
     bool Push(ID3D11Texture2D* src, const RectI& srcRectIn, int64_t qpc, bool analyse) {
         matrixRan_ = false;
-        if (!src) return false;
+        if (!src || (analyse && mode_ != Mode::Analyse)) return false;
         D3D11_TEXTURE2D_DESC sd;
         src->GetDesc(&sd);
         if (sd.SampleDesc.Count != 1 || (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM && sd.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS &&
@@ -316,7 +340,7 @@ private:
             frameSize_ = size;
             flowDirty_ = true;
         }
-        if (flowDirty_) {
+        if (flowDirty_ && mode_ != Mode::ColourHistory) {
             StopMatrix(); // not only detached: the HUD mask lives on
             if (!AllocateFlowResources()) {
                 frameSize_ = {};
@@ -336,7 +360,7 @@ private:
                       static_cast<UINT>(rect.bottom), 1};
         ctx_->CopySubresourceRegion(frames_[cur_].tex.Get(), 0, 0, 0, 0, src, 0, &box);
         qpc_[cur_] = qpc;
-        BuildPyramid(cur_, analyse);
+        if (mode_ != Mode::ColourHistory) BuildPyramid(cur_, analyse);
         histCount_ = std::min(2u, histCount_ + 1);
         ++pairId_;
 
@@ -352,9 +376,10 @@ private:
 
 public:
 
-    void Reset() override { ResetHistory(); }
+    void Reset() override { ResetHistory(); borrowed_ = {}; }
 
     FramePairInfo PairInfo() const override {
+        if (mode_ != Mode::Analyse) return info_;
         PollStats();
         FramePairInfo i = info_;
         if (!i.valid) return i;
@@ -389,6 +414,7 @@ public:
     //   staticMask: hud_ (R8, frame size) of this pair, null when HUD protection is off (then it is all zero).
     //   stats: stats_ with kStatCut written by the scene-cut pass of this pair.
     MotionFieldView MotionField() const override {
+        if (mode_ != Mode::Analyse) return borrowed_.field;
         MotionFieldView v;
         if (histCount_ < 2 || !info_.valid || !final_[finalCur_].srv) return v;
         v.valid = true;
@@ -530,6 +556,7 @@ private:
         levels_ = built;
         cells_ = {DivUp(l0.width, kCell), DivUp(l0.height, kCell)};
         meanLevel_ = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(std::log2(8.0 * s))), 0, static_cast<int>(levels_) - 1));
+        if (mode_ == Mode::Interpolate) levels_ = meanLevel_ + 1;
         histLevel_ = std::min(1u, levels_ - 1);
 
         for (auto& fr : pyr_)
@@ -537,6 +564,20 @@ private:
                 fr[l].Reset();
                 if (l < levels_ && !CreateTex(fr[l], levelSize_[l], DXGI_FORMAT_R16_FLOAT, 1, true, false, L"pyramid")) return false;
             }
+        // Constant buffers for all per-pair passes (immutable: they only depend on sizes and settings).
+        FgConstants c{};
+        SetSize(c.srcSize, frameSize_);
+        SetSize(c.dstSize, l0);
+        c.u0[0] = std::clamp(static_cast<uint32_t>(std::ceil(static_cast<float>(frameSize_.width) / l0.width)), 1u, 4u);
+        if (!CreateImmutableCb(c, cbLuma_)) return false;
+        for (uint32_t l = 0; l + 1 < levels_; ++l) {
+            c = {};
+            SetSize(c.srcSize, levelSize_[l]);
+            SetSize(c.dstSize, levelSize_[l + 1]);
+            if (!CreateImmutableCb(c, cbDown_[l])) return false;
+        }
+        if (mode_ == Mode::Interpolate) return true;
+
         for (uint32_t l = 0; l < kMaxLevels; ++l) {
             fieldA_[l].Reset();
             fieldB_[l].Reset();
@@ -555,18 +596,6 @@ private:
             !CreateTex(motionFrac_, cells_, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, true, false, L"surroundings motion"))
             return false;
 
-        // Constant buffers for all per-pair passes (immutable: they only depend on sizes and settings).
-        FgConstants c{};
-        SetSize(c.srcSize, frameSize_);
-        SetSize(c.dstSize, l0);
-        c.u0[0] = std::clamp(static_cast<uint32_t>(std::ceil(static_cast<float>(frameSize_.width) / l0.width)), 1u, 4u);
-        if (!CreateImmutableCb(c, cbLuma_)) return false;
-        for (uint32_t l = 0; l + 1 < levels_; ++l) {
-            c = {};
-            SetSize(c.srcSize, levelSize_[l]);
-            SetSize(c.dstSize, levelSize_[l + 1]);
-            if (!CreateImmutableCb(c, cbDown_[l])) return false;
-        }
         c = {};
         SetSize(c.srcSize, levelSize_[histLevel_]);
         if (!CreateImmutableCb(c, cbHist_)) return false;
@@ -971,6 +1000,8 @@ private:
     std::array<int64_t, 2> qpc_{};
     uint64_t pairId_ = 0;
     FramePairInfo info_{};
+    MotionSample borrowed_;
+    Mode mode_ = Mode::Analyse;
 
     uint32_t stagingNext_ = 0;
 
@@ -986,8 +1017,9 @@ private:
 
 class FrameGeneratorImpl final : public FrameGenerator {
 public:
-    bool Init(GpuDevice& device, std::wstring& error) {
-        if (!motion_.Init(device, error, true)) return false;
+    bool Init(GpuDevice& device, std::wstring& error, bool sharedMotion) {
+        const auto mode = sharedMotion ? MotionEstimatorImpl::Mode::Interpolate : MotionEstimatorImpl::Mode::Analyse;
+        if (!motion_.Init(device, error, !sharedMotion, mode)) return false;
         dev_ = device.Device();
         ctx_ = device.Context();
 
@@ -1037,13 +1069,18 @@ public:
     bool PushFrame(ID3D11Texture2D* src, const RectI& rect, int64_t qpc) override {
         return motion_.PushFrame(src, rect, qpc);
     }
+    bool PushFrameWithMotion(ID3D11Texture2D* src, const RectI& rect, int64_t qpc, const MotionSample& motion) override {
+        return motion_.PushFrameWithMotion(src, rect, qpc, motion);
+    }
+    ID3D11ShaderResourceView* RealFrameSrv(uint32_t index) const override { return motion_.RealFrameSrv(index); }
     void Reset() override { motion_.Reset(); }
     FramePairInfo PairInfo() const override { return motion_.PairInfo(); }
     ID3D11Texture2D* RealFrame(uint32_t index) const override { return motion_.RealFrame(index); }
     Size FrameSize() const override { return motion_.FrameSize(); }
     MotionFieldView MotionField() const override { return motion_.MotionField(); }
 
-    FrameGenAcceleration Acceleration() const override { return motion_.Acceleration(); }
+    FrameGenAcceleration Acceleration() const override { return motion_.mode_ == MotionEstimatorImpl::Mode::Analyse ?
+        motion_.Acceleration() : motion_.borrowed_.acceleration; }
     bool PushFrameOnly(ID3D11Texture2D* src, const RectI& rect, int64_t qpc) override {
         return motion_.PushFrameOnly(src, rect, qpc);
     }
@@ -1052,7 +1089,8 @@ public:
 
     bool Interpolate(float t, ID3D11RenderTargetView* dst, ID3D11ShaderResourceView** selection) override {
         if (selection) *selection = nullptr;
-        if (!dst || !motion_.info_.valid || !EnsureTargets()) return false;
+        const auto flow = motion_.MotionField();
+        if (!dst || !flow.valid || !EnsureTargets(flow.cells)) return false;
         t = std::clamp(t, 0.0f, 1.0f);
         const TierParams tp = Tier(motion_.settings_);
 
@@ -1064,11 +1102,10 @@ public:
         }
         FgConstants c{};
         motion_.SetSize(c.srcSize, motion_.frameSize_);
-        motion_.SetSize(c.dstSize, motion_.cells_);
+        motion_.SetSize(c.dstSize, flow.cells);
         motion_.SetSize(c.fieldSize, selSize_);
         motion_.SetSize(c.auxSize, motion_.levelSize_[motion_.meanLevel_]);
-        // The fields were built with motion_.activeFlowScale_; a settings change only takes effect at the next PushFrame.
-        const float cellPx = static_cast<float>(kCell) / motion_.activeFlowScale_;
+        const float cellPx = flow.cellSizePx;
         c.p0[0] = t;
         c.p0[1] = cellPx;
         c.p0[2] = 1.0f / cellPx;
@@ -1076,19 +1113,20 @@ public:
         // Patch agreement sigma, luma levels (mean abs difference). Measured on the real_* and synthetic sequences:
         // 12 sent too much to the blend fallback (ghosting); 24 / 32 / 40 gave +0.6 / +0.9 / +0.9 dB over 12.
         c.p1[0] = 32.0f;
-        c.p1[1] = 1.0f / motion_.activeFlowScale_; // visibility tolerance: 1 flow pixel ...
+        c.p1[1] = cellPx / kCell; // visibility tolerance: 1 flow pixel ...
         c.p1[2] = 0.1f;                    // ... + 10% of the motion
         c.p1[3] = 10.0f;                   // occlusion cost, luma levels (score of a one-sided hypothesis)
         c.u0[0] = static_cast<uint32_t>(debugView_);
         c.u0[1] = tp.interpCandidates;
         c.u0[2] = tp.cubicWarp ? 1u : 0u;
-        c.u1[0] = motion_.settings_.hudProtection ? 1u : 0u;
+        c.u1[0] = flow.staticMask ? 1u : 0u;
         c.u1[1] = 0u; // anti-aliasing guide view (shader debug output), off
+        c.u1[2] = flow.sceneCutIndex;
         memcpy(map.pData, &c, sizeof(c));
         ctx_->Unmap(cbInterp_.Get(), 0);
 
-        ID3D11ShaderResourceView* field = motion_.final_[motion_.finalCur_].srv.Get();
-        const UINT gx = DivUp(motion_.cells_.width, 8), gy = DivUp(motion_.cells_.height, 8);
+        ID3D11ShaderResourceView* field = flow.flow;
+        const UINT gx = DivUp(flow.cells.width, 8), gy = DivUp(flow.cells.height, 8);
         const UINT zero[4] = {0, 0, 0, 0};
         ctx_->ClearUnorderedAccessViewUint(keys_.uav.Get(), zero);
         motion_.RunCS(csSplat_.Get(), cbInterp_.Get(), {field}, {keys_.uav.Get()}, gx, gy, 2);
@@ -1097,11 +1135,11 @@ public:
 
         motion_.RunCS(csPixsel_.Get(), cbInterp_.Get(),
               {tfield_.srv.Get(), field, motion_.pyr_[prev][0].srv.Get(), motion_.pyr_[motion_.cur_][0].srv.Get(), motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
-               motion_.pyr_[motion_.cur_][motion_.meanLevel_].srv.Get(), motion_.hud_.srv.Get()},
+               motion_.pyr_[motion_.cur_][motion_.meanLevel_].srv.Get(), flow.staticMask},
               {sel_.uav.Get(), selAux_.uav.Get()}, DivUp(selSize_.width, 8), DivUp(selSize_.height, 8), 1);
 
         ID3D11ShaderResourceView* srvs[8] = {motion_.frames_[prev].srv.Get(), motion_.frames_[motion_.cur_].srv.Get(), sel_.srv.Get(), selAux_.srv.Get(),
-                                             motion_.hud_.srv.Get(), motion_.stats_.srv.Get(), motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
+                                             flow.staticMask, flow.stats, motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
                                              motion_.pyr_[motion_.cur_][motion_.meanLevel_].srv.Get()};
         ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->IASetInputLayout(nullptr);
@@ -1143,9 +1181,8 @@ private:
         return false;
     }
 
-    bool EnsureTargets() {
+    bool EnsureTargets(Size cells) {
         const Size size = motion_.FrameSize();
-        const Size cells = motion_.cells_;
         if (outputSize_ != size) {
             outputSize_ = {};
             // Half-resolution hypothesis selection, generated colour and anti-aliasing guide.
@@ -1188,9 +1225,15 @@ std::unique_ptr<MotionEstimator> MotionEstimator::Create(GpuDevice& device, std:
     return estimator;
 }
 
-std::unique_ptr<FrameGenerator> FrameGenerator::Create(GpuDevice& device, std::wstring& error) {
+std::unique_ptr<MotionEstimator> MotionEstimator::CreateFrameHistory(GpuDevice& device, std::wstring& error) {
+    auto history = std::make_unique<MotionEstimatorImpl>();
+    if (!history->Init(device, error, false, MotionEstimatorImpl::Mode::ColourHistory)) return nullptr;
+    return history;
+}
+
+std::unique_ptr<FrameGenerator> FrameGenerator::Create(GpuDevice& device, std::wstring& error, bool sharedMotion) {
     auto p = std::make_unique<FrameGeneratorImpl>();
-    if (!p->Init(device, error)) return nullptr;
+    if (!p->Init(device, error, sharedMotion)) return nullptr;
     return p;
 }
 
