@@ -11,7 +11,7 @@
 
 namespace moonsr::app {
 
-enum PageIndex { PageHome = 0, PageUpscaling, PageFrameGen, PageNeural, PageAa, PageRelief, PageLoadOrder,
+enum PageIndex { PageHome = 0, PageUpscaling, PageFrameGen, PageNeural, PageAa, PageRelief, PageShaders, PageLoadOrder,
                  PageBenchmark, PageSettings };
 
 struct AppUi {
@@ -101,12 +101,23 @@ struct AppUi {
     ui::ComboBox* reliefMode = nullptr;  // item data: 0 Shading, 1 Parallax, 2 Motion depth
     ui::Slider *reliefStrength = nullptr, *reliefParallax = nullptr, *reliefDetail = nullptr;
     ui::Row* reliefParallaxRow = nullptr;
+    ui::ComboBox *shaderPreset = nullptr, *shaderActive = nullptr, *shaderGrid = nullptr, *shaderStripeOrder = nullptr;
+    ui::Button *shaderAdd = nullptr, *shaderRemove = nullptr, *shaderUp = nullptr, *shaderDown = nullptr;
+    ui::Slider *shaderPattern = nullptr, *shaderBeam = nullptr, *shaderMask = nullptr, *shaderBrightness = nullptr;
+    ui::NumberBox *shaderGridWidth = nullptr, *shaderGridHeight = nullptr;
+    ui::Button* shaderReset = nullptr;
+    ui::Slider* shaderCurvature = nullptr;
+    ui::Row* shaderCurvatureRow = nullptr;
+    ui::Row *shaderPatternRow = nullptr, *shaderBeamRow = nullptr, *shaderMaskRow = nullptr,
+            *shaderBrightnessRow = nullptr, *shaderStripeRow = nullptr, *shaderGridRow = nullptr,
+            *shaderGridSizeRow = nullptr, *shaderResetRow = nullptr;
     // Load order
     ui::InfoBar *orderInfo = nullptr, *orderNow = nullptr, *orderNote = nullptr;
     ui::OrderList* orderList = nullptr;
     ui::ComboBox* stageGpu[5] = {};  // GPU choice per stage, indexed by PipelineStage; drawn and moved by orderList
     ui::InfoBar *gpuHelp = nullptr, *gpuNote = nullptr;  // "GPU choices apply when scaling starts" while running
-    ui::Button* orderReset = nullptr;
+    ui::Button *orderReset = nullptr, *orderShadersOpen = nullptr;
+    ui::Row* orderShadersRow = nullptr;
     ui::TextBlock *orderExplain = nullptr, *addonsEmpty = nullptr;
     // Settings: Themes section
     ui::ThemePicker* themePicker = nullptr;

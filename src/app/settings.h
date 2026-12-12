@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include "present/screen_shader_settings.h"
 #include "neural/neural_settings.h"
 
 namespace moonsr::app {
@@ -71,6 +72,7 @@ struct AppSettings {
     bool aaProtectText = true;
     bool aaProtectHud = true;
     // Processing order, e.g. "neural,framegen,upscaling,aa,relief"; empty / invalid = default
+    ScreenShaderStack screenShaders;
     std::wstring pipelineOrder;
     // Benchmark page, Performance ([Benchmark]). 0 = automatic (the monitor).
     GpuPref benchGpu;

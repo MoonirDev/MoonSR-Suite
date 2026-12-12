@@ -6,6 +6,7 @@
 # --- lead: common ---
 moonsr_add_shader(common/fullscreen_vs.hlsl vs_5_0 g_vs_fullscreen)
 moonsr_add_shader(scale/bilinear_ps.hlsl    ps_5_0 g_ps_bilinear)
+moonsr_add_shader(screen/emulation_ps.hlsl ps_5_0 g_ps_screen_shader)
 moonsr_add_shader(scale/nearest_ps.hlsl     ps_5_0 g_ps_nearest)
 
 # --- shader-engineer: conventional scalers and filters ---

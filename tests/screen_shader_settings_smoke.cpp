@@ -1,0 +1,65 @@
+#include "app/settings.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <string_view>
+
+int wmain(int argc, wchar_t** argv) {
+    using namespace moonsr;
+    using namespace moonsr::app;
+    const bool verify = argc == 3 && std::wstring_view(argv[2]) == L"--verify";
+    if (argc != 2 && !verify) {
+        std::fprintf(stderr, "Pass a new scratch directory, or an existing scratch directory with --verify.\n");
+        return 2;
+    }
+    const auto scratch = std::filesystem::absolute(argv[1]);
+    if ((!verify && !std::filesystem::create_directories(scratch)) ||
+        !SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.c_str()))
+        return 2;
+
+    auto expected = ScreenShaderDefaults(ScreenShaderPreset::PocketLcd);
+    expected.pattern = 81;
+    expected.beam = 20;
+    expected.mask = 39;
+    expected.brightness = 114;
+    expected.bgr = true;
+    expected.manualGrid = {240, 160};
+    expected.curvature = 67;
+    auto vignette = ScreenShaderDefaults(ScreenShaderPreset::Vignette);
+    vignette.pattern = 73;
+    const ScreenShaderStack stack{vignette, expected};
+    if (verify) {
+        if (LoadSettings().screenShaders != stack) return 1;
+        std::puts("A new process read the saved shader stack in order.");
+        return 0;
+    }
+
+    if (!LoadSettings().screenShaders.empty()) return 1;
+    const auto path = AppDataDirectory() + L"\\settings.ini";
+    if (!WritePrivateProfileStringW(L"FrameGeneration", L"Enabled", L"1", path.c_str()) ||
+        !LoadSettings().screenShaders.empty()) return 1;
+
+    if (!WritePrivateProfileStringW(L"Shaders", L"Preset", L"71", path.c_str()) ||
+        !LoadSettings().screenShaders.empty() ||
+        !WritePrivateProfileStringW(L"Shaders", L"Preset", L"1x", path.c_str()) ||
+        !LoadSettings().screenShaders.empty()) return 1;
+    if (!WritePrivateProfileStringW(L"Shaders", L"Preset", L"2", path.c_str()) ||
+        !WritePrivateProfileStringW(L"Shaders", L"Pattern", L"104", path.c_str()) ||
+        !WritePrivateProfileStringW(L"Shaders", L"GridWidth", L"-200", path.c_str())) return 1;
+    auto migrated = ScreenShaderDefaults(ScreenShaderPreset::CrtTv);
+    migrated.pattern = 100;
+    if (LoadSettings().screenShaders != ScreenShaderStack{migrated}) return 1;
+    if (!WritePrivateProfileStringW(L"Shaders", L"Curvature", L"115", path.c_str())) return 1;
+    migrated.curvature = 100;
+    if (LoadSettings().screenShaders != ScreenShaderStack{migrated}) return 1;
+
+    auto settings = LoadSettings();
+    settings.screenShaders = {vignette, expected, vignette, {}};
+    if (!SaveSettings(settings) || LoadSettings().screenShaders != stack) return 1;
+    settings.screenShaders.clear();
+    if (!SaveSettings(settings) || !LoadSettings().screenShaders.empty()) return 1;
+    settings.screenShaders = stack;
+    if (!SaveSettings(settings)) return 1;
+    std::puts("Shader stack order, per-effect settings, empty stack, and legacy migration passed.");
+    return 0;
+}

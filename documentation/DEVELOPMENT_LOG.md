@@ -4,6 +4,12 @@ Newest entry first. Each entry: what was done, who did it, what was verified and
 
 ---
 
+## 2026-12-12 - Display Shaders (1.3.4)
+
+- Added CRT, LCD, scanline and post-processing effects that can be combined and reordered.
+- Saved stacks retain each effect's settings. Shaders run at output resolution as the final stage in Load order.
+- Tested stage ordering and letterbox preservation on the RTX 5060. Windows Graphics Capture returned access denied during the live stack check.
+
 ## 2026-12-12 - Smart Parallax (1.3.3)
 
 - Refined wall and floor displacement, highlight rejection, and relative-distance protection.

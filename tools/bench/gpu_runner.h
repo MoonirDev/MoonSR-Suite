@@ -1,4 +1,6 @@
 #pragma once
+
+#include <filesystem>
 #include "common.h"
 #include "gpu/gpu_device.h"
 #include "upscale/scale_pass.h"
@@ -8,6 +10,8 @@
 #include <vector>
 
 namespace bench {
+
+bool WaitGpuQuery(ID3D11DeviceContext* ctx, ID3D11Query* query, void* result, UINT size);
 
 struct TimingResult {
     uint32_t samples = 0;          // iterations that contributed (disjoint-free batches only)
@@ -46,6 +50,8 @@ public:
     // Times ScalePass::Render with D3D11 timestamp queries. `content` supplies the source pixels (any image of size
     // inW x inH). Each iteration is bracketed individually by two timestamps inside a disjoint query.
     bool Time(const TimingParams& p, const Image& content, TimingResult& out, std::string& err);
+
+    bool CheckScreenShaders(const std::filesystem::path& directory, uint32_t warmup, uint32_t samples, std::string& err);
 
 private:
     moonsr::AdapterInfo info_;

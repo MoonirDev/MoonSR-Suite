@@ -1118,6 +1118,37 @@ void MainWindow::WireHandlers() {
             if (!engineActive_) ui_.details->SetValue(DetAa, AaSummary(nullptr));
             OnLiveChange();
         };
+    ui_.shaderPreset->onChange = [this] { UpdateShaderAddButton(); };
+    ui_.shaderActive->onChange = [this] { SelectScreenShader(); };
+    ui_.shaderAdd->onChange = [this] {
+        const auto preset = ScreenShaderPresetFromId(ui_.shaderPreset->ItemData(ui_.shaderPreset->Selected()));
+        if (preset == ScreenShaderPreset::Off ||
+            std::ranges::any_of(screenShaders_, [preset](const auto& shader) { return shader.preset == preset; })) return;
+        screenShaders_.push_back(ScreenShaderDefaults(preset));
+        RefreshScreenShaderStack(static_cast<int>(screenShaders_.size()) - 1);
+        OnLiveChange();
+    };
+    ui_.shaderRemove->onChange = [this] {
+        const int selected = ui_.shaderActive->Selected();
+        if (selected < 0) return;
+        screenShaders_.erase(screenShaders_.begin() + selected);
+        RefreshScreenShaderStack(selected);
+        OnLiveChange();
+    };
+    ui_.shaderUp->onChange = [this] { MoveScreenShader(-1); };
+    ui_.shaderDown->onChange = [this] { MoveScreenShader(1); };
+    ui_.shaderReset->onChange = [this] {
+        SetScreenShaderLook(ScreenShaderDefaults(CurrentScreenShader().preset));
+        ChangeScreenShader();
+    };
+    ui_.shaderGrid->onChange = [this] {
+        UpdateScreenShaderUi();
+        ChangeScreenShader();
+    };
+    for (ui::Control* control : std::initializer_list<ui::Control*>{ui_.shaderPattern, ui_.shaderBeam, ui_.shaderMask,
+         ui_.shaderBrightness, ui_.shaderCurvature, ui_.shaderStripeOrder, ui_.shaderGridWidth, ui_.shaderGridHeight})
+        control->onChange = [this] { ChangeScreenShader(); };
+    ui_.orderShadersOpen->onChange = [this] { view_.Navigate(PageShaders); };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2024,6 +2055,8 @@ void MainWindow::ApplySettingsToUi() {
     ui_.aaProtectHud->SetChecked(settings_.aaProtectHud);
     UpdateAaUi();
     if (!engineActive_) ui_.details->SetValue(DetAa, AaSummary(nullptr));
+    screenShaders_ = settings_.screenShaders;
+    RefreshScreenShaderStack(0);
     SetOrderUi(OrderFromString(settings_.pipelineOrder));
 }
 
@@ -2070,6 +2103,7 @@ AppSettings MainWindow::CaptureSettings() const {
     s.aaStrengthPercent = ui_.aaStrength->value();
     s.aaProtectText = ui_.aaProtectText->checked();
     s.aaProtectHud = ui_.aaProtectHud->checked();
+    s.screenShaders = screenShaders_;
     s.pipelineOrder = OrderToString(CurrentOrder());
     if (costPopulated_) {
         const CostRequest r = CurrentCostRequest();
@@ -2512,6 +2546,7 @@ void MainWindow::ApplyLiveSettings() {
     engine_.SetPictureSettings(CurrentPictureSettings());
     engine_.SetReliefSettings(CurrentRelief());
     engine_.SetAaSettings(CurrentAa());
+    engine_.SetScreenShaderStack(screenShaders_);
 }
 
 void MainWindow::StartScaling(HWND target) {
@@ -2542,6 +2577,7 @@ void MainWindow::StartScaling(HWND target) {
     cfg.pictureSettings = CurrentPictureSettings();
     cfg.relief = CurrentRelief();
     cfg.aa = CurrentAa();
+    cfg.screenShaders = screenShaders_;
     cfg.splitView = ui_.reliefSplit->checked();
 
     // Re-resolve the monitor handle in case the display configuration changed since the list was built.
@@ -2878,7 +2914,7 @@ void MainWindow::ApplyTestOptionsEarly() {
             {L"settings", PageSettings}, {L"diagnostics", PageSettings}, {L"neural", PageNeural},
             {L"loadorder", PageLoadOrder}, {L"relief", PageRelief}, {L"parallax", PageRelief},
             {L"aa", PageAa}, {L"antialiasing", PageAa}, {L"anti-aliasing", PageAa},
-            {L"benchmark", PageBenchmark}};
+            {L"benchmark", PageBenchmark}, {L"shaders", PageShaders}};
         for (const auto& p : kPages)
             if (EqualNoCase(test_.page, p.name)) view_.Navigate(p.page);
     }
@@ -2934,6 +2970,7 @@ void MainWindow::ApplyTestOptionsLate() {
         ui::Control* f = EqualNoCase(test_.focus, L"fgmode")         ? static_cast<ui::Control*>(ui_.fgMode)
                          : EqualNoCase(test_.focus, L"fgmultiplier") ? static_cast<ui::Control*>(ui_.fgMultiplier)
                          : EqualNoCase(test_.focus, L"fgtarget")     ? static_cast<ui::Control*>(ui_.fgTarget)
+                         : EqualNoCase(test_.focus, L"shaderpreset") ? static_cast<ui::Control*>(ui_.shaderPreset)
                                                                      : nullptr;
         if (f) view_.FocusControl(f, true);
     }
@@ -2979,19 +3016,19 @@ void MainWindow::ApplyTestOptionsLate() {
 
 void MainWindow::WriteTestStatus() {
     if (test_.statusFile.empty()) return;
-    std::wstring text =
+    const auto shader = screenShaders_.empty() ? ScreenShaderSettings{} : screenShaders_.front();
+    const std::wstring text =
         std::format(L"state={}\r\ngameFps={:.1f}\r\ndisplayedFps={:.1f}\r\ngeneratedFps={:.1f}\r\nframeGen={}\r\n"
                     L"addedLatencyMs={:.1f}\r\nscaler={}\r\norder={}\r\nengineOrder={}\r\n"
                     L"alsrActive={}\r\nalsrStability={}\r\nfgQuality={}\r\nmessage={}\r\n"
-                    L"fgOn={}\r\nfgMode={}\r\nfgMultiplier={}\r\nfgTargetFps={}\r\nfgRequestedMultiplier={}\r\nfgRequestedTarget={}\r\nfgAcceleration={}\r\n",
+                    L"fgOn={}\r\nfgMode={}\r\nfgMultiplier={}\r\nfgTargetFps={}\r\nfgRequestedMultiplier={}\r\nfgRequestedTarget={}\r\n"
+                    L"shaderPreset={}\r\nshaderGrid={}x{}\r\nshaderCount={}\r\n",
                     status_.state, status_.game, status_.displayed, status_.generated, status_.frameGen, status_.latencyMs,
                     status_.scaler, OrderToString(CurrentOrder()), status_.engineOrder, status_.alsrActive ? 1 : 0,
                     ui_.alsrHistory->value(), static_cast<unsigned>(CurrentFrameGen().settings.quality),
                     ui_.message->message(), ui_.frameGen->checked() ? 1 : 0, ui_.fgMode->Selected(), ui_.fgMultiplier->value(),
-                    ui_.fgTarget->value(), CurrentFrameGen().multiplier, CurrentFrameGen().targetFps, status_.fgAcceleration);
-    text += std::format(L"costState={}\r\ncostRunEnabled={}\r\ncostStopEnabled={}\r\ncostMessage={}\r\n",
-                        cost_.Running() ? L"running" : !costDone_.finished ? L"idle" : costDone_.cancelled ? L"stopped" : L"done",
-                        ui_.costRun->enabled ? 1 : 0, ui_.costStop->enabled ? 1 : 0, ui_.costRunRow->desc) + costStatusText_;
+                    ui_.fgTarget->value(), CurrentFrameGen().multiplier, CurrentFrameGen().targetFps,
+                    static_cast<uint32_t>(shader.preset), shader.manualGrid.width, shader.manualGrid.height, screenShaders_.size());
     const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     std::string utf8(static_cast<size_t>(std::max(n, 0)), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), utf8.data(), n, nullptr, nullptr);
@@ -4012,6 +4049,122 @@ std::wstring MainWindow::ReliefSummary(const EngineStats* st) const {
 // Anti-aliasing (experimental)
 // ---------------------------------------------------------------------------------------------------------------------
 
+void MainWindow::RefreshScreenShaderStack(int selection) {
+    ui_.shaderActive->Clear();
+    const auto& presets = ui_.shaderPreset->items();
+    for (size_t i = 0; i < screenShaders_.size(); ++i) {
+        const auto id = static_cast<uint32_t>(screenShaders_[i].preset);
+        const auto item = std::ranges::find(presets, id, &ui::ComboBox::Item::data);
+        if (item != presets.end()) ui_.shaderActive->AddItem(std::format(L"{}. {}", i + 1, item->text), id);
+    }
+    if (!screenShaders_.empty())
+        ui_.shaderActive->SetSelected(std::clamp(selection, 0, static_cast<int>(screenShaders_.size()) - 1));
+    SelectScreenShader();
+    UpdateShaderAddButton();
+}
+
+void MainWindow::UpdateShaderAddButton() {
+    const auto preset = ScreenShaderPresetFromId(ui_.shaderPreset->ItemData(ui_.shaderPreset->Selected()));
+    ui_.shaderAdd->SetEnabled(preset != ScreenShaderPreset::Off &&
+        std::ranges::none_of(screenShaders_, [preset](const auto& shader) { return shader.preset == preset; }));
+}
+
+void MainWindow::SelectScreenShader() {
+    const int selected = ui_.shaderActive->Selected();
+    ui_.shaderActive->SetEnabled(!screenShaders_.empty());
+    ui_.shaderRemove->SetEnabled(selected >= 0);
+    ui_.shaderUp->SetEnabled(selected > 0);
+    ui_.shaderDown->SetEnabled(selected >= 0 && selected + 1 < static_cast<int>(screenShaders_.size()));
+    if (selected >= 0) {
+        const auto& shader = screenShaders_[selected];
+        SetScreenShaderLook(shader);
+        ui_.shaderGrid->SetSelected(shader.manualGrid.Empty() ? 0 : 1);
+        ui_.shaderGridWidth->SetValue(shader.manualGrid.Empty() ? 320 : shader.manualGrid.width);
+        ui_.shaderGridHeight->SetValue(shader.manualGrid.Empty() ? 240 : shader.manualGrid.height);
+    }
+    UpdateScreenShaderUi();
+}
+
+void MainWindow::MoveScreenShader(int offset) {
+    const int selected = ui_.shaderActive->Selected();
+    const int target = selected + offset;
+    if (selected < 0 || target < 0 || target >= static_cast<int>(screenShaders_.size())) return;
+    std::swap(screenShaders_[selected], screenShaders_[target]);
+    RefreshScreenShaderStack(target);
+    OnLiveChange();
+}
+
+void MainWindow::ChangeScreenShader() {
+    const int selected = ui_.shaderActive->Selected();
+    if (selected < 0) return;
+    screenShaders_[selected] = CurrentScreenShader();
+    OnLiveChange();
+}
+
+ScreenShaderSettings MainWindow::CurrentScreenShader() const {
+    ScreenShaderSettings shader;
+    shader.preset = ScreenShaderPresetFromId(ui_.shaderActive->ItemData(ui_.shaderActive->Selected()));
+    shader.pattern = ui_.shaderPattern->value();
+    shader.beam = ui_.shaderBeam->value();
+    shader.curvature = ui_.shaderCurvature->value();
+    shader.mask = ui_.shaderMask->value();
+    shader.brightness = ui_.shaderBrightness->value();
+    shader.bgr = ui_.shaderStripeOrder->Selected() == 1;
+    if (ui_.shaderGrid->Selected() == 1) {
+        shader.manualGrid = {static_cast<uint32_t>(ui_.shaderGridWidth->value()),
+                             static_cast<uint32_t>(ui_.shaderGridHeight->value())};
+    }
+    return shader;
+}
+
+void MainWindow::SetScreenShaderLook(const ScreenShaderSettings& shader) {
+    ui_.shaderPattern->SetValue(shader.pattern);
+    ui_.shaderBeam->SetValue(shader.beam);
+    ui_.shaderCurvature->SetValue(shader.curvature);
+    ui_.shaderMask->SetValue(shader.mask);
+    ui_.shaderBrightness->SetValue(shader.brightness);
+    ui_.shaderStripeOrder->SetSelected(shader.bgr ? 1 : 0);
+}
+
+void MainWindow::UpdateScreenShaderUi() {
+    const ScreenShaderPreset preset = CurrentScreenShader().preset;
+    const bool enabled = preset != ScreenShaderPreset::Off;
+    const bool crt = preset == ScreenShaderPreset::CrtMonitor || preset == ScreenShaderPreset::CrtTv;
+    const bool lcd = preset == ScreenShaderPreset::HandheldLcd;
+    const bool grid = lcd || preset == ScreenShaderPreset::DotMatrix || preset == ScreenShaderPreset::PocketLcd;
+    const bool postEffect = preset == ScreenShaderPreset::Vibrance || preset == ScreenShaderPreset::Vignette ||
+                            preset == ScreenShaderPreset::AdaptiveSharpen;
+    ui_.shaderPatternRow->title = grid ? L"Grid strength" : L"Scanline strength";
+    ui_.shaderPatternRow->desc.clear();
+    switch (preset) {
+    case ScreenShaderPreset::Vibrance:
+        ui_.shaderPatternRow->title = L"Vibrance";
+        ui_.shaderPatternRow->desc = L"Boost muted colors";
+        break;
+    case ScreenShaderPreset::Vignette:
+        ui_.shaderPatternRow->title = L"Vignette strength";
+        ui_.shaderPatternRow->desc = L"Darken the outer edges of the image";
+        break;
+    case ScreenShaderPreset::AdaptiveSharpen:
+        ui_.shaderPatternRow->title = L"Sharpening strength";
+        ui_.shaderPatternRow->desc = L"Bring out fine detail while limiting halos";
+        break;
+    default:
+        break;
+    }
+    ui_.shaderMaskRow->title = lcd ? L"LCD stripe strength" : L"Phosphor mask strength";
+    ui_.shaderPatternRow->visible = enabled;
+    ui_.shaderBeamRow->visible = crt;
+    ui_.shaderCurvatureRow->visible = crt;
+    ui_.shaderMaskRow->visible = crt || lcd;
+    ui_.shaderStripeRow->visible = lcd;
+    ui_.shaderBrightnessRow->visible = enabled;
+    ui_.shaderGridRow->visible = enabled && !postEffect;
+    ui_.shaderGridSizeRow->visible = ui_.shaderGridRow->visible && ui_.shaderGrid->Selected() == 1;
+    ui_.shaderResetRow->visible = enabled;
+    view_.RequestLayout();
+}
+
 AaSettings MainWindow::CurrentAa() const {
     AaSettings a;
     const long long mode = ui_.aaMode->Selected() >= 0 ? ui_.aaMode->ItemData(ui_.aaMode->Selected()) : 0;
@@ -4109,6 +4262,11 @@ void MainWindow::RefreshOrderUi() {
     badge(PipelineStage::NeuralRendering, ui_.neural->checked());
     badge(PipelineStage::Relief, ui_.relief->checked());
     badge(PipelineStage::AntiAliasing, ui_.aa->checked());
+    if (screenShaders_.empty()) {
+        ui_.orderShadersRow->desc = L"Off · Final stage on the presentation GPU";
+    } else {
+        ui_.orderShadersRow->desc = std::format(L"{} active · Final stage on the presentation GPU", screenShaders_.size());
+    }
 
     const PipelineOrder o = CurrentOrder();
     std::wstring t = L"Frames move through the enabled stages from top to bottom.";
@@ -4156,7 +4314,12 @@ void MainWindow::RefreshOrderUi() {
             break;
         }
     }
-    if (!activeCount) t += L"\n\nNo processing stages are enabled.";
+    if (!screenShaders_.empty()) {
+        t += std::format(L"\n\n{}. Shaders apply the selected effects in stack order at output resolution.",
+                         o.stages.size() + 1);
+    } else if (!activeCount) {
+        t += L"\n\nNo processing stages are enabled.";
+    }
     ui_.orderExplain->SetText(t);
     view_.Invalidate();
 }

@@ -12,3 +12,6 @@ add_subdirectory(fg_dump)
 add_subdirectory(remote_fg_smoke)
 add_subdirectory(matrix_refine_smoke)
 add_subdirectory(cost_benchmark_smoke)
+
+add_executable(moonsr_screen_shader_settings_smoke screen_shader_settings_smoke.cpp ../src/app/settings.cpp)
+target_link_libraries(moonsr_screen_shader_settings_smoke PRIVATE moonsr_core)

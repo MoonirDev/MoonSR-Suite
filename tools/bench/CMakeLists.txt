@@ -17,6 +17,7 @@ add_executable(moonsr_bench
     temporal.h
     temporal_seq.cpp
     temporal.cpp
+    screen_bench.cpp
     relief_bench.cpp
     relief_bench.h
     aa_bench.cpp
@@ -24,4 +25,4 @@ add_executable(moonsr_bench
     aa_suite.cpp
     aa_suite.h
 )
-target_link_libraries(moonsr_bench PRIVATE moonsr_upscale moonsr_relief moonsr_aa moonsr_framegen moonsr_gpu moonsr_core windowscodecs ole32 gdi32 user32 advapi32)
+target_link_libraries(moonsr_bench PRIVATE moonsr_present moonsr_upscale moonsr_relief moonsr_aa moonsr_framegen moonsr_gpu moonsr_core windowscodecs ole32 gdi32 user32 advapi32)

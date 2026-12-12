@@ -32,6 +32,7 @@ int RunSelfTest(GpuRunner* gpu);
 namespace {
 
 struct Options {
+    bool screenShaders = false;
     bool gen = false, selftest = false, quality = false, time = false, listAdapters = false, saveImages = false, verbose = false;
     bool allAdapters = false, help = false, temporal = false, scalesGiven = false, relief = false, reliefNoTime = false;
     std::vector<float> reliefStrengths;
@@ -100,6 +101,7 @@ void PrintHelp() {
     printf(R"(moonsr_bench - offline upscaling benchmark (real ScalePass shaders on a real GPU)
 
 Modes (combine freely):
+  --screen-shaders       validate and time the display shaders
   --capture-set <dir>    score matched PNGs in input/, native/, and every other subdirectory as a variant
   --selftest             validate metrics / plumbing; exit code 1 if any check fails
   --gen                  (re)generate the synthetic ground truth into <out>/gt (8-bit sRGB PNG)
@@ -186,6 +188,7 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--list-adapters") o.listAdapters = true;
         else if (a == "--capture-set") { if (!(v = need(i))) return false; o.captureSet = v; }
         else if (a == "--temporal") { o.temporal = true; }
+        else if (a == "--screen-shaders") o.screenShaders = true;
         else if (a == "--relief") o.relief = true;
         else if (a == "--relief-no-time") o.reliefNoTime = true;
         else if (a == "--relief-parallax") { o.reliefParallax = true; o.relief = true; }
@@ -656,7 +659,7 @@ int main(int argc, char** argv) {
         PrintHelp();
         return 2;
     }
-    if (o.help || (!o.gen && !o.selftest && !o.quality && !o.time && !o.temporal && !o.relief && !o.reliefMotionDepth && !o.aa && !o.aaSuite && !o.listAdapters && o.captureSet.empty())) {
+    if (o.help || (!o.gen && !o.selftest && !o.quality && !o.time && !o.temporal && !o.relief && !o.reliefMotionDepth && !o.aa && !o.aaSuite && !o.screenShaders && !o.listAdapters && o.captureSet.empty())) {
         PrintHelp();
         return o.help ? 0 : 2;
     }
@@ -678,7 +681,7 @@ int main(int argc, char** argv) {
         for (auto& a : moonsr::GpuDevice::EnumerateAdapters())
             printf("%s%s | driver UMD %s | VEN_%04X DEV_%04X | VRAM %llu MiB\n", Narrow(a.name).c_str(), a.isSoftware ? " [software]" : "",
                    DriverVersionString(a.driverVersion).c_str(), a.vendorId, a.deviceId, static_cast<unsigned long long>(a.dedicatedVideoMemory >> 20));
-        if (!o.gen && !o.selftest && !o.quality && !o.time && !o.temporal) return rc;
+        if (!o.gen && !o.selftest && !o.quality && !o.time && !o.temporal && !o.screenShaders) return rc;
     }
     if (o.gen) {
         std::vector<GtImage> gts;
@@ -688,10 +691,10 @@ int main(int argc, char** argv) {
     }
 
     std::vector<AdapterInfo> adapters;
-    if (o.selftest || o.quality || o.time || o.temporal || o.relief || o.reliefMotionDepth || o.aa || o.aaSuite) {
+    if (o.selftest || o.quality || o.time || o.temporal || o.relief || o.reliefMotionDepth || o.aa || o.aaSuite || o.screenShaders) {
         adapters = PickAdapters(o, err);
         if (adapters.empty()) {
-            if (o.selftest && !o.quality && !o.time) printf("warning: %s; GPU self-checks skipped\n", err.c_str());
+            if (o.selftest && !o.quality && !o.time && !o.screenShaders) printf("warning: %s; GPU self-checks skipped\n", err.c_str());
             else { printf("error: %s\n", err.c_str()); return 1; }
         }
     }
@@ -718,6 +721,16 @@ int main(int argc, char** argv) {
         t.saveImages = o.saveImages;
         t.outDir = o.outDir;
         rc |= RunTemporalBench(t, runners, si, "t_" + FileTag(o, si));
+    }
+    if (o.screenShaders) {
+        for (const auto& adapter : adapters) {
+            auto gpu = GpuRunner::Open(adapter, err);
+            if (!gpu || !gpu->CheckScreenShaders(o.outDir / "screen-shaders" / Safe(Narrow(adapter.name)),
+                                                  o.warmup, o.iterations, err)) {
+                printf("error: %s: %s\n", Narrow(adapter.name).c_str(), err.c_str());
+                rc = 1;
+            }
+        }
     }
     if (o.relief && !adapters.empty()) {
         ReliefBenchOptions r;

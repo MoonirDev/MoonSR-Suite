@@ -1,6 +1,6 @@
 # MoonSR Suite
 
-**Version 1.3.3**
+**Version 1.3.4**
 
 MoonSR brings upscaling, frame generation, and neural rendering (plus more to come) to any game, program or window.
 It then shows the result in a borderless window at monitor resolution. It runs on Windows 10/11 and works across 
@@ -12,6 +12,7 @@ It is an experimental personal project. Quality and speed claims come only from 
 
 ## Features
 
+- **Shaders** applies an ordered stack of effects to the final SDR image. Add, reorder, and tune CRT Monitor or CRT TV with adjustable curvature, Handheld LCD, Game Boy Dot Matrix, Game Boy Pocket, Scanlines, Vibrance, Vignette, and Adaptive Sharpen. The stack runs at the end of **Load order** on the presentation GPU.
 - **Screenshots and recording:** screen capture can include the final scaled image. Capture the display to include MoonSR processing; capturing the game alone records its original image.
 
 - **Notices:** closed notices and warnings stay dismissed across restarts. Restore them with the Restore notices button in Settings.
@@ -122,7 +123,7 @@ Binaries are written to `build\main\bin`:
 
 ## Releases
 
-- **1.3.3** (2026-12-12). Smart Parallax improves surface displacement, filters strong highlights and distant surfaces, and protects the HUD earlier.
+- **1.3.4** (2026-12-12). Smart Parallax improves surface displacement, filters strong highlights and distant surfaces, and protects the HUD earlier.
 - **1.3.2** (2026-12-05). NR Superlite adds four quality presets that scale the selected Working resolution. It uses
   the full-size input to guide reconstruction. On NVIDIA, Superlite also reduces accumulated brightness shifts
   at three or more passes, and Neural Rendering uses a frame-matched motion guide to reduce flicker.

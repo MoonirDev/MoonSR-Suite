@@ -13,6 +13,7 @@
 #include "gpu/gpu_device.h"
 #include "neural/neural_bridge.h"
 #include "present/presenter.h"
+#include "present/screen_shader.h"
 
 #include <objbase.h>
 #include <wrl/client.h>
@@ -64,6 +65,7 @@ struct Engine::Impl {
     PictureSettings livePicture;    // guarded by mutex
     ReliefSettings liveRelief;      // guarded by mutex
     bool liveSplit = false;         // guarded by mutex
+    ScreenShaderStack liveScreenShader;
     AaSettings liveAa;              // guarded by mutex
     // A/B compare (pipeline thread): the raw capture, nearest + integer scaled to the output size, once per real frame.
     bool splitView = false, splitValid = false;
@@ -310,6 +312,14 @@ struct Engine::Impl {
     Size sceneSize;
     bool sceneValid = false;
     RectI sceneDestRect;
+    Size sceneCaptureGrid;
+    Size captureGrid;
+    std::unique_ptr<ScreenShaderPass> screenShader;
+    ScreenShaderStack appliedScreenShader;
+    Size screenSceneFailureSize;
+    bool screenShaderCreateFailed = false;
+    bool screenShaderDrawFailed = false;
+
     CursorState drawnCursor;
 
     // Smart parallax analyses each original capture. Its output is consumed at the selected stage boundary.
@@ -360,8 +370,31 @@ struct Engine::Impl {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> aaSceneOutput; // reused for cursor-only redraws
     bool aaScenePrepared = false;
 
-    // Scene routing: the software cursor and relief both need the finished image in `scene`.
-    bool WantScene() const { return cursor != nullptr || reliefInScene || aaInScene; }
+    bool WantScene() const { return cursor || reliefInScene || aaInScene || screenShader; }
+
+    void ApplyScreenShaderSettings(const ScreenShaderStack& settings) {
+        if (settings == appliedScreenShader) return;
+        appliedScreenShader = settings;
+        if (settings.empty()) {
+            screenShader.reset();
+            screenSceneFailureSize = {};
+            screenShaderCreateFailed = screenShaderDrawFailed = false;
+            if (!WantScene()) {
+                sceneSrv.Reset();
+                sceneRtv.Reset();
+                scene.Reset();
+                sceneSize = {};
+                sceneValid = false;
+            }
+        } else if (!screenShader && !screenShaderCreateFailed) {
+            std::wstring error;
+            screenShader = ScreenShaderPass::Create(*device, error);
+            if (!screenShader) {
+                screenShaderCreateFailed = true;
+                MSR_LOG_WARN(L"Screen shader unavailable, showing the unshaded scene: {}", error);
+            }
+        }
+    }
 
     void ReleaseRelief() {
         if (relief && scale) scale->ResetSourceCache();
@@ -1013,6 +1046,10 @@ struct Engine::Impl {
         sceneValid = false;
         drawnCursor = {};
         scale.reset();
+        screenShader.reset();
+        appliedScreenShader.clear();
+        screenSceneFailureSize = {};
+        screenShaderCreateFailed = screenShaderDrawFailed = false;
         capture.reset();
         presenter.reset();
         fgDevice = nrDevice = nullptr;
@@ -1387,6 +1424,7 @@ struct Engine::Impl {
         if (ok && toScene) {
             sceneValid = true;
             sceneDestRect = destRect;
+            sceneCaptureGrid = captureGrid;
             aaScenePrepared = false;
             aaSceneOutput.Reset();
         }
@@ -1567,6 +1605,7 @@ struct Engine::Impl {
         if (useScene) {
             sceneValid = true;
             sceneDestRect = destRect;
+            sceneCaptureGrid = captureGrid;
             aaScenePrepared = false;
             aaSceneOutput.Reset();
             reliefPhase = 1.0f; // this path only shows real frames
@@ -1578,6 +1617,8 @@ struct Engine::Impl {
     bool EnsureScene() {
         const Size size = presenter->BackBufferSize();
         if (scene && sceneSize == size) return true;
+        if (screenShader && screenSceneFailureSize == size) return false;
+        if (screenShader) screenShader->ResetViews();
         sceneSrv.Reset();
         sceneRtv.Reset();
         scene.Reset();
@@ -1595,9 +1636,11 @@ struct Engine::Impl {
         if (SUCCEEDED(hr)) hr = device->Device()->CreateRenderTargetView(scene.Get(), nullptr, &sceneRtv);
         if (FAILED(hr)) {
             MSR_LOG_ERROR(L"Scene texture {}x{} failed: {}", size.width, size.height, HrToString(hr));
+            if (screenShader) screenSceneFailureSize = size;
             scene.Reset();
             return false;
         }
+        screenSceneFailureSize = {};
         sceneSize = size;
         return true;
     }
@@ -1615,8 +1658,7 @@ struct Engine::Impl {
         else if (input != scene.Get()) aaSceneOutput = input;
     }
 
-    // Compose the retained scene before drawing the cursor and frame counter.
-    PresentStatus ComposeAndPresent(const CursorState& state) {
+    void ComposeScene() {
         ID3D11RenderTargetView* bb = presenter->BackBufferRtv();
         bool applied = false;
         PrepareSceneAa();
@@ -1626,22 +1668,48 @@ struct Engine::Impl {
             if (!reliefUpload) {
                 ID3D11ShaderResourceView* srv = composed == scene.Get() ? (EnsureSceneSrv() ? sceneSrv.Get() : nullptr)
                                                                         : AaComposedSrv(composed);
-                if (srv) applied = relief->Apply(srv, sceneSize, bb, presenter->BackBufferSize(), sceneDestRect, reliefPhase,
-                                                 1.0f, reliefAfterActiveFrameGen, reliefFrameSelection.Get());
+                if (srv && screenShader && EnsureReliefTargets(sceneSize, presenter->BackBufferFormat()) &&
+                    relief->Apply(srv, sceneSize, reliefOutputRtv.Get(), sceneSize, sceneDestRect, reliefPhase,
+                                  1.0f, reliefAfterActiveFrameGen, reliefFrameSelection.Get())) {
+                    composed = reliefOutput.Get();
+                } else if (srv) {
+                    applied = relief->Apply(srv, sceneSize, bb, presenter->BackBufferSize(), sceneDestRect, reliefPhase,
+                                            1.0f, reliefAfterActiveFrameGen, reliefFrameSelection.Get());
+                }
             } else if (auto* processed = RenderRelief(composed, full, sceneDestRect, reliefPhase)) {
                 composed = processed;
             }
+        }
+        if (screenShader) {
+            bool shaded = false;
+            if (!applied) {
+                auto* srv = composed == scene.Get() && sceneSrv ? sceneSrv.Get() : screenShader->ViewFor(composed);
+                shaded = screenShader->DrawStack(srv, bb, sceneSize, sceneDestRect, sceneCaptureGrid, appliedScreenShader);
+                applied = shaded;
+            }
+            if (!shaded && !screenShaderDrawFailed)
+                MSR_LOG_WARN(L"Screen shader stack could not be applied, showing the unshaded scene");
+            screenShaderDrawFailed = !shaded;
         }
         if (!applied) {
             Microsoft::WRL::ComPtr<ID3D11Resource> bbTex;
             bb->GetResource(&bbTex);
             device->Context()->CopyResource(bbTex.Get(), composed);
         }
+    }
+
+    // Called after scheduled waits so the cursor can be polled as late as possible.
+    PresentStatus PresentComposedScene(const CursorState& state) {
         if (cursor) {
-            cursor->Draw(state, config.targetWindow, bb, sceneSize, sceneDestRect);
+            cursor->Draw(state, config.targetWindow, presenter->BackBufferRtv(), sceneSize, sceneDestRect);
             drawnCursor = state;
         }
         return PresentBackBuffer();
+    }
+
+    PresentStatus ComposeAndPresent(const CursorState& state) {
+        ComposeScene();
+        return PresentComposedScene(state);
     }
 
     void ReportStart(std::promise<std::wstring>& started, const std::wstring& error) {
@@ -1762,6 +1830,7 @@ struct Engine::Impl {
         bool haveFgInputMode = false, lastFgPreScaled = false;
         ScaleSettings lastUpscaleSettings;
         PipelineOrder appliedOrder;
+        ScreenShaderStack screenShaderSettings;
 
         while (!stopRequested) {
             if (!presenter->PumpMessages()) {
@@ -1791,10 +1860,13 @@ struct Engine::Impl {
                 pictureSettings = livePicture;
                 reliefSettings = liveRelief;
                 aaSettings = liveAa;
+                screenShaderSettings = liveScreenShader;
                 splitView = liveSplit;
                 if (pendingIndex >= pendingCount) neuralChange.swap(pendingNeuralChange);
                 overlayEnabled = liveFrameCounter;
             }
+
+            ApplyScreenShaderSettings(screenShaderSettings);
 
             // The generator's lifetime follows the REQUESTED multiplier. The effective multiplier is decided once
             // per real frame, when it is scheduled.
@@ -2087,7 +2159,10 @@ struct Engine::Impl {
                         blit.sharpness = 0.0f;
                     }
                     rendered = RenderOnly(tex, rect, blit, destRect, toScene);
-                    if (rendered && toScene) PrepareSceneAa();
+                    if (rendered && toScene) {
+                        if (screenShader) ComposeScene();
+                        else PrepareSceneAa();
+                    }
                 }
                 const double cpuMs = QpcToMs(QpcNow() - t0);
 
@@ -2117,7 +2192,7 @@ struct Engine::Impl {
                 if (rendered && toScene) {
                     // Sample the cursor as late as possible: after the wait, right before compositing.
                     if (cursor) cursorState = cursor->Poll(config.targetWindow);
-                    ps = ComposeAndPresent(cursorState);
+                    ps = screenShader ? PresentComposedScene(cursorState) : ComposeAndPresent(cursorState);
                 } else if (rendered) {
                     ps = PresentBackBuffer();
                 }
@@ -2208,6 +2283,8 @@ struct Engine::Impl {
                     if (ps == PresentStatus::Ok) waitForSwapchain = true;
                 }
             } else if (cs == CaptureStatus::Ok) {
+                captureGrid = {static_cast<uint32_t>(frame.contentRect.Width()),
+                               static_cast<uint32_t>(frame.contentRect.Height())};
                 const int64_t t0 = QpcNow();
                 ++realCounter;
                 directAlsr = false;
@@ -2633,6 +2710,10 @@ struct Engine::Impl {
                         text += Engine::StageName(st);
                     }
                     stats.stageGpuText = StageGpuText(actual);
+                    if (screenShader && !screenShaderDrawFailed && sceneValid) {
+                        if (!text.empty()) text += L" > ";
+                        text += L"Shaders";
+                    }
                     stats.pipelineOrderText = text.empty() ? L"(no processing: frames shown as captured)" : text;
                     stats.pipelineOrderNote.clear();
                     if (orderUpscaleFirst && settings.enabled && !pendingPreScaled && fgWanted) {
@@ -2840,6 +2921,7 @@ bool Engine::Start(const EngineConfig& config, std::wstring& error) {
         impl_->livePicture = config.pictureSettings;
         impl_->liveRelief = config.relief;
         impl_->liveAa = config.aa;
+        impl_->liveScreenShader = NormalizeScreenShaderStack(config.screenShaders);
         impl_->liveSplit = config.splitView;
         impl_->pendingNeuralChange.reset();
         // The user-selected model is driven only through the optional, separately built bridge.
@@ -2967,6 +3049,11 @@ void Engine::SetReliefSettings(const ReliefSettings& settings) {
 void Engine::SetAaSettings(const AaSettings& settings) {
     std::lock_guard lock(impl_->mutex);
     impl_->liveAa = settings;
+}
+
+void Engine::SetScreenShaderStack(const ScreenShaderStack& settings) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->liveScreenShader = NormalizeScreenShaderStack(settings);
 }
 
 void Engine::SetPipelineOrder(const PipelineOrder& order) {

@@ -20,15 +20,8 @@ std::string DriverVersionString(uint64_t v) {
     return b;
 }
 
-namespace {
-std::string HrStr(const char* what, HRESULT hr) {
-    char b[128];
-    snprintf(b, sizeof(b), "%s failed (0x%08X)", what, static_cast<unsigned>(hr));
-    return b;
-}
-
 // Waits for a query to produce data. Returns false on error or after 10 s.
-bool WaitQuery(ID3D11DeviceContext* ctx, ID3D11Query* q, void* data, UINT size) {
+bool WaitGpuQuery(ID3D11DeviceContext* ctx, ID3D11Query* q, void* data, UINT size) {
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         const HRESULT hr = ctx->GetData(q, data, size, 0);
@@ -37,6 +30,13 @@ bool WaitQuery(ID3D11DeviceContext* ctx, ID3D11Query* q, void* data, UINT size) 
         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) return false;
         std::this_thread::yield();
     }
+}
+
+namespace {
+std::string HrStr(const char* what, HRESULT hr) {
+    char b[128];
+    snprintf(b, sizeof(b), "%s failed (0x%08X)", what, static_cast<unsigned>(hr));
+    return b;
 }
 
 bool CreateTargets(ID3D11Device* dev, uint32_t w, uint32_t h, ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11RenderTargetView>& rtv,
@@ -152,7 +152,7 @@ bool GpuRunner::Time(const TimingParams& p, const Image& content, TimingResult& 
     ctx->End(eventQ.Get());
     ctx->Flush();
     BOOL done = FALSE;
-    if (!WaitQuery(ctx, eventQ.Get(), &done, sizeof(done))) { err = "warm-up wait failed"; return false; }
+    if (!WaitGpuQuery(ctx, eventQ.Get(), &done, sizeof(done))) { err = "warm-up wait failed"; return false; }
 
     const uint32_t batch = std::min<uint32_t>(p.idleMs ? 5 : 50, p.iterations);
     ComPtr<ID3D11Query> disjoint;
@@ -180,12 +180,12 @@ bool GpuRunner::Time(const TimingParams& p, const Image& content, TimingResult& 
         ctx->End(disjoint.Get());
         ctx->Flush();
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-        if (!WaitQuery(ctx, disjoint.Get(), &dj, sizeof(dj))) { err = "disjoint query wait failed"; return false; }
+        if (!WaitGpuQuery(ctx, disjoint.Get(), &dj, sizeof(dj))) { err = "disjoint query wait failed"; return false; }
         std::vector<double> batchMs;
         bool ok = !dj.Disjoint;
         for (uint32_t i = 0; i < n && ok; ++i) {
             UINT64 a = 0, b = 0;
-            if (!WaitQuery(ctx, t0[i].Get(), &a, sizeof(a)) || !WaitQuery(ctx, t1[i].Get(), &b, sizeof(b))) { err = "timestamp wait failed"; return false; }
+            if (!WaitGpuQuery(ctx, t0[i].Get(), &a, sizeof(a)) || !WaitGpuQuery(ctx, t1[i].Get(), &b, sizeof(b))) { err = "timestamp wait failed"; return false; }
             if (b < a) { ok = false; break; }
             batchMs.push_back(static_cast<double>(b - a) * 1000.0 / static_cast<double>(dj.Frequency));
         }

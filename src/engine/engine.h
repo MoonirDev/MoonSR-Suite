@@ -13,6 +13,7 @@
 #include "models/model_store.h"
 #include "neural/neural_settings.h"
 #include "relief/relief_pass.h"
+#include "present/screen_shader_settings.h"
 #include "upscale/alsr_upscaler.h"
 #include "upscale/scale_pass.h"
 
@@ -115,6 +116,7 @@ struct EngineConfig {
     // Anti-aliasing (aa/aa_pass.h). With mode Off (the default) nothing is created and the frame path is unchanged.
     // Otherwise the pass runs at the position given by the load order (after upscaling by default).
     AaSettings aa;
+    ScreenShaderStack screenShaders;
     // A/B compare: left half of the output shows the raw capture (nearest, integer scaling), right half the final image.
     bool splitView = false;
 };
@@ -259,6 +261,7 @@ public:
     void SetReliefSettings(const ReliefSettings& settings);
     // Anti-aliasing. Same lifetime rules: created on the next frame, released when switched off.
     void SetAaSettings(const AaSettings& settings);
+    void SetScreenShaderStack(const ScreenShaderStack& settings);
     void SetSplitView(bool on);
 
     // Default order, display names and one-line descriptions for the UI.

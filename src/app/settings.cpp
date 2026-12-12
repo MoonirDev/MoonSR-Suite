@@ -39,12 +39,12 @@ int ReadInt(const std::wstring& path, const wchar_t* section, const wchar_t* key
 
 // GetPrivateProfileIntW parses negative numbers as 0, which breaks window positions left of / above the primary
 // monitor. Read the text and parse it with wcstol instead.
-int ReadSignedInt(const std::wstring& path, const wchar_t* section, const wchar_t* key, int def) {
+int ReadSignedInt(const std::wstring& path, const wchar_t* section, const wchar_t* key, int def, bool strict = false) {
     const std::wstring text = ReadString(path, section, key);
     if (text.empty()) return def;
     wchar_t* end = nullptr;
     const long v = wcstol(text.c_str(), &end, 10);
-    if (end == text.c_str()) return def;
+    if (end == text.c_str() || (strict && *end != L'\0')) return def;
     return static_cast<int>(std::clamp<long>(v, -1000000, 1000000));
 }
 
@@ -54,6 +54,34 @@ bool WriteString(const std::wstring& path, const wchar_t* section, const wchar_t
 
 bool WriteInt(const std::wstring& path, const wchar_t* section, const wchar_t* key, long long value) {
     return WriteString(path, section, key, std::to_wstring(value));
+}
+
+ScreenShaderSettings ReadScreenShader(const std::wstring& path, const wchar_t* section) {
+    const auto preset = ScreenShaderPresetFromId(ReadSignedInt(path, section, L"Preset", 0, true));
+    auto shader = ScreenShaderDefaults(preset);
+    shader.pattern = ReadSignedInt(path, section, L"Pattern", shader.pattern, true);
+    shader.beam = ReadSignedInt(path, section, L"Beam", shader.beam, true);
+    shader.mask = ReadSignedInt(path, section, L"Mask", shader.mask, true);
+    shader.brightness = ReadSignedInt(path, section, L"Brightness", shader.brightness, true);
+    shader.bgr = ReadSignedInt(path, section, L"BGR", 0, true) == 1;
+    shader.manualGrid = {static_cast<uint32_t>(ReadSignedInt(path, section, L"GridWidth", 0, true)),
+                         static_cast<uint32_t>(ReadSignedInt(path, section, L"GridHeight", 0, true))};
+    shader.curvature = ReadSignedInt(path, section, L"Curvature", shader.curvature, true);
+    return shader;
+}
+
+bool WriteScreenShader(const std::wstring& path, const wchar_t* section, const ScreenShaderSettings& shader) {
+    bool ok = true;
+    ok &= WriteInt(path, section, L"Preset", static_cast<uint32_t>(shader.preset));
+    ok &= WriteInt(path, section, L"Pattern", shader.pattern);
+    ok &= WriteInt(path, section, L"Beam", shader.beam);
+    ok &= WriteInt(path, section, L"Curvature", shader.curvature);
+    ok &= WriteInt(path, section, L"Mask", shader.mask);
+    ok &= WriteInt(path, section, L"Brightness", shader.brightness);
+    ok &= WriteInt(path, section, L"BGR", shader.bgr ? 1 : 0);
+    ok &= WriteInt(path, section, L"GridWidth", shader.manualGrid.width);
+    ok &= WriteInt(path, section, L"GridHeight", shader.manualGrid.height);
+    return ok;
 }
 
 } // namespace
@@ -188,6 +216,16 @@ AppSettings LoadSettings() {
     s.aaStrengthPercent = std::clamp(ReadSignedInt(path, L"AntiAliasing", L"StrengthPercent", 70), 0, 100);
     s.aaProtectText = ReadSignedInt(path, L"AntiAliasing", L"ProtectText", 1) != 0;
     s.aaProtectHud = ReadSignedInt(path, L"AntiAliasing", L"ProtectHud", 1) != 0;
+    const int shaderCount = ReadSignedInt(path, L"Shaders", L"StackCount", -1, true);
+    if (shaderCount < 0) {
+        s.screenShaders = {ReadScreenShader(path, L"Shaders")};
+    } else {
+        for (int i = 1; i <= std::min(shaderCount, static_cast<int>(kMaxScreenShaders)); ++i) {
+            const auto section = L"Shader " + std::to_wstring(i);
+            s.screenShaders.push_back(ReadScreenShader(path, section.c_str()));
+        }
+    }
+    s.screenShaders = NormalizeScreenShaderStack(s.screenShaders);
     s.pipelineOrder = ReadString(path, L"Pipeline", L"Order");
     s.benchGpu.vendorId = static_cast<unsigned>(ReadInt(path, L"Benchmark", L"GpuVendorId", 0));
     s.benchGpu.deviceId = static_cast<unsigned>(ReadInt(path, L"Benchmark", L"GpuDeviceId", 0));
@@ -299,6 +337,13 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"AntiAliasing", L"StrengthPercent", s.aaStrengthPercent);
     ok &= WriteInt(path, L"AntiAliasing", L"ProtectText", s.aaProtectText ? 1 : 0);
     ok &= WriteInt(path, L"AntiAliasing", L"ProtectHud", s.aaProtectHud ? 1 : 0);
+    const auto stack = NormalizeScreenShaderStack(s.screenShaders);
+    bool shadersSaved = true;
+    for (size_t i = 0; i < stack.size(); ++i) {
+        const auto section = L"Shader " + std::to_wstring(i + 1);
+        shadersSaved &= WriteScreenShader(path, section.c_str(), stack[i]);
+    }
+    ok &= shadersSaved && WriteInt(path, L"Shaders", L"StackCount", stack.size());
     ok &= WriteString(path, L"Pipeline", L"Order", s.pipelineOrder);
     ok &= WriteInt(path, L"Benchmark", L"GpuVendorId", s.benchGpu.vendorId);
     ok &= WriteInt(path, L"Benchmark", L"GpuDeviceId", s.benchGpu.deviceId);

@@ -1,4 +1,5 @@
 #include "pages.h"
+#include "present/screen_shader_settings.h"
 
 #include "core/version.h"
 
@@ -519,6 +520,85 @@ void BuildPages(ui::View& view, AppUi& u) {
                   {{u.reliefDetail, 300.0f}});
     }
 
+    // ---------------------------------------------------------------- Shaders
+    {
+        ui::Page* p = view.AddPage(L"Shaders", kIconPicture, L"Shaders");
+        u.shaderPreset = p->Make<ComboBox>();
+        const auto addPreset = [&](const wchar_t* name, ScreenShaderPreset preset) {
+            u.shaderPreset->AddItem(name, static_cast<uint32_t>(preset));
+        };
+        addPreset(L"CRT Monitor", ScreenShaderPreset::CrtMonitor);
+        addPreset(L"CRT TV", ScreenShaderPreset::CrtTv);
+        addPreset(L"Handheld LCD", ScreenShaderPreset::HandheldLcd);
+        addPreset(L"Game Boy Dot Matrix", ScreenShaderPreset::DotMatrix);
+        addPreset(L"Scanlines", ScreenShaderPreset::Scanlines);
+        addPreset(L"Game Boy Pocket", ScreenShaderPreset::PocketLcd);
+        addPreset(L"Vibrance", ScreenShaderPreset::Vibrance);
+        addPreset(L"Vignette", ScreenShaderPreset::Vignette);
+        addPreset(L"Adaptive Sharpen", ScreenShaderPreset::AdaptiveSharpen);
+        u.shaderPreset->SetSelected(0);
+        u.shaderActive = p->Make<ComboBox>();
+        u.shaderAdd = p->Make<ui::Button>();
+        u.shaderRemove = p->Make<ui::Button>();
+        u.shaderUp = p->Make<ui::Button>();
+        u.shaderDown = p->Make<ui::Button>();
+        u.shaderAdd->SetText(L"Add");
+        u.shaderRemove->SetText(L"Remove");
+        u.shaderUp->SetText(L"Move up");
+        u.shaderDown->SetText(L"Move down");
+
+        u.shaderGrid = p->Make<ComboBox>();
+        u.shaderGrid->AddItem(L"Auto (capture size)", 0);
+        u.shaderGrid->AddItem(L"Manual", 1);
+        u.shaderGrid->SetSelected(0);
+        u.shaderGridWidth = p->Make<ui::NumberBox>();
+        u.shaderGridHeight = p->Make<ui::NumberBox>();
+        u.shaderGridWidth->Setup(1, ScreenShaderSettings::kMaxGridSize, L" px");
+        u.shaderGridHeight->Setup(1, ScreenShaderSettings::kMaxGridSize, L" px");
+        u.shaderGridWidth->SetValue(320);
+        u.shaderGridHeight->SetValue(240);
+
+        u.shaderStripeOrder = p->Make<ComboBox>();
+        u.shaderStripeOrder->AddItem(L"RGB", 0);
+        u.shaderStripeOrder->AddItem(L"BGR", 1);
+        u.shaderStripeOrder->SetSelected(0);
+        u.shaderPattern = p->Make<Slider>();
+        u.shaderBeam = p->Make<Slider>();
+        u.shaderMask = p->Make<Slider>();
+        u.shaderBrightness = p->Make<Slider>();
+        u.shaderCurvature = p->Make<Slider>();
+        for (auto* slider : {u.shaderPattern, u.shaderBeam, u.shaderMask, u.shaderCurvature}) slider->Setup(0, 100, 1, L"%");
+        u.shaderBrightness->Setup(50, 150, 1, L"%");
+        u.shaderReset = p->Make<ui::Button>();
+        u.shaderReset->SetText(L"Reset look");
+
+        ui::Card& stack = p->AddCard();
+        p->AddRow(stack, kIconPicture, L"Add shader", L"Add an effect to the end of the stack",
+                  {{u.shaderPreset, 187.0f}, {u.shaderAdd, 68.0f}});
+        p->AddRow(stack, kIconPicture, L"Active shaders", L"Effects run in the order shown. Select one to edit it.",
+                                 {{u.shaderActive, 255.0f}});
+        p->AddRow(stack, kIconOrderNav, L"Manage selected shader", L"",
+                  {{u.shaderUp, 79.0f}, {u.shaderDown, 94.0f}, {u.shaderRemove, 80.0f}});
+        ui::Card& c = p->AddCard();
+        u.shaderGridRow = &p->AddRow(c, kIconFit, L"Logical pixel grid",
+            L"Use the native video size if your emulator scales its output before capture",
+            {{u.shaderGrid, 225.0f}});
+        u.shaderGridSizeRow = &p->AddRow(c, kIconDetail, L"Native width and height",
+            L"For best alignment, capture the video without emulator controls or borders",
+            {{u.shaderGridWidth, 100.0f}, {u.shaderGridHeight, 100.0f}});
+        u.shaderPatternRow = &p->AddRow(c, kIconStructure, L"Scanline strength", L"", {{u.shaderPattern, 250.0f}});
+        u.shaderBeamRow = &p->AddRow(c, kIconSharp, L"Beam softness", L"Blend light across nearby pixels",
+                                    {{u.shaderBeam, 250.0f}});
+        u.shaderCurvatureRow = &p->AddRow(c, kIconFit, L"Screen curvature",
+                                         L"Bend the image and round the CRT corners", {{u.shaderCurvature, 250.0f}});
+        u.shaderMaskRow = &p->AddRow(c, kIconColour, L"Phosphor mask strength", L"", {{u.shaderMask, 250.0f}});
+        u.shaderStripeRow = &p->AddRow(c, kIconColour, L"LCD stripe order", L"", {{u.shaderStripeOrder, 120.0f}});
+        u.shaderBrightnessRow = &p->AddRow(c, kIconBrightness, L"Brightness", L"Adjust midtone gain",
+                                          {{u.shaderBrightness, 250.0f}});
+        u.shaderResetRow = &p->AddRow(c, kIconReset, L"Preset defaults", L"Restore the selected preset’s look",
+                                     {{u.shaderReset, 124.0f}});
+    }
+
     // ---------------------------------------------------------------- Load order
     {
         ui::Page* p = view.AddPage(L"Load order", kIconOrderNav, L"Load order");
@@ -552,6 +632,11 @@ void BuildPages(ui::View& view, AppUi& u) {
         for (ui::ComboBox* gpu : u.stageGpu) {
             p->AddChild(gpu);  // the list positions and draws them next to their stage
         }
+        u.orderShadersOpen = p->Make<ui::Button>();
+        u.orderShadersOpen->SetText(L"Open Shaders");
+        auto& finalStage = p->AddCard();
+        u.orderShadersRow = &p->AddRow(finalStage, kIconPicture, L"Shaders", L"Final stage on the presentation GPU",
+                                       {{u.orderShadersOpen, 132.0f}});
         p->AddInfo(u.gpuNote);
         p->AddFree(u.orderReset, 0.0f, 32.0f);
         p->AddSection(L"What this order does");

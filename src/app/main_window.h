@@ -293,7 +293,16 @@ private:
     std::vector<AdapterInfo> adapters_;  // display order: hardware first, software last
     std::vector<ScalerDesc> scalers_;    // available scalers only
 
+    ScreenShaderSettings CurrentScreenShader() const;
+    void RefreshScreenShaderStack(int selection);
+    void SelectScreenShader();
+    void MoveScreenShader(int offset);
+    void ChangeScreenShader();
+    void UpdateShaderAddButton();
+    void SetScreenShaderLook(const ScreenShaderSettings& settings);
+    void UpdateScreenShaderUi();
     AppSettings settings_;
+    ScreenShaderStack screenShaders_;
     Engine engine_;
     bool engineActive_ = false;  // Start() succeeded and Stop() has not been called since
     bool inStart_ = false;       // re-entrancy guard around Engine::Start
