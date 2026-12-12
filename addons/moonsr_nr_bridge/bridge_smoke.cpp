@@ -7,6 +7,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <vector>
 #include <stdexcept>
@@ -45,9 +46,9 @@ int wmain(int argc, wchar_t** argv) {
         const bool amdFixture = argc > 1 && std::wstring_view(argv[1]) == L"--amd-fixture";
         const bool amd = amdFixture || (argc > 1 && std::wstring_view(argv[1]) == L"--amd");
         const int modelArg = amd ? 2 : 1;
-        check(argc <= modelArg + 2 && (!amd || argc > modelArg),
+        check(argc <= modelArg + (timing ? 5 : 2) && (!amd || argc > modelArg),
               "Usage: MoonSR_NrBridgeSmoke.exe [--priority] [--shared-motion] [--timing | --first-device <adapter>] [--amd] "
-              "[runtime path [adapter name substring]]");
+              "[runtime path [adapter name substring [timing resolution % [passes [Superlite quality 0-3]]]]]");
         check(!firstDevice || (!amd && !timing && argc > 1), "--first-device needs an NVIDIA runtime path");
         const bool usingFixture = argc == 1;
         auto model = usingFixture ? (dir / L"MoonSR_NrFixture.dll").wstring() : std::filesystem::absolute(argv[modelArg]).wstring();
@@ -152,6 +153,18 @@ int wmain(int argc, wchar_t** argv) {
             return expected ? 0 : 1;
         }
         if (timing) {
+            const auto timingOption = [&](int index, long fallback, long minimum, long maximum) {
+                if (argc <= index) return fallback;
+                wchar_t* end = nullptr;
+                const long value = std::wcstol(argv[index], &end, 10);
+                check(end != argv[index] && *end == L'\0' && value >= minimum && value <= maximum,
+                      "Timing option outside supported range");
+                return value;
+            };
+            cfg.resolutionPercent = static_cast<uint32_t>(timingOption(modelArg + 2, 100, 25, 100));
+            cfg.passes = static_cast<uint32_t>(timingOption(modelArg + 3, 1, 1, 20));
+            cfg.superlite = argc > modelArg + 4;
+            cfg.superliteQuality = static_cast<uint32_t>(timingOption(modelArg + 4, 0, 0, 3));
             constexpr unsigned width = 1280, height = 720, warmup = 24, count = 160;
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = width;
@@ -207,8 +220,10 @@ int wmain(int argc, wchar_t** argv) {
                         std::chrono::steady_clock::now() - start).count());
             }
             std::sort(elapsed.begin(), elapsed.end());
-            printf("%ux%u, %u frames, one pass: p50 %.3f ms, p95 %.3f ms, max %.3f ms\n",
-                   width, height, count, elapsed[count / 2 - 1], elapsed[count * 95 / 100 - 1], elapsed.back());
+            printf("%ux%u, %u frames, %u pass(es), %u%% resolution, Superlite %ls: p50 %.3f ms, p95 %.3f ms, max %.3f ms\n",
+                   width, height, count, cfg.passes, cfg.resolutionPercent,
+                   cfg.superlite ? argv[modelArg + 4] : L"off", elapsed[count / 2 - 1],
+                   elapsed[count * 95 / 100 - 1], elapsed.back());
             api->Destroy(instance);
             instance = nullptr;
             FreeLibrary(module);
@@ -291,7 +306,7 @@ int wmain(int argc, wchar_t** argv) {
             hrcheck(device->CreateTexture2D(&desc, &data, &source), "Create source");
             MoonSrNrBridgeFrame frame{}; frame.size = sizeof(frame); frame.texture = source.Get();
             ComPtr<ID3D11Texture2D> separateGuide;
-            if (usingFixture && frameIndex == 1) {
+            if (usingFixture && frameIndex == 1 && (!sharedMotion || scenario == 0)) {
                 hrcheck(device->CreateTexture2D(&desc, &data, &separateGuide), "Create separate flow guide");
                 frame.flowGuide = separateGuide.Get();
             } else if (sharedMotion && !amd) {
@@ -311,6 +326,8 @@ int wmain(int argc, wchar_t** argv) {
             frame.saturation = 100;
             if (scenario == 3 && (frameIndex == 1 || frameIndex == 2)) frame.pictureEnabled = 1;
             if (scenario == 3 && frameIndex == 2) frame.exposure = 100;
+            const bool testSubmissionStall = usingFixture && scenario == 1 && frameIndex == 2;
+            if (testSubmissionStall) Sleep(275);
             MoonSrNrBridgeOutput out{}; out.size = sizeof(out);
             if (api->Process(instance, &frame, &out, &error) != MOONSR_NR_BRIDGE_OK) {
                 fwprintf(stderr, L"Process frame %u: %ls\n", frameIndex, error ? error : L"unknown"); throw std::runtime_error("Process failed");
@@ -321,6 +338,9 @@ int wmain(int argc, wchar_t** argv) {
                 check(live() == activePasses, "Incorrect active pass count");
                 check(evaluates() == expectedCalls, "Incorrect evaluation count");
                 const auto* calls = trace() + expectedCalls - activePasses;
+                if (testSubmissionStall)
+                    check(calls[0].reset == (sharedMotion ? 0u : 1u),
+                          "A submission stall must preserve shared capture history and reset legacy history");
                 check(std::abs(calls[0].localTone - cfg.tonePercent / 100.0f) < 0.0001f,
                       "Model tone setting was not applied");
                 check(calls[0].colour->GetDesc().Width == static_cast<unsigned>(width * workingPercent / 100) &&

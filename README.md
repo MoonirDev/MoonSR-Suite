@@ -123,6 +123,8 @@ Binaries are written to `build\main\bin`:
 
 ## Releases
 
+- **1.3.6** (2026-12-12) keeps NVIDIA neural motion buffers allocated across capture gaps and preserves detail history
+  through submission stalls when capture remains continuous. Reduces cross-GPU stalls with FP16 neural rendering.
 - **1.3.5** (2026-12-12) shares one motion estimate per capture pair across Frame Generation, MoonSR upscaling,
   Temporal AA, Smart Parallax, and the bundled NVIDIA bridge when compatible. Smart Parallax and MoonSR upscaling
   also reuse relative depth estimated from capture motion.

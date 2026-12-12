@@ -1,10 +1,12 @@
 #include "capture/capture_source.h"
+#include "core/log.h"
 #include "engine/remote_stages.h"
 #include "engine/shared_motion.h"
 #include "framegen/frame_generator.h"
 
 #include <wrl/client.h>
 #include <DirectXPackedVector.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -73,6 +75,55 @@ ComPtr<ID3D11Resource> Resource(ID3D11ShaderResourceView* view) {
     view->GetResource(&resource);
     return resource;
 }
+
+void TestRemoteNr(GpuDevice& capture, GpuDevice& remote, const wchar_t* model, bool legacyGuide) {
+    InitLog(legacyGuide ? L"nr-remote-legacy-guide.log" : L"nr-remote-guide.log");
+    NeuralSettings settings;
+    settings.superlite = true;
+    settings.superliteQuality = 1;
+    std::wstring error;
+    auto inner = NeuralBridge::Create(remote, model, settings, error);
+    const auto bridge = inner ? CreateRemoteNeuralBridge(capture, remote, std::move(inner), error) : nullptr;
+    if (!bridge) fwprintf(stderr, L"%ls\n", error.c_str());
+    Check(bridge && bridge->SupportsSharedMotion(), "start remote NVIDIA NR with shared motion");
+    SharedMotion motion(capture);
+    SharedMotion bootstrap(capture);
+    auto* emptyGuide = bootstrap.NeuralGuide(1.0f, 0.0f, false);
+    Check(emptyGuide != nullptr, "make legacy guide");
+    const Size size{1280, 720};
+    const RectI rect{0, 0, 1280, 720};
+    const std::array inputs{MakeFrame(capture, size, 0), MakeFrame(capture, size, 2)};
+    FrameGenSettings flow;
+    flow.hudProtection = false;
+    int64_t qpc = QpcNow();
+    std::vector<double> gaps;
+    for (uint64_t i = 0; i < 72; ++i) {
+        const bool gap = i % 8 == 0;
+        qpc += gap ? QpcFrequency() / 2 : QpcFrequency() / 60;
+        auto* image = inputs[i % inputs.size()].Get();
+        CapturedFrame frame;
+        frame.texture = image;
+        frame.textureSize = size;
+        frame.contentRect = rect;
+        frame.captureQpc = qpc;
+        frame.sequence = i + 1;
+        motion.Push(frame, flow, false);
+        const bool compatible = motion.Pair().valid;
+        auto* guide = legacyGuide && !compatible ? emptyGuide : motion.NeuralGuide(1.0f, 0.0f, compatible);
+        ID3D11Texture2D* output = nullptr;
+        RectI outputRect;
+        const auto start = QpcNow();
+        const bool ok = bridge->ProcessWithGuide(image, rect, guide, qpc, i + 1, !compatible, {}, output, outputRect, error);
+        const double submitMs = QpcToMs(QpcNow() - start);
+        if (!ok) fwprintf(stderr, L"%ls\n", error.c_str());
+        Check(ok && output && outputRect == rect, "process and return the remote NR frame");
+        Read<uint32_t>(capture, output, DXGI_FORMAT_B8G8R8A8_UNORM, 50, 50);
+        if (i && gap) gaps.push_back(submitMs);
+    }
+    std::sort(gaps.begin(), gaps.end());
+    printf("Remote FP16 NR: 72 frames, %zu post-warmup gaps, median gap submission %.3f ms (%s guide)\n",
+           gaps.size(), gaps[gaps.size() / 2], legacyGuide ? "resizing" : "stable");
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -81,15 +132,24 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring_view remoteName = argc > 2 ? argv[2] : L"";
         std::wstring error;
         std::unique_ptr<GpuDevice> gpu, remote;
-        for (const auto& adapter : GpuDevice::EnumerateAdapters()) {
-            if (!gpu && adapter.name.find(requested) != std::wstring::npos)
-                gpu = GpuDevice::Create(&adapter.luid, error);
+        const auto adapters = GpuDevice::EnumerateAdapters();
+        // NGX needs the NR adapter's device to be created first for in-process testing.
+        for (const auto& adapter : adapters) {
             if (!remote && !remoteName.empty() && adapter.name.find(remoteName) != std::wstring::npos)
                 remote = GpuDevice::Create(&adapter.luid, error);
+        }
+        for (const auto& adapter : adapters) {
+            if (!gpu && adapter.name.find(requested) != std::wstring::npos)
+                gpu = GpuDevice::Create(&adapter.luid, error);
         }
         Check(gpu != nullptr, "open requested GPU");
         Check(remoteName.empty() || remote, "open requested remote GPU");
         wprintf(L"Adapter: %ls\n", gpu->Info().name.c_str());
+        if (argc > 3) {
+            Check(remote && !LuidEqual(gpu->Info().luid, remote->Info().luid), "open distinct adapters for remote NR");
+            TestRemoteNr(*gpu, *remote, argv[3], argc > 4 && std::wstring_view(argv[4]) == L"legacy");
+            return 0;
+        }
         SharedMotion motion(*gpu);
         auto fg = FrameGenerator::Create(*gpu, error, true);
         auto remoteFg = remote ? CreateRemoteFrameGenerator(*gpu, *remote, false, error, nullptr, true) : nullptr;
@@ -139,6 +199,13 @@ int wmain(int argc, wchar_t** argv) {
         auto* guide = motion.NeuralGuide(0.75f, 0.25f, true);
         const auto phases = Read<std::array<float, 4>>(*gpu, guide, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 2 * pair.field.cells.height);
         Check(phases[0] == 0.75f && phases[1] == 0.25f, "bridge gets presentation phases from the same pair");
+        Check(motion.NeuralGuide(1.0f, 0.0f, false) == guide, "a discontinuity keeps the neural transport texture");
+        const auto disabled = Read<std::array<float, 4>>(*gpu, guide, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 2 * pair.field.cells.height);
+        Check(disabled == std::array<float, 4>{}, "the retained guide marks its old vectors as invalid");
+        Check(motion.NeuralGuide(1.0f, 0.75f, true) == guide, "motion can resume in the same texture");
+        const auto resumed = Read<std::array<float, 4>>(*gpu, guide, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 2 * pair.field.cells.height);
+        Check(resumed[0] == kSize.width && resumed[1] == kSize.height && resumed[2] > 0.0f,
+              "motion resuming in the same capture pair restores the original metadata");
         auto out = MakeFrame(*gpu, kSize, 0);
         ComPtr<ID3D11RenderTargetView> rtv;
         Check(SUCCEEDED(gpu->Device()->CreateRenderTargetView(out.Get(), nullptr, &rtv)) && fg->Interpolate(0.5f, rtv.Get()),

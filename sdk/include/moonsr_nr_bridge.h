@@ -59,7 +59,7 @@ typedef struct MoonSrNrBridgeFrame {
     // Bridges exporting MoonSR_NrBridge_SupportsSharedMotion may also receive a 2D RGBA32F field.
     // Two stacked grids hold forward and backward capture-pixel XY, confidence, and residual.
     // The final row contains (capture width, capture height, cell pixels, cut) at x=0 and
-    // (current phase, previous phase, 0, 0) at x=1. A 2x1 field signals unavailable motion.
+    // (current phase, previous phase, 0, 0) at x=1. A 2x1 field or zero cell size signals unavailable motion.
     void* flowGuide;
 } MoonSrNrBridgeFrame;
 

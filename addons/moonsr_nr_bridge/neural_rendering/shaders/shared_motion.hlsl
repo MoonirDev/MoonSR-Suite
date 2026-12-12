@@ -32,7 +32,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     const float2 phases = packed.Load(int3(1, height - 1, 0)).xy;
     // Report a cut once per capture pair, even if the scheduler presents several phases.
     if (all(id.xy == 0)) summary.Store2(0, cut && phases.y == 0.0 ? uint2(1000000, 1000000) : uint2(0, 0));
-    if (height <= 1 || reset || cut) {
+    if (height <= 1 || header.z <= 0.0 || reset || cut) {
         motion[id.xy] = 0.0;
         return;
     }

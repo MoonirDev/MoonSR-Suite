@@ -276,7 +276,9 @@ void Pipeline::Process(const EamRealFrame &frame, const CompositionSettings &set
     const bool shared = guideDesc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
     slot.usesSharedMotion = shared;
     const uint64_t now = GetTickCount64();
-    bool reset = reset_ || previous_ < 0 || frame.sequence != lastSequence_ + 1 || now - lastFrameTick_ > 250 ||
+    // With shared motion the engine signals capture discontinuities explicitly. A slow submission
+    // or helper stall can leave the capture pair continuous, so wall time alone must not reset it.
+    bool reset = reset_ || previous_ < 0 || frame.sequence != lastSequence_ + 1 || (!shared && now - lastFrameTick_ > 250) ||
                  slots_[previous_].usesSharedMotion != shared;
     // Consume completed scene comparisons without making command submission wait on the GPU.
     // A detected cut resets the next available frame; explicit discontinuities still reset immediately.

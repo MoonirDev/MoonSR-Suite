@@ -160,7 +160,7 @@ struct SharedMotion::Impl {
     uint64_t lastSequence = 0, epoch = 0, packedEpoch = 0;
     MotionDispatch pack;
     Texture packed;
-    Texture neuralGuide, emptyNeuralGuide;
+    Texture neuralGuide;
     uint64_t neuralEpoch = 0;
     std::list<AdapterViews> adapters;
     bool creationFailed = false;
@@ -300,13 +300,16 @@ ID3D11Texture2D* SharedMotion::NeuralGuide(float phase, float previousPhase, boo
     auto& m = *impl_;
     auto* packed = compatible ? PackedField() : nullptr;
     auto* ctx = m.gpu.Context();
-    if (!packed) {
-        if (!m.emptyNeuralGuide.uav) {
-            if (!m.emptyNeuralGuide.Ensure(m.gpu, {2, 1}, 1)) return nullptr;
-            const float zero[4]{};
-            ctx->ClearUnorderedAccessViewFloat(m.emptyNeuralGuide.uav.Get(), zero);
-        }
-        return m.emptyNeuralGuide.texture.Get();
+    if (!packed || m.packed.size.width < 2) {
+        // Keep the transport extent across discontinuities. A zero metadata row disables motion
+        // even when the texture still contains vectors from an earlier frame.
+        if (m.neuralGuide.size.Empty() && !m.neuralGuide.Ensure(m.gpu, {2, 1}, 1)) return nullptr;
+        const uint32_t y = m.neuralGuide.size.height - 1;
+        const D3D11_BOX header{0, y, 0, 2, y + 1, 1};
+        const float metadata[8]{};
+        ctx->UpdateSubresource(m.neuralGuide.texture.Get(), 0, &header, metadata, sizeof(metadata), 0);
+        m.neuralEpoch = 0;
+        return m.neuralGuide.texture.Get();
     }
     if (m.neuralEpoch != m.epoch) {
         if (!m.neuralGuide.Ensure(m.gpu, m.packed.size, 1)) return nullptr;
