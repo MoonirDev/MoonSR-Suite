@@ -134,6 +134,7 @@ void Units() {
 void Features(const AdapterInfo& gpu, const std::wstring& model) {
     CostRequest r = Request(gpu);
     r.neuralModelPath = model;
+    if (!model.empty()) r.neural.runtime = NeuralRuntime::Vendor;
     r.neural.passes = 2;
     const CostProgress p = Run(r);
     Check(p.finished && p.error.empty(), gpu.name + L": complete test finishes " + p.error);
@@ -216,6 +217,7 @@ void Cancel(const AdapterInfo& gpu, const std::wstring& model) {
         CostRequest r = Request(gpu);
         r.group = L"Neural rendering";
         r.neuralModelPath = model;
+        if (!model.empty()) r.neural.runtime = NeuralRuntime::Vendor;
         r.neural.passes = 8;
         CostBenchmark b;
         std::wstring error;
@@ -242,6 +244,7 @@ void Leak(const AdapterInfo& gpu, const std::wstring& model) {
     };
     CostRequest r = Request(gpu);
     r.neuralModelPath = model;
+    if (!model.empty()) r.neural.runtime = NeuralRuntime::Vendor;
     Run(r); // driver and shader caches
     Run(r);
     DWORD h0 = 0, h1 = 0;
@@ -331,6 +334,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         r.group = group;
         r.neuralModelPath = model;
+        if (!model.empty()) r.neural.runtime = NeuralRuntime::Vendor;
         const CostProgress p = Run(r);
         std::printf("%ls", (csv ? CostCsv(r, p, 140.0) : CostText(r, p, 140.0)).c_str());
         std::printf("\n%.1f s, %u discarded intervals %ls\n", p.seconds, p.discardedIntervals, p.error.c_str());

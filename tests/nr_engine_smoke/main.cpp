@@ -1,11 +1,14 @@
-// Exercises capture, neural rendering, frame generation and presentation with a user-selected model.
+// Exercises capture, neural rendering, frame generation and presentation.
 #include "engine/engine.h"
+#include "core/log.h"
 #include <windows.h>
 #include <cstdio>
 #include <string>
 #include <string_view>
 #include <algorithm>
 #include <cstdlib>
+
+int RunShaderFixture();
 
 namespace {
 unsigned g_frame = 0;
@@ -22,8 +25,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 }
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--shader-fixture") return RunShaderFixture();
     if (argc != 2 && argc != 3 && argc != 4 && argc != 5 && argc != 6) {
-        fwprintf(stderr, L"Usage: moonsr_nr_engine_smoke <model id | --amd> [order index [live | superlite | no-fg | superlite-no-fg] | passes resolution preset]\n"); return 2;
+        fwprintf(stderr, L"Usage: moonsr_nr_engine_smoke <model id | --amd | --shader> [order index [live | multipass-live | superlite | no-fg | superlite-no-fg | gaps] | passes resolution preset]\n"); return 2;
     }
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"MoonSrNrEngineSmoke"; RegisterClassW(&wc);
@@ -36,7 +40,9 @@ int wmain(int argc, wchar_t** argv) {
     cfg.cursor = moonsr::CursorMode::None;
     cfg.neuralRendering = true;
     const bool amd = std::wstring(argv[1]) == L"--amd";
-    if (!amd) cfg.neuralModelId = argv[1];
+    const bool shader = std::wstring_view(argv[1]) == L"--moonnr" || std::wstring_view(argv[1]) == L"--shader";
+    if (!shader) cfg.neuralSettings.runtime = moonsr::NeuralRuntime::Vendor;
+    if (!amd && !shader) cfg.neuralModelId = argv[1];
     if (cfg.neuralModelId.find(L'\\') != std::wstring::npos || cfg.neuralModelId.find(L'/') != std::wstring::npos) {
         moonsr::ModelInfo info; std::wstring importError;
         const auto result = moonsr::Engine::Models().Import(cfg.neuralModelId, info, importError);
@@ -51,9 +57,11 @@ int wmain(int argc, wchar_t** argv) {
     moonsr::PipelineOrder switchedOrder;
     std::wstring switchedText;
     const std::wstring_view mode = argc == 4 ? argv[3] : L"";
+    const bool exerciseGaps = mode == L"gaps";
     const bool superlite = mode == L"superlite" || mode == L"superlite-no-fg";
-    const bool noFg = mode == L"no-fg" || mode == L"superlite-no-fg";
-    const bool exerciseLive = mode == L"live" || superlite;
+    const bool multipassLive = mode == L"multipass-live";
+    const bool noFg = mode == L"no-fg" || mode == L"superlite-no-fg" || multipassLive;
+    const bool exerciseLive = mode == L"live" || superlite || multipassLive;
     if (argc == 3 || argc == 4 || argc == 6) {
         using S = moonsr::PipelineStage;
         const std::vector<std::vector<S>> orders{{S::NeuralRendering,S::FrameGeneration,S::Upscaling},
@@ -72,7 +80,7 @@ int wmain(int argc, wchar_t** argv) {
             if (!expectedOrder.empty()) expectedOrder += L" > ";
             expectedOrder += moonsr::Engine::StageName(stage);
         }
-        cfg.neuralSettings.passes = 1;
+        cfg.neuralSettings.passes = multipassLive ? 3 : 1;
         if (argc >= 4 && std::wstring(argv[3]) == L"alsr") cfg.scale.scaler = moonsr::ScalerKind::MoonALSR;
         if (argc == 6) {
             const int target = _wtoi(argv[5]);
@@ -93,15 +101,16 @@ int wmain(int argc, wchar_t** argv) {
         cfg.neuralSettings.resolutionPercent = static_cast<uint32_t>(std::clamp(_wtoi(argv[3]), 25, 100));
         cfg.neuralSettings.preset = static_cast<uint32_t>(std::clamp(_wtoi(argv[4]), 0, 2));
     }
+    if (shader) cfg.neuralSettings.shaderPreset = cfg.neuralSettings.preset;
     cfg.frameGen.multiplier = noFg ? 1 : 2;
     uint64_t largestMemory = 0;
     bool foundAdapter = false;
     wchar_t requestedAdapter[256]{};
-    const DWORD adapterLength = GetEnvironmentVariableW(L"MOONSR_NR_SMOKE_ADAPTER", requestedAdapter, ARRAYSIZE(requestedAdapter));
-    const std::wstring_view adapterFilter = adapterLength < ARRAYSIZE(requestedAdapter) ? requestedAdapter : L"";
+    const DWORD adapterLength = GetEnvironmentVariableW(L"MOONSR_NR_SMOKE_ADAPTER", requestedAdapter, 256);
+    const std::wstring_view adapterFilter = adapterLength < 256 ? requestedAdapter : L"";
     const auto vendor = amd ? moonsr::Vendor::Amd : moonsr::Vendor::Nvidia;
     for (const auto& adapter : moonsr::Engine::ListAdapters()) {
-        if (adapter.vendor == vendor && !adapter.isSoftware &&
+        if ((shader ? adapter.supportsCompute : adapter.vendor == vendor) && !adapter.isSoftware &&
             adapter.name.find(adapterFilter) != std::wstring::npos &&
             (!foundAdapter || adapter.dedicatedVideoMemory > largestMemory)) {
             foundAdapter = true;
@@ -113,7 +122,25 @@ int wmain(int argc, wchar_t** argv) {
         DestroyWindow(hwnd);
         return 6;
     }
+    {
+        wchar_t stageAdapter[256]{};
+        const DWORD length = GetEnvironmentVariableW(L"MOONSR_NR_SMOKE_STAGE_ADAPTER", stageAdapter, ARRAYSIZE(stageAdapter));
+        if (length && length < ARRAYSIZE(stageAdapter)) {
+            const auto adapters = moonsr::Engine::ListAdapters();
+            const auto nr = std::find_if(adapters.begin(), adapters.end(), [&](const moonsr::AdapterInfo& adapter) {
+                return !adapter.isSoftware && (shader ? adapter.supportsCompute : adapter.vendor == vendor) &&
+                       adapter.name.find(stageAdapter) != std::wstring::npos;
+            });
+            if (nr == adapters.end()) {
+                fwprintf(stderr, L"No Neural rendering adapter matched '%ls'\n", stageAdapter);
+                DestroyWindow(hwnd);
+                return 6;
+            }
+            cfg.stageAdapters.neuralRendering = nr->luid;
+        }
+    }
     moonsr::Engine engine;
+    if (exerciseGaps) moonsr::InitLog(L"nr-engine-gaps.log");
     std::wstring error;
     if (!engine.Start(cfg, error)) {
         fwprintf(stderr, L"Engine start failed: %ls\n", error.c_str()); DestroyWindow(hwnd); return 4;
@@ -123,7 +150,12 @@ int wmain(int argc, wchar_t** argv) {
     bool pictureChanged = false;
     bool orderChanged = false;
     bool neuralResumed = !exerciseLive;
+    const LUID expectedCapture = multipassLive && !shader && !amd && !expectNeuralUpscaled
+        ? cfg.stageAdapters.neuralRendering : cfg.stageAdapters.upscaling;
+    bool captureRouteOk = true;
     uint64_t captureAtChange = 0;
+    uint64_t captureBeforeGap = 0;
+    unsigned gaps = 0;
     const auto presentedExpectedFrames = [&] {
         return stats.framesPresented >= 3 && (noFg ? stats.generatedPresented == 0 : stats.generatedPresented > 0);
     };
@@ -132,6 +164,11 @@ int wmain(int argc, wchar_t** argv) {
         ++g_frame; InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd);
         Sleep(16);
         stats = engine.GetStats();
+        if (exerciseGaps && stats.neuralRenderingActive && gaps < 3 && stats.framesCaptured >= captureBeforeGap + 20) {
+            captureBeforeGap = stats.framesCaptured;
+            ++gaps;
+            Sleep(350);
+        }
         if (!switchedText.empty() && !orderChanged && stats.pipelineOrderText == expectedOrder) {
             engine.SetPipelineOrder(switchedOrder);
             expectedOrder = switchedText;
@@ -143,6 +180,7 @@ int wmain(int argc, wchar_t** argv) {
             orderChanged = true;
         }
         if (!pictureChanged && stats.neuralRenderingActive && stats.framesCaptured >= 2) {
+            if (multipassLive) captureRouteOk &= moonsr::LuidEqual(stats.captureAdapterLuid, expectedCapture);
             moonsr::PictureSettings picture;
             picture.enabled = true;
             picture.exposure = 100;
@@ -154,13 +192,15 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (pictureChanged && !neuralResumed && !stats.neuralRenderingActive &&
             stats.framesCaptured >= captureAtChange + 2) {
+            if (multipassLive) captureRouteOk &= moonsr::LuidEqual(stats.captureAdapterLuid, cfg.stageAdapters.upscaling);
             cfg.neuralSettings.resolutionPercent = 75;
             cfg.neuralSettings.tonePercent = 65;
             engine.SetNeuralSettings(true, cfg.neuralModelId, cfg.neuralSettings);
             neuralResumed = true;
             captureAtChange = stats.framesCaptured;
         }
-        if (pictureChanged && neuralResumed && stats.neuralRenderingActive && stats.framesCaptured >= captureAtChange + 3 &&
+        if ((!exerciseGaps || (gaps == 3 && stats.framesCaptured >= captureBeforeGap + 20)) &&
+            pictureChanged && neuralResumed && stats.neuralRenderingActive && stats.framesCaptured >= captureAtChange + 3 &&
             presentedExpectedFrames() &&
             (expectedOrder.empty() || stats.pipelineOrderText == expectedOrder) &&
             (!expectNeuralGenerated || stats.neuralProcessedGeneratedFrames > 0) &&
@@ -168,7 +208,13 @@ int wmain(int argc, wchar_t** argv) {
                                        stats.neuralInputSize.width == stats.inputSize.width)) && (switchedText.empty() || orderChanged))
             break;
     }
-    const bool ok = pictureChanged && neuralResumed && stats.neuralRenderingActive && stats.framesCaptured >= captureAtChange + 3 &&
+    wprintf(L"Main GPU: %ls, neural GPU: %ls, processed: %llu\n", stats.adapterName.c_str(),
+            stats.neuralAdapterName.c_str(), stats.neuralProcessedFrames);
+    if (multipassLive) captureRouteOk &= moonsr::LuidEqual(stats.captureAdapterLuid, expectedCapture);
+    if (!captureRouteOk) fwprintf(stderr, L"Unexpected capture adapter during live multipass changes\n");
+    const bool ok = captureRouteOk && moonsr::LuidEqual(stats.neuralAdapterLuid, cfg.stageAdapters.neuralRendering) &&
+                    stats.neuralProcessedFrames > 0 && (!exerciseGaps || (gaps == 3 && stats.framesCaptured >= captureBeforeGap + 20)) &&
+                    pictureChanged && neuralResumed && stats.neuralRenderingActive && stats.framesCaptured >= captureAtChange + 3 &&
                     presentedExpectedFrames() &&
                     (expectedOrder.empty() || stats.pipelineOrderText == expectedOrder) &&
                     (!expectNeuralGenerated || stats.neuralProcessedGeneratedFrames > 0) &&

@@ -178,9 +178,20 @@ AppSettings LoadSettings() {
     s.neuralRendering = ReadInt(path, L"Neural", L"Enabled", 0) != 0;
     s.neuralModelId = ReadString(path, L"Neural", L"ModelId");
     auto& nr = s.neuralSettings;
+    // Runtime 2 was the discontinued experimental engine. Migrate it to the built-in shader.
+    // Pre-1.4 releases had no selector. Preserve their DLSS preset independently.
+    const int runtime = ReadSignedInt(path, L"Neural", L"Runtime", -1, true);
+    nr.runtime = runtime == 1 ? NeuralRuntime::Vendor : NeuralRuntime::Shader;
     nr.passes = std::clamp(ReadSignedInt(path, L"Neural", L"Passes", 1), 1, 20);
     nr.resolutionPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Resolution", 100), 25, 100);
     nr.preset = std::clamp(ReadSignedInt(path, L"Neural", L"Preset", 0), 0, 2);
+    const int shaderPreset = ReadSignedInt(path, L"Neural", L"ShaderPreset", -1);
+    if (shaderPreset == -1 && runtime == 0) {
+        nr.shaderPreset = nr.preset; // Older profiles shared one key between the two selectors.
+        nr.preset = 0;
+    } else {
+        nr.shaderPreset = std::clamp(shaderPreset, 0, 2);
+    }
     nr.style = std::clamp(ReadSignedInt(path, L"Neural", L"Style", 0), 0, 2);
     nr.intensityPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Intensity", 100), 0, 200);
     nr.structurePercent = std::clamp(ReadSignedInt(path, L"Neural", L"Structure", 80), 0, 200);
@@ -299,6 +310,8 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"Neural", L"Enabled", s.neuralRendering ? 1 : 0);
     ok &= WriteString(path, L"Neural", L"ModelId", s.neuralModelId);
     const auto& nr = s.neuralSettings;
+    ok &= WriteInt(path, L"Neural", L"Runtime", static_cast<int>(nr.runtime));
+    ok &= WriteInt(path, L"Neural", L"ShaderPreset", nr.shaderPreset);
     ok &= WriteInt(path, L"Neural", L"Passes", nr.passes);
     ok &= WriteInt(path, L"Neural", L"Resolution", nr.resolutionPercent);
     ok &= WriteInt(path, L"Neural", L"Preset", nr.preset);

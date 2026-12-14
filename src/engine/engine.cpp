@@ -84,7 +84,7 @@ struct Engine::Impl {
 
     // Pipeline-thread state.
     EngineConfig config;
-    // Main device: the Upscaling stage's GPU. It captures, upscales and presents. Frame generation and neural
+    // Main device: the Upscaling stage's GPU. It normally captures, upscales and presents. Frame generation and neural
     // rendering run on fgDevice / nrDevice when the user chose another GPU for them (null = the main device), through
     // the cross-GPU wrappers in engine/remote_stages.h. extraDevices owns those other devices.
     std::unique_ptr<GpuDevice> device;
@@ -101,7 +101,6 @@ struct Engine::Impl {
     bool fgIsRemote = false;
     std::unique_ptr<SharedMotion> sharedMotion;
     GpuDevice& NrDevice() { return nrDevice ? *nrDevice : *device; }
-    bool UsesNvidiaNeuralRuntime() { return NrDevice().Info().vendor == Vendor::Nvidia; }
 
     std::unique_ptr<FrameGenerator> CreateGenerator(std::wstring& error) {
         fgIsRemote = fgDevice != nullptr;
@@ -153,6 +152,51 @@ struct Engine::Impl {
     }
     std::unique_ptr<Presenter> presenter;
     std::unique_ptr<ICaptureSource> capture;
+    bool captureOnNeural = false;
+    bool directCaptureFailed = false;
+
+    // Only the finished image needs to cross GPUs when multipass DLSS is the
+    // sole consumer of the raw capture and its motion field.
+    bool CanCaptureOnNeural(const ScaleSettings& scaling, const PipelineOrder& order, const FrameGenConfig& gen,
+                            const AaSettings& antialiasing, const ReliefSettings& parallax, bool compare) {
+        if (!nrDevice || !neural || !UsesNvidiaNeuralRuntime() || config.neuralSettings.passes < 2 ||
+            directCaptureFailed || compare || (recorder && recorder->Active()) ||
+            antialiasing.mode != AaMode::Off || parallax.tier != ReliefTier::Off ||
+            (gen.mode == FrameGenMode::Auto ? gen.targetFps != 0 : gen.multiplier > 1)) return false;
+        if (!scaling.enabled) return true;
+        if (scaling.scaler == ScalerKind::MoonALSR) return false;
+        return std::find(order.stages.begin(), order.stages.end(), PipelineStage::NeuralRendering) <
+               std::find(order.stages.begin(), order.stages.end(), PipelineStage::Upscaling);
+    }
+
+    bool SelectCaptureDevice(bool direct, std::wstring& error) {
+        if (capture && direct == captureOnNeural) return true;
+        CaptureOptions co;
+        co.captureCursor = config.cursor == CursorMode::Captured || (config.cursor == CursorMode::Software && !cursor);
+        auto next = CreateWgcCapture(direct ? NrDevice() : *device, config.targetWindow, co, error);
+        if (!next && direct) {
+            MSR_LOG_WARN(L"Direct neural capture unavailable ({}), using main GPU", error);
+            directCaptureFailed = true;
+            error.clear();
+            if (capture && !captureOnNeural) return true;
+            direct = false;
+            next = CreateWgcCapture(*device, config.targetWindow, co, error);
+        }
+        if (!next) return false;
+        if (scale) scale->ResetSourceCache();
+        capture = std::move(next);
+        captureOnNeural = direct;
+        sharedMotion.reset();
+        neuralReset = true;
+        neuralMotionPairQpc = 0;
+        neuralSequence = 0;
+        neuralQpc = 0;
+        const auto& adapter = (direct ? NrDevice() : *device).Info();
+        MSR_LOG_INFO(L"Capture GPU: '{}' (direct neural input: {})", adapter.name, direct);
+        std::lock_guard lock(mutex);
+        stats.captureAdapterLuid = adapter.luid;
+        return true;
+    }
     std::unique_ptr<ScalePass> scale;
     std::unique_ptr<NeuralBridge> neural;
     bool neuralChangedLive = false;
@@ -169,11 +213,17 @@ struct Engine::Impl {
     Size neuralOriginalSize, neuralGuideSize;
     double neuralCallMsAvg = 0.0, neuralCallMsMax = 0.0; // pipeline-thread time per NeuralProcess call
 
+    bool UsesNvidiaNeuralRuntime() {
+        return config.neuralSettings.runtime == NeuralRuntime::Vendor && NrDevice().Info().vendor == Vendor::Nvidia;
+    }
+
     bool StartNeural(std::wstring& error) {
         GpuDevice& nr = NrDevice();
         std::unique_ptr<NeuralBridge> bridge;
-        // AMD and Intel runtimes carry their own model (amd-nr / intel-nr beside MoonSR.exe): no model id needed.
-        if (nr.Info().vendor == Vendor::Amd || nr.Info().vendor == Vendor::Intel) {
+        if (config.neuralSettings.runtime != NeuralRuntime::Vendor) {
+            bridge = NeuralBridge::CreateShader(nr, config.neuralSettings, error);
+        } else if (nr.Info().vendor == Vendor::Amd || nr.Info().vendor == Vendor::Intel) {
+            // AMD and Intel runtimes carry their own model (amd-nr / intel-nr beside MoonSR.exe).
             bridge = NeuralBridge::Create(nr, {}, config.neuralSettings, error);
         } else {
             for (const auto& model : Engine::Models().List()) {
@@ -200,19 +250,19 @@ struct Engine::Impl {
         return neural != nullptr;
     }
 
-    void DisableNeuralAfterChange(const std::wstring& error) {
+    void DisableNeural(const std::wstring& error) {
         neural.reset();
         config.neuralRendering = false;
-        MSR_LOG_WARN(L"Neural rendering was disabled after a live change: {}", error);
+        MSR_LOG_WARN(L"Neural rendering was bypassed: {}", error);
         std::lock_guard lock(mutex);
         stats.neuralRenderingActive = false;
-        stats.neuralRenderingNote = L"Neural rendering was disabled. " + error;
+        stats.neuralRenderingNote = L"Neural rendering was bypassed. " + error;
     }
 
     bool ApplyNeuralChange(const NeuralChange& change) {
         const bool wasEnabled = neural != nullptr;
-        const bool sameModel = NrDevice().Info().vendor == Vendor::Amd || NrDevice().Info().vendor == Vendor::Intel ||
-                               config.neuralModelId == change.modelId;
+        const bool sameRuntime = config.neuralSettings.runtime == change.settings.runtime;
+        const bool sameModel = sameRuntime && (!UsesNvidiaNeuralRuntime() || config.neuralModelId == change.modelId);
         const bool sameSettings = config.neuralSettings == change.settings;
         if (wasEnabled == change.enabled && sameModel && sameSettings) return false;
 
@@ -229,7 +279,7 @@ struct Engine::Impl {
             neuralReset = true;
         }
         if (!ok) {
-            DisableNeuralAfterChange(error);
+            DisableNeural(error);
         } else {
             std::lock_guard lock(mutex);
             if (!neural) stats.neuralRenderingActive = false;
@@ -1106,8 +1156,8 @@ struct Engine::Impl {
         HMONITOR monitor = config.outputMonitor;
         if (!monitor) monitor = MonitorFromWindow(config.targetWindow, MONITOR_DEFAULTTONEAREST);
 
-        // Stage GPUs. Auto (zero) is the adapter that drives the output monitor; that keeps the default free of
-        // cross-GPU copies. The Upscaling stage's GPU is the main device: capture, upscaling and presentation.
+        // Stage GPUs. Auto (zero) is the adapter that drives the output monitor.
+        // The Upscaling stage's GPU remains the main device for presentation.
         LUID monitorAdapter{};
         outputMonitorAdapter = {};
         outputRefreshHz = 0.0;
@@ -1204,29 +1254,37 @@ struct Engine::Impl {
                 MSR_LOG_WARN(L"Software cursor unavailable ({}); capturing the cursor into the image instead", cursorError);
         }
 
-        CaptureOptions co;
-        co.captureCursor = config.cursor == CursorMode::Captured || (config.cursor == CursorMode::Software && !cursor);
-        capture = CreateWgcCapture(*device, config.targetWindow, co, error);
-        if (!capture) return false;
-
         scale = ScalePass::Create(*device, error);
         if (!scale) return false;
 
+        std::wstring neuralNote;
         if (config.neuralRendering && !StartNeural(error)) {
-            error = L"Neural rendering could not start: " + error;
-            return false;
+            if (config.neuralSettings.runtime == NeuralRuntime::Vendor) {
+                error = L"Neural rendering could not start: " + error;
+                return false;
+            }
+            neuralNote = L"Neural rendering was bypassed. " + error;
+            MSR_LOG_WARN(L"{}", neuralNote);
+            config.neuralRendering = false;
+            error.clear();
         }
 
+        directCaptureFailed = false;
+        const bool direct = CanCaptureOnNeural(config.scale, Engine::NormalizeOrder(config.order), config.frameGen,
+                                               config.aa, config.relief, config.splitView);
+        if (!SelectCaptureDevice(direct, error)) return false;
         if (config.confineCursor && !stopRequested) confine.Start(config.targetWindow, monitor);
         if (stopRequested) confine.Stop(); // Stop() may have come in between
 
         std::lock_guard lock(mutex);
         stats.adapterName = device->Info().name;
+        stats.neuralAdapterName = NrDevice().Info().name;
+        stats.neuralAdapterLuid = NrDevice().Info().luid;
         stats.adapterVendor = device->Info().vendor;
         stats.captureMethod = capture->MethodName();
         stats.outputSize = presenter->BackBufferSize();
         stats.neuralRenderingActive = false;
-        stats.neuralRenderingNote.clear();
+        stats.neuralRenderingNote = std::move(neuralNote);
         // Which GPU runs each stage, in load order. Remote stages copy their frames across (see remote_stages.h).
         stats.stageGpuText = StageGpuText(Engine::NormalizeOrder(config.order));
         MSR_LOG_INFO(L"Pipeline initialised: main GPU '{}', capture '{}', output {}x{}; stages: {}", stats.adapterName,
@@ -2045,6 +2103,10 @@ struct Engine::Impl {
                 presenter->SetVsync(vsync);
                 appliedVsync = vsync;
             }
+            // A single outstanding Present serializes DLSS inference with the previous flip.
+            // Allow one more frame in flight, including across GPUs. Keep the existing pacing
+            // while frame generation is active or draining its last scheduled frames.
+            presenter->SetFrameOverlap(neural && !fgWanted && !fg && UsesNvidiaNeuralRuntime());
 
             // Wait before picking a new capture so we do not queue stale real frames. Consecutive VSync-scheduled
             // frames already have their source and due times; waiting here between them adds a refresh of delay.
@@ -2164,10 +2226,10 @@ struct Engine::Impl {
                     const Size neuralInputSize{static_cast<uint32_t>(currentRect.Width()), static_cast<uint32_t>(currentRect.Height())};
                     std::wstring neuralError;
                     if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError, NeuralGuide::ScheduledFrame, phase)) {
-                        if (!neuralChangedLive) {
+                        if (!neuralChangedLive && config.neuralSettings.runtime == NeuralRuntime::Vendor) {
                             exitError = L"Neural rendering stopped: " + neuralError; exitState = EngineState::Failed; break;
                         }
-                        DisableNeuralAfterChange(neuralError);
+                        DisableNeural(neuralError);
                     } else {
                         texSize = {static_cast<uint32_t>(currentRect.Width()), static_cast<uint32_t>(currentRect.Height())};
                         std::lock_guard lock(mutex);
@@ -2305,6 +2367,12 @@ struct Engine::Impl {
                 if (finished) stats.lastRecordingDir = doneDir;
             }
 
+            // Re-evaluate after live settings changes and after the last scheduled frame.
+            const bool direct = CanCaptureOnNeural(settings, order, fgCfg, aaSettings, reliefSettings, splitView);
+            if (!SelectCaptureDevice(direct, exitError)) {
+                exitState = EngineState::Failed;
+                break;
+            }
             CapturedFrame frame;
             const uint32_t captureWaitMs = cursor ? kAcquireTimeoutCursorMs : kAcquireTimeoutMs;
             const CaptureStatus cs = capture->AcquireFrame(captureWaitMs, frame);
@@ -2336,7 +2404,7 @@ struct Engine::Impl {
                 RectI pipelineRect = frame.contentRect;
                 if (splitView) RenderSplitRaw(frame.texture, frame.contentRect);
                 else if (splitTex) { splitTex.Reset(); splitRtv.Reset(); splitValid = false; splitSize = {}; }
-                if (neural && NrDevice().Info().vendor == Vendor::Nvidia) {
+                if (neural && UsesNvidiaNeuralRuntime()) {
                     // Optical flow compares the frames that reach it. WGC can skip an intermediate capture.
                     neuralReset = neuralReset || frame.contentRect != neuralRect ||
                         (neuralSequence && frame.sequence <= neuralSequence) ||
@@ -2368,7 +2436,7 @@ struct Engine::Impl {
                 const bool depthMotion = relief && appliedRelief.tier == ReliefTier::MotionDepth;
                 const bool neuralMotion = neural && UsesNvidiaNeuralRuntime() && neural->SupportsSharedMotion();
                 if (willGenerate || useAlsr || WantsAaMotion() || depthMotion || neuralMotion) {
-                    if (!sharedMotion) sharedMotion = std::make_unique<SharedMotion>(*device);
+                    if (!sharedMotion) sharedMotion = std::make_unique<SharedMotion>(captureOnNeural ? NrDevice() : *device);
                     auto motionSettings = willGenerate ? runtimeFgSettings : fgCfg.settings;
                     if (WantsAaMotion()) {
                         const auto aaMotionSettings = AaMotionSettings();
@@ -2422,11 +2490,16 @@ struct Engine::Impl {
                     std::wstring neuralError;
                     if (!NeuralProcess(pipelineTexture, pipelineRect, frame.captureQpc, pictureSettings, neuralError,
                                        original ? NeuralGuide::InputCapture : NeuralGuide::PreservedCapture)) {
-                        if (!neuralChangedLive) {
+                        if (!neuralChangedLive && config.neuralSettings.runtime == NeuralRuntime::Vendor) {
                             capture->ReleaseFrame(); exitError = L"Neural rendering stopped: " + neuralError;
                             exitState = EngineState::Failed; break;
                         }
-                        DisableNeuralAfterChange(neuralError);
+                        DisableNeural(neuralError);
+                        if (captureOnNeural) {
+                            // A bypassed capture belongs to another device. Reacquire on main.
+                            capture->ReleaseFrame();
+                            continue;
+                        }
                     } else {
                         captureNeuralDone = true;
                         std::lock_guard lock(mutex);
@@ -2697,6 +2770,10 @@ struct Engine::Impl {
                 exitError = L"The captured window was closed or can no longer be captured.";
                 exitState = EngineState::Idle;
                 break;
+            } else if (captureOnNeural && cs == CaptureStatus::Error) {
+                directCaptureFailed = true;
+                MSR_LOG_WARN(L"Direct neural capture failed, restarting capture on the main GPU");
+                continue;
             } else { // DeviceLost or Error
                 if (!Recover(cs == CaptureStatus::DeviceLost ? L"capture reported device lost" : L"capture error")) {
                     recoveryFailed(L"Capture failed and could not be restarted.");
@@ -2982,7 +3059,7 @@ bool Engine::Start(const EngineConfig& config, std::wstring& error) {
         // The user-selected model is driven only through the optional, separately built bridge.
         impl_->stats.neuralRenderingActive = false;
         impl_->stats.neuralRenderingNote = config.neuralRendering
-            ? L"Starting the separately built neural-rendering bridge."
+            ? L"Starting neural rendering."
             : L"";
     }
     std::promise<std::wstring> started;

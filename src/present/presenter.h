@@ -63,6 +63,9 @@ public:
     // null if unavailable. The pipeline may wait on it to avoid queueing frames.
     virtual HANDLE FrameLatencyWaitable() const = 0;
 
+    // Allow at most two outstanding presents when enabled, otherwise one. Safe to call each frame.
+    virtual bool SetFrameOverlap(bool enabled) = 0;
+
     // Dispatches pending window messages for the output window. Returns false once the window was closed or the
     // monitor configuration changed in a way that requires the presenter to be recreated.
     virtual bool PumpMessages() = 0;

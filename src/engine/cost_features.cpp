@@ -361,6 +361,7 @@ void RunHardware(CostRun& run) {
 // -------------------------------------------------------------------------------------------------------- neural rendering
 
 std::wstring NeuralUnavailable(const CostRequest& r, const AdapterInfo& gpu) {
+    if (r.neural.runtime == NeuralRuntime::Shader) return {};
     switch (gpu.vendor) {
     case Vendor::Nvidia:
         if (r.neuralModelPath.empty()) return L"No model is installed. Add one on the Neural rendering page.";
@@ -380,13 +381,15 @@ void RunNeural(CostRun& run) {
     GpuDevice& gpu = run.Device();
     const Vendor vendor = gpu.Info().vendor;
     NeuralSettings s = r.neural;
-    const uint32_t most = vendor == Vendor::Nvidia ? 20u : vendor == Vendor::Amd ? 3u : 1u;
+    const bool shader = s.runtime == NeuralRuntime::Shader;
+    const uint32_t most = shader || vendor == Vendor::Nvidia ? 20u : vendor == Vendor::Amd ? 3u : 1u;
     const uint32_t passes = std::clamp<uint32_t>(r.neural.passes, 1, most);
     s.passes = 1;
     std::wstring error;
     // NVIDIA always in the helper process: it works on every GPU whatever devices this process has, and the runtime cannot
     // take the interface down with it.
     auto create = [&] {
+        if (shader) return NeuralBridge::CreateShader(gpu, s, error);
         return vendor == Vendor::Nvidia ? CreateHostedNeuralBridge(gpu, gpu, r.neuralModelPath, s, error)
                                         : NeuralBridge::Create(gpu, {}, s, error);
     };
@@ -432,17 +435,17 @@ void RunNeural(CostRun& run) {
         const CostTiming t = run.Sustained(gpu, step);
         if (!t) {
             if (!error.empty())
-                run.AddReason(name, vendor == Vendor::Nvidia ? L"The installed model does not run on this GPU. RTX 20, 30 and 40 series cards need the "
+                run.AddReason(name, !shader && vendor == Vendor::Nvidia ? L"The installed model does not run on this GPU. RTX 20, 30 and 40 series cards need the "
                                                                L"FP16 version. (" + error + L")" : error);
             else run.Add(name, {});
             return;
         }
         if (p == 1) {
             one = t;
-            run.Add(name, t, std::format(L"{} at {}% working resolution, with its motion analysis, copies and picture work", Text(r.from),
+            run.Add(name, t, std::format(L"{} at {}% working resolution, including copies and picture processing", Text(r.from),
                                          s.resolutionPercent));
-            run.Summary(std::format(L"Neural rendering takes {:.1f} ms per frame with one pass ({} at {}%), about {:.0f} frames per second.", t.ms,
-                                    Text(r.from), s.resolutionPercent, 1000.0 / t.ms));
+            run.Summary(std::format(L"One {} pass takes {:.3f} ms per frame ({} at {}% working resolution).",
+                                    shader ? L"MoonNR" : L"DLSS 5", t.ms, Text(r.from), s.resolutionPercent));
         } else {
             CostTiming added = t;
             added.ms = std::max(0.0, t.ms - before.ms);

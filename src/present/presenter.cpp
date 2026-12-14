@@ -45,7 +45,7 @@ constexpr wchar_t kClassName[] = L"MoonSR.OutputWindow";
 // on, a frame cannot be drawn until the queued one has flipped, so the GPU sits idle until the vblank and any frame
 // whose GPU work (e.g. neural rendering + optical flow, ~7 ms at 1080p on an RTX 5060) is longer than one refresh
 // slips to every second refresh: 60 fps x2 on a 144 Hz display measured ~94 fps instead of 120. The waiting paths
-// still use a maximum frame latency of 1 (see CreateSwapchain), so this adds a render target, not queued latency.
+// normally use a maximum frame latency of 1. Neural inference can overlap one outstanding present.
 constexpr UINT kBufferCount = 3;
 
 constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -199,6 +199,17 @@ public:
     DXGI_FORMAT BackBufferFormat() const override { return kFormat; }
     ID3D11RenderTargetView* BackBufferRtv() override { return rtv_.Get(); }
     HANDLE FrameLatencyWaitable() const override { return waitable_; }
+    bool SetFrameOverlap(bool enabled) override {
+        const UINT limit = enabled ? 2u : 1u;
+        // Cache failures too, to avoid repeatedly calling a failing driver on the render thread.
+        if (limit == requestedLatency_) return latencyApplied_;
+        requestedLatency_ = limit;
+        const HRESULT hr = swapchain_->SetMaximumFrameLatency(limit);
+        latencyApplied_ = SUCCEEDED(hr);
+        if (FAILED(hr)) MSR_LOG_WARN(L"Presenter: SetMaximumFrameLatency({}) failed: {}", limit, HrToString(hr));
+        else MSR_LOG_INFO(L"Presenter: maximum frames in flight {}", limit);
+        return latencyApplied_;
+    }
     HWND Window() const override { return hwnd_; }
     void SetVsync(bool vsync) override { options_.vsync = vsync; }
     bool FrameStatistics(DXGI_FRAME_STATISTICS& statistics) const override {
@@ -415,8 +426,7 @@ private:
         if (SUCCEEDED(hr)) hr = parent->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         if (FAILED(hr)) MSR_LOG_WARN(L"Presenter: MakeWindowAssociation failed: {}", HrToString(hr));
 
-        hr = swapchain_->SetMaximumFrameLatency(1);
-        if (FAILED(hr)) MSR_LOG_WARN(L"Presenter: SetMaximumFrameLatency(1) failed: {}", HrToString(hr));
+        SetFrameOverlap(false);
         waitable_ = swapchain_->GetFrameLatencyWaitableObject();
         if (!waitable_) MSR_LOG_WARN(L"Presenter: no frame latency waitable object");
 
@@ -461,6 +471,8 @@ private:
     ComPtr<IDXGISwapChain2> swapchain_;
     ComPtr<ID3D11RenderTargetView> rtv_;
     HANDLE waitable_ = nullptr;
+    UINT requestedLatency_ = 0;
+    bool latencyApplied_ = false;
     bool displayChanged_ = false;
     bool invalid_ = false;
 

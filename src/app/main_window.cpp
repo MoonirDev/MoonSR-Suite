@@ -914,7 +914,7 @@ void MainWindow::OnCreate() {
 }
 
 void MainWindow::WireHandlers() {
-    for (ui::ComboBox* gpu : ui_.stageGpu) gpu->onChange = [this] { UpdateNeuralState(); };
+    for (ui::ComboBox* gpu : ui_.stageGpu) gpu->onChange = [this] { UpdateNeuralState(); SaveNow(); };
     ui_.monitor->onChange = [this] {
         UpdateNeuralState();
         UpdateFrameGenUi();
@@ -1046,12 +1046,16 @@ void MainWindow::WireHandlers() {
         neuralWanted_ = ui_.neural->checked();
         OnNeuralChange();
     };
+    ui_.nrRuntime->onChange = [this] {
+        OnNeuralChange();
+        SaveNow();
+    };
     ui_.nrAutoSkin->onChange = [this] { OnNeuralChange(); };
     ui_.nrSuperlite->onChange = [this] {
         ui_.nrSuperliteQuality->SetEnabled(ui_.nrSuperlite->checked());
         SubmitNeuralSettings();
     };
-    for (ui::Control* control : std::initializer_list<ui::Control*>{ui_.nrPreset, ui_.nrStyle, ui_.nrSuperliteQuality,
+    for (ui::Control* control : std::initializer_list<ui::Control*>{ui_.nrPreset, ui_.nrShaderPreset, ui_.nrStyle, ui_.nrSuperliteQuality,
              ui_.nrIntensity, ui_.nrStructure, ui_.nrTone, ui_.nrSkin, ui_.nrDetail, ui_.nrColour})
         control->onChange = [this] { SubmitNeuralSettings(); };
     ui_.nrPasses->onChange = ui_.nrResolution->onChange = [this] {
@@ -1071,6 +1075,7 @@ void MainWindow::WireHandlers() {
     ui_.nrReset->onChange = [this] {
         const NeuralSettings s;
         ui_.nrPreset->SetSelected(static_cast<int>(s.preset));
+        ui_.nrShaderPreset->SetSelected(static_cast<int>(s.shaderPreset));
         ui_.nrStyle->SetSelected(static_cast<int>(s.style));
         ui_.nrPasses->SetValue(static_cast<int>(s.passes));
         ui_.nrResolution->SetValue(static_cast<int>(s.resolutionPercent));
@@ -1344,7 +1349,10 @@ CostRequest MainWindow::CurrentCostRequest() const {
     r.neural = CurrentNeuralSettings();
     r.neural.passes = static_cast<uint32_t>(ui_.costPasses->value());
     if (const ModelInfo* model = SelectedModel()) r.neuralModelPath = model->storedPath;
-    if (!costTestModel_.empty()) r.neuralModelPath = costTestModel_;
+    if (!costTestModel_.empty()) {
+        r.neuralModelPath = costTestModel_;
+        r.neural.runtime = NeuralRuntime::Vendor;
+    }
     return r;
 }
 
@@ -2020,7 +2028,9 @@ void MainWindow::ApplySettingsToUi() {
     setupCollapsed_ = test_.nrSetupExpand >= 0 ? test_.nrSetupExpand == 0 : settings_.neuralSetupCollapsed;
     selectedModelId_ = settings_.neuralModelId;
     const auto& nr = settings_.neuralSettings;
+    ui_.nrRuntime->SetSelected(static_cast<int>(nr.runtime));
     ui_.nrPreset->SetSelected(static_cast<int>(nr.preset));
+    ui_.nrShaderPreset->SetSelected(static_cast<int>(nr.shaderPreset));
     ui_.nrStyle->SetSelected(static_cast<int>(nr.style));
     ui_.nrPasses->SetValue(static_cast<int>(nr.passes));
     ui_.nrResolution->SetValue(static_cast<int>(nr.resolutionPercent));
@@ -2763,6 +2773,11 @@ void MainWindow::ShowStats(const EngineStats& st) {
     ui_.orderNote->SetVisible(!st.pipelineOrderNote.empty());
     // On RTX 20/30/40 the standard model cannot run: say why in plain words instead of the engine's generic note.
     const std::wstring fp16Problem = (!st.neuralRenderingActive && ui_.neural->checked()) ? Fp16Problem() : std::wstring();
+    const bool nrActive = st.neuralRenderingActive && !st.neuralAdapterName.empty();
+    ui_.nrActiveGpu->Set(Severity::Info, L"Processing on " + st.neuralAdapterName);
+    ui_.nrActiveGpu->SetVisible(nrActive);
+    ui_.details->SetValue(DetNrGpu, st.neuralAdapterName);
+    ui_.details->SetVisible(DetNrGpu, nrActive);
     const std::wstring& nrNote = fp16Problem.empty() ? st.neuralRenderingNote : fp16Problem;
     for (ui::InfoBar* bar : {ui_.neuralNote, ui_.neuralHomeNote}) {
         bar->Set(Severity::Warning, nrNote);
@@ -2809,6 +2824,8 @@ void MainWindow::ClearStats(const wchar_t* stateText) {
         t->SetValue(L"-");
     for (size_t i = 0; i < DetCount; ++i) ui_.details->SetValue(i, i == DetState ? stateText : L"-");
     ui_.details->SetVisible(DetStageGpus, false);
+    ui_.details->SetVisible(DetNrGpu, false);
+    ui_.nrActiveGpu->SetVisible(false);
     for (ui::InfoBar* bar : {ui_.orderNow, ui_.orderNote, ui_.neuralNote, ui_.neuralHomeNote, ui_.alsrNote, ui_.reliefNote,
                              ui_.aaNote, ui_.fgHardwareBar})
         bar->SetVisible(false);
@@ -2970,6 +2987,8 @@ void MainWindow::ApplyTestOptionsLate() {
         ui::Control* f = EqualNoCase(test_.focus, L"fgmode")         ? static_cast<ui::Control*>(ui_.fgMode)
                          : EqualNoCase(test_.focus, L"fgmultiplier") ? static_cast<ui::Control*>(ui_.fgMultiplier)
                          : EqualNoCase(test_.focus, L"fgtarget")     ? static_cast<ui::Control*>(ui_.fgTarget)
+                         : EqualNoCase(test_.focus, L"nrruntime")    ? static_cast<ui::Control*>(ui_.nrRuntime)
+                         : EqualNoCase(test_.focus, L"nrquality")    ? static_cast<ui::Control*>(ui_.nrShaderPreset)
                          : EqualNoCase(test_.focus, L"shaderpreset") ? static_cast<ui::Control*>(ui_.shaderPreset)
                                                                      : nullptr;
         if (f) view_.FocusControl(f, true);
@@ -3017,7 +3036,7 @@ void MainWindow::ApplyTestOptionsLate() {
 void MainWindow::WriteTestStatus() {
     if (test_.statusFile.empty()) return;
     const auto shader = screenShaders_.empty() ? ScreenShaderSettings{} : screenShaders_.front();
-    const std::wstring text =
+    std::wstring text =
         std::format(L"state={}\r\ngameFps={:.1f}\r\ndisplayedFps={:.1f}\r\ngeneratedFps={:.1f}\r\nframeGen={}\r\n"
                     L"addedLatencyMs={:.1f}\r\nscaler={}\r\norder={}\r\nengineOrder={}\r\n"
                     L"alsrActive={}\r\nalsrStability={}\r\nfgQuality={}\r\nmessage={}\r\n"
@@ -3029,6 +3048,17 @@ void MainWindow::WriteTestStatus() {
                     ui_.message->message(), ui_.frameGen->checked() ? 1 : 0, ui_.fgMode->Selected(), ui_.fgMultiplier->value(),
                     ui_.fgTarget->value(), CurrentFrameGen().multiplier, CurrentFrameGen().targetFps,
                     static_cast<uint32_t>(shader.preset), shader.manualGrid.width, shader.manualGrid.height, screenShaders_.size());
+    if (EqualNoCase(test_.page, L"neural")) {
+        const auto st = engine_.GetStats();
+        const auto nr = CurrentNeuralSettings();
+        text += std::format(L"nrRuntimes={}\r\nnrRuntime={}\r\nnrQuality={}\r\nnrVendorPreset={}\r\nnrPasses={}\r\n"
+                            L"nrQualityHit={}\r\nnrNetworkHit={}\r\nnrPassesHit={}\r\nnrModels={}\r\n"
+                            L"nrGpu={}\r\nnrFrames={}\r\nmainGpu={}\r\n",
+                            ui_.nrRuntime->Count(), ui_.nrRuntime->Selected(), nr.shaderPreset, nr.preset, nr.passes,
+                            view_.TestControlHit(ui_.nrShaderPreset), view_.TestControlHit(ui_.nrPreset),
+                            view_.TestControlHit(ui_.nrPasses), ui_.addModel->visible,
+                            st.neuralRenderingActive ? st.neuralAdapterName : L"", st.neuralProcessedFrames, st.adapterName);
+    }
     const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     std::string utf8(static_cast<size_t>(std::max(n, 0)), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), utf8.data(), n, nullptr, nullptr);
@@ -3087,6 +3117,8 @@ Vendor MainWindow::NeuralAdapterVendor() const {
 
 NeuralSettings MainWindow::CurrentNeuralSettings() const {
     NeuralSettings s;
+    s.runtime = static_cast<NeuralRuntime>(ui_.nrRuntime->ItemData(ui_.nrRuntime->Selected()));
+    s.shaderPreset = static_cast<uint32_t>(std::max(0, ui_.nrShaderPreset->Selected()));
     s.preset = static_cast<uint32_t>(std::max(0, ui_.nrPreset->Selected()));
     s.style = static_cast<uint32_t>(std::max(0, ui_.nrStyle->Selected()));
     s.passes = static_cast<uint32_t>(ui_.nrPasses->value());
@@ -3125,7 +3157,7 @@ void MainWindow::OnPictureChange() {
 
 void MainWindow::SetNeuralMessage(const std::wstring& text, Severity sev) {
     ui_.neuralMsg->Set(sev, text);
-    ui_.neuralMsg->SetVisible(true);
+    ui_.neuralMsg->SetVisible(ui_.nrRuntime->Selected() == static_cast<int>(NeuralRuntime::Vendor));
     if (modelFromSetup_) SetSetupMessage(text, sev);  // started from the setup panel: show it there too
 }
 
@@ -3171,6 +3203,7 @@ void MainWindow::RefreshModels() {
 
 void MainWindow::UpdateNeuralState() {
     const bool running = engineActive_;
+    const bool shader = ui_.nrRuntime->Selected() != static_cast<int>(NeuralRuntime::Vendor);
     const Vendor vendor = NeuralAdapterVendor();
     const bool automatic = !running && StageAdapter(PipelineStage::NeuralRendering) == nullptr && vendor == Vendor::Unknown;
     const bool canUseAmd = vendor == Vendor::Amd || (automatic && amdPresent_);
@@ -3179,19 +3212,45 @@ void MainWindow::UpdateNeuralState() {
     const bool amdReady = canUseAmd && Engine::AmdNeuralRuntimeAvailable();
     const bool intelReady = canUseIntel && Engine::IntelNeuralRuntimeAvailable();
     const auto* model = SelectedModel();
-    const bool avail = amdReady || intelReady || (canUseNvidia && model && model->kind == ModelKind::DlssNeuralRendering);
+    const AdapterInfo* stage = StageAdapter(PipelineStage::NeuralRendering);
+    if (!stage) stage = OutputAdapter();
+    const bool shaderReady = stage ? stage->supportsCompute :
+        std::any_of(adapters_.begin(), adapters_.end(), [](const AdapterInfo& adapter) {
+            return !adapter.isSoftware && adapter.supportsCompute;
+        });
+    const bool avail = shader ? shaderReady :
+                       (amdReady || intelReady || (canUseNvidia && model && model->kind == ModelKind::DlssNeuralRendering));
     ui_.addModel->SetText(busy_ ? L"Working..." : L"Add model file...");
     ui_.addModel->SetEnabled(!busy_);
-    ui_.localModelRow->visible = !LocalNeuralModel().empty();
-    ui_.addLocalModel->SetVisible(ui_.localModelRow->visible);
     ui_.addLocalModel->SetEnabled(!busy_);
     for (int i = 0; i < AppUi::kModelRows; ++i) {
         ui_.modelVerify[i]->SetEnabled(!busy_);
         ui_.modelRemove[i]->SetEnabled(!busy_ && !running);
     }
-    ui_.activeModel->SetEnabled(canUseNvidia && !models_.empty());
+    *ui_.nrModelsSection = !shader;
+    ui_.nrSetupIntro->SetVisible(!shader);
+    ui_.neuralInfo->SetVisible(!shader);
+    ui_.neuralDev->SetVisible(!shader);
+    // A hidden row skips layout but its controls still participate in hit testing and tab order.
+    const auto show = [](ui::Row* row, bool visible) {
+        row->visible = visible;
+        for (const auto& entry : row->ctrls) entry.first->SetVisible(visible);
+    };
+    show(ui_.nrShaderPresetRow, shader);
+    show(ui_.nrActiveModelRow, !shader && canUseNvidia);
+    ui_.activeModel->SetEnabled(!shader && canUseNvidia && !models_.empty());
+    for (auto* row : {ui_.nrVendorPresetRow, ui_.nrStyleRow, ui_.nrAutoSkinRow, ui_.nrSkinRow,
+                      ui_.nrColourRow, ui_.nrAddModelRow, ui_.nrFolderRow})
+        show(row, !shader);
+    show(ui_.localModelRow, !shader && !LocalNeuralModel().empty());
+    for (int i = 0; i < AppUi::kModelRows; ++i)
+        show(ui_.modelRow[i], !shader && static_cast<size_t>(i) < models_.size());
+    ui_.modelEmptyRow->visible = !shader && models_.empty();
+    if (shader) ui_.neuralMsg->SetVisible(false);
+    ui_.nrPassesRow->desc = shader ? L"Run MoonNR 1–20 times per frame. Each pass uses the previous result and adds GPU time."
+                                    : L"Higher values use more GPU time. AMDNR runs up to 3, Intel runs 1.";
     ui_.nrStyle->SetEnabled(canUseNvidia || canUseIntel);
-    ui_.nrTone->SetEnabled(canUseNvidia || canUseIntel);
+    ui_.nrTone->SetEnabled(shader || canUseNvidia || canUseIntel);
     ui_.nrSkin->SetEnabled(ui_.nrAutoSkin->checked());
     ui_.nrSuperliteQuality->SetEnabled(ui_.nrSuperlite->checked());
     ui_.neural->SetEnabled(avail);
@@ -3215,8 +3274,12 @@ void MainWindow::UpdateNeuralState() {
     else if (!avail) desc = L"Select a DLSS Neural Rendering model first";
     if (avail && !Fp16Problem().empty())
         desc = L"This GPU needs the FP16-patched model; the active one is the standard model.";
+    if (shader)
+        desc = shaderReady ? L"Refines lighting and detail with MoonNR on the GPU selected in Load order."
+                           : L"Choose a GPU with Direct3D feature level 11_0 or higher.";
     ui_.neuralRow->desc = desc;
     UpdateSetupPanel();
+    view_.RequestLayout();
     view_.Invalidate();
     if (ui_.orderList) RefreshOrderUi();
 }
@@ -3555,6 +3618,7 @@ std::wstring MainWindow::Fp16NeededText(const ModelInfo& standard) {
 
 // Non-empty when neural rendering would run on an RTX 20/30/40 series GPU with a model that is not FP16-patched.
 std::wstring MainWindow::Fp16Problem() const {
+    if (ui_.nrRuntime->Selected() != static_cast<int>(NeuralRuntime::Vendor)) return {};
     const AdapterInfo* a = StageAdapter(PipelineStage::NeuralRendering);
     if (!a) a = OutputAdapter();
     if (!a || a->vendor != Vendor::Nvidia) return {};
@@ -3567,6 +3631,11 @@ std::wstring MainWindow::Fp16Problem() const {
 
 MainWindow::GpuSetup MainWindow::EvaluateGpu(const AdapterInfo& a) {
     GpuSetup g;
+    if (ui_.nrRuntime->Selected() != static_cast<int>(NeuralRuntime::Vendor)) {
+        g.summary = a.supportsCompute ? L"Ready for built-in D3D11 inference" : L"Direct3D feature level 11_0 required";
+        g.state = a.supportsCompute ? SetupState::Ready : SetupState::NotSupported;
+        return g;
+    }
     const nr::GpuSupport sup = nr::ClassifyGpu(a);
     g.summary = std::wstring(VendorName(a.vendor)) + L"  ·  " + sup.family;
     if (sup.support == nr::Support::NotSupported) {
@@ -3775,7 +3844,7 @@ void MainWindow::UpdateSetupPanel() {
         slot.link->SetVisible(show && !g.link.empty());
         slot.link2->SetVisible(show && !g.link2.empty());
         slot.linkRow->visible = show && !g.link.empty();
-        slot.status->SetVisible(show);
+        slot.status->SetVisible(show && !g.status.empty());
     }
 
     // The GPU chosen for the Neural rendering stage (Load order page).

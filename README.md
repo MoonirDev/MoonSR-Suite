@@ -26,9 +26,9 @@ It is an experimental personal project. Quality and speed claims come only from 
   frames as needed, placing each at its true time between real frames). With V-Sync off it is not capped to the
   display's refresh rate. Motion is estimated from the captured frames only. HUD protection applies to generated
   frames.
-- **Neural rendering (optional):** runs a vendor neural-rendering model on the captured frames. Supported cards:
-  NVIDIA GeForce RTX, AMD Radeon RX 7000 and RX 9000 series, and Intel Arc A- and B-series (Intel is far from real
-  time). You supply the runtime and model yourself; the Neural rendering page explains the effect under About and guides you through setup:
+- **Neural rendering (optional):** [MoonNR](documentation/NR_BRIDGE.md) uses a built-in Direct3D 11 shader model
+  for local lighting and detail. Select a quality preset and 1–20 passes. Select **DLSS 5** on the
+  Neural rendering page to use separately installed model files on supported cards:
   - NVIDIA: your DLSS Neural Rendering model (`nvngx_dlssnr.dll`).
   - AMD: the AMDNR runtime.
   - Intel: the DLSS5_INTEL runtime (experimental and far from real time).
@@ -123,6 +123,9 @@ Binaries are written to `build\main\bin`:
 
 ## Releases
 
+- **1.4.0** (2026-12-14) adds MoonNR, a built-in Direct3D 11 neural renderer with its own quality
+  presets and up to 20 passes. The optional model-based runtime is labeled DLSS 5. NVIDIA DLSS 5 can now
+  overlap inference with presentation and capture directly on a separate neural GPU for multipass rendering.
 - **1.3.6** (2026-12-12) keeps NVIDIA neural motion buffers allocated across capture gaps and preserves detail history
   through submission stalls when capture remains continuous. Reduces cross-GPU stalls with FP16 neural rendering.
 - **1.3.5** (2026-12-12) shares one motion estimate per capture pair across Frame Generation, MoonSR upscaling,

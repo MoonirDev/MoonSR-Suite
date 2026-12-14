@@ -8,7 +8,8 @@
 //              [--fg-auto <fps>] (Auto frame generation: present at this rate; overrides --fg)
 //              [--fg-diag] (prints presentation timing diagnostics every second)
 //              [--vsync-switch-at <second>] (toggles V-Sync live at that second of the run)
-//              [--neural <installed model id>] (neural rendering, one pass, full working resolution)
+//              [--neural <moonnr | shader | installed model id>] [--nr-passes 1..20]
+//              [--nr-quality balanced|quality|performance]
 //              [--order <nr,fg,up,aa,relief in any order>] (load order; overrides --upscale-first)
 //              [--gpu-nr|--gpu-fg|--gpu-up|--gpu-aa|--gpu-relief <adapter name substring>] (--adapter sets all stages)
 //              [--relief off|shading|parallax|motion] [--relief-strength 0..1] (Smart parallax, experimental)
@@ -224,6 +225,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring fgQuality = L"performance";
     int recordFrames = 0;
     std::wstring recordDir, neuralModel, gpuNr, gpuFg, gpuUp, gpuAa, gpuRelief, orderText;
+    uint32_t nrPasses = 1, nrQuality = 0;
     std::wstring reliefMode = L"off";
     float reliefStrength = -1.0f; // < 0: the ReliefSettings default
     float reliefParallaxPx = -1.0f;
@@ -254,6 +256,25 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--order-switch-at") orderSwitchAt = _wtoi(next().c_str());
         else if (a == L"--vsync-switch-at") vsyncSwitchAt = _wtoi(next().c_str());
         else if (a == L"--neural") neuralModel = next();
+        else if (a == L"--nr-passes") {
+            const auto value = next();
+            const int passes = _wtoi(value.c_str());
+            if (passes < 1 || passes > 20 || std::to_wstring(passes) != value) {
+                fwprintf(stderr, L"--nr-passes expects an integer from 1 to 20.\n");
+                return 2;
+            }
+            nrPasses = static_cast<uint32_t>(passes);
+        }
+        else if (a == L"--nr-quality") {
+            const auto value = Lower(next());
+            if (value == L"quality") nrQuality = 1;
+            else if (value == L"performance") nrQuality = 2;
+            else if (value == L"balanced") nrQuality = 0;
+            else {
+                fwprintf(stderr, L"--nr-quality expects balanced, quality or performance.\n");
+                return 2;
+            }
+        }
         else if (a == L"--order") orderText = Lower(next());
         else if (a == L"--gpu-nr") gpuNr = next();
         else if (a == L"--gpu-fg") gpuFg = next();
@@ -381,11 +402,15 @@ int wmain(int argc, wchar_t** argv) {
     double sumPresented = 0.0, sumRatio = 0.0, sumMedian = 0.0, sumP95 = 0.0;
     int samples = 0;
     if (!neuralModel.empty()) {
-        // Neural rendering with an installed model id (see %LOCALAPPDATA%\MoonSR\models\catalogue.txt), one pass.
         cfg.neuralRendering = true;
-        cfg.neuralModelId = neuralModel;
-        cfg.neuralSettings.passes = 1;
-        cfg.neuralSettings.resolutionPercent = 100;
+        cfg.neuralSettings.passes = nrPasses;
+        if (Lower(neuralModel) == L"moonnr" || Lower(neuralModel) == L"shader") {
+            cfg.neuralSettings.runtime = NeuralRuntime::Shader;
+            cfg.neuralSettings.shaderPreset = nrQuality;
+        } else {
+            cfg.neuralSettings.runtime = NeuralRuntime::Vendor;
+            cfg.neuralModelId = neuralModel;
+        }
     }
     cfg.frameGen.settings.flowScale = flowScale;
     cfg.frameGen.settings.hardwareAcceleration = fgHardware;
@@ -441,16 +466,17 @@ int wmain(int argc, wchar_t** argv) {
 
     // Per-stage GPUs (adapter name substrings); applied after --adapter, which sets all stages.
     const auto pickGpu = [](const std::wstring& name, LUID& luid) {
-        if (name.empty()) return;
+        if (name.empty()) return true;
         for (const auto& a : Engine::ListAdapters())
-            if (Contains(a.name, name)) { luid = a.luid; return; }
+            if (Contains(a.name, name)) { luid = a.luid; return true; }
         fwprintf(stderr, L"No adapter matches '%s'\n", name.c_str());
+        return false;
     };
-    pickGpu(gpuNr, cfg.stageAdapters.neuralRendering);
-    pickGpu(gpuFg, cfg.stageAdapters.frameGeneration);
-    pickGpu(gpuUp, cfg.stageAdapters.upscaling);
-    pickGpu(gpuAa, cfg.stageAdapters.antiAliasing);
-    pickGpu(gpuRelief, cfg.stageAdapters.relief);
+    if (!pickGpu(gpuNr, cfg.stageAdapters.neuralRendering) ||
+        !pickGpu(gpuFg, cfg.stageAdapters.frameGeneration) ||
+        !pickGpu(gpuUp, cfg.stageAdapters.upscaling) ||
+        !pickGpu(gpuAa, cfg.stageAdapters.antiAliasing) ||
+        !pickGpu(gpuRelief, cfg.stageAdapters.relief)) return 2;
 
     Engine engine;
     std::wstring error;
@@ -540,6 +566,7 @@ int wmain(int argc, wchar_t** argv) {
     wprintf(L"GPUs: %s\n", engine.GetStats().stageGpuText.c_str());
     if (!neuralModel.empty()) {
         const EngineStats n = engine.GetStats();
+        if (n.neuralRenderingActive) wprintf(L"Neural GPU: %ls\n", n.neuralAdapterName.c_str());
         wprintf(L"Neural rendering: %s, processed %llu frames%s%s\n", n.neuralRenderingActive ? L"active" : L"inactive",
                 n.neuralProcessedFrames, n.neuralRenderingNote.empty() ? L"" : L" | ", n.neuralRenderingNote.c_str());
     }

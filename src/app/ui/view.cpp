@@ -797,7 +797,7 @@ ComboBox* View::FirstComboOnPage() const {
     if (cur_ >= static_cast<int>(pages_.size())) return nullptr;
     for (Control* c : pages_[static_cast<size_t>(cur_)]->focusOrder())
         if (auto* cb = dynamic_cast<ComboBox*>(c))
-            if (cb->enabled) return cb;
+            if (cb->visible && cb->enabled) return cb;
     return nullptr;
 }
 

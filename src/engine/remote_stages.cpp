@@ -314,6 +314,14 @@ private:
     bool failureLogged_ = false;
 };
 
+// Multipass DLSS can receive the capture and its motion field directly on the
+// inference device. The result still has to return to the presentation device.
+bool OnDevice(ID3D11Texture2D* texture, GpuDevice& gpu) {
+    ComPtr<ID3D11Device> owner;
+    texture->GetDevice(&owner);
+    return owner.Get() == gpu.Device();
+}
+
 class RemoteNeuralBridge final : public NeuralBridge {
 public:
     RemoteNeuralBridge(GpuDevice& main, GpuDevice& remote, std::unique_ptr<NeuralBridge> inner)
@@ -348,19 +356,22 @@ public:
                           RectI& enhancedRect, std::wstring& error) override {
         enhanced = nullptr;
         enhancedRect = {};
-        ID3D11Texture2D* remoteInput = up_->Transfer(texture, rect, error);
+        const bool localInput = OnDevice(texture, remote_);
+        ID3D11Texture2D* remoteInput = localInput ? texture : up_->Transfer(texture, rect, error);
         if (!remoteInput) return false;
         ID3D11Texture2D* remoteGuide = nullptr;
         if (flowGuide) {
             D3D11_TEXTURE2D_DESC gd{};
             flowGuide->GetDesc(&gd);
-            remoteGuide = guideUp_->Transfer(flowGuide, RectI{0, 0, static_cast<int32_t>(gd.Width),
+            remoteGuide = OnDevice(flowGuide, remote_) ? flowGuide :
+                guideUp_->Transfer(flowGuide, RectI{0, 0, static_cast<int32_t>(gd.Width),
                                                              static_cast<int32_t>(gd.Height)}, error);
             if (!remoteGuide) return false;
         }
         ID3D11Texture2D* remoteOut = nullptr;
         RectI remoteRect;
-        if (!inner_->ProcessWithGuide(remoteInput, RectI{0, 0, rect.Width(), rect.Height()}, remoteGuide, captureQpc,
+        const RectI inputRect = localInput ? rect : RectI{0, 0, rect.Width(), rect.Height()};
+        if (!inner_->ProcessWithGuide(remoteInput, inputRect, remoteGuide, captureQpc,
                                       sequence, reset, picture, remoteOut, remoteRect, error)) return false;
         ID3D11Texture2D* back = down_->Transfer(remoteOut, remoteRect, error);
         if (!back) return false;
@@ -398,7 +409,7 @@ private:
 
 // Pipe protocol between HostedNeuralBridge and NeuralHost. Both ends are built from this file; the version and the
 // fixed message sizes guard against a stale MoonSR_NrHost.exe beside a newer executable.
-constexpr uint32_t kHostProtocol = 5;
+constexpr uint32_t kHostProtocol = 6;
 enum class HostOp : uint32_t { Create = 1, Update = 2, Process = 3, Quit = 4 };
 struct HostRequest {
     uint32_t protocol = kHostProtocol;
@@ -612,10 +623,10 @@ public:
         D3D11_TEXTURE2D_DESC sd{};
         texture->GetDesc(&sd);
         if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return Fail(error, L"the frame is not BGRA8");
-        // On another GPU the frame first crosses to it (at 0,0); on the same GPU it is copied straight from `rect`.
-        ID3D11Texture2D* remoteInput = sameGpu_ ? texture : up_->Transfer(texture, rect, error);
+        const bool localInput = sameGpu_ || OnDevice(texture, remote_);
+        ID3D11Texture2D* remoteInput = localInput ? texture : up_->Transfer(texture, rect, error);
         if (!remoteInput) return false;
-        const D3D11_BOX box = sameGpu_ ? D3D11_BOX{static_cast<UINT>(rect.left), static_cast<UINT>(rect.top), 0,
+        const D3D11_BOX box = localInput ? D3D11_BOX{static_cast<UINT>(rect.left), static_cast<UINT>(rect.top), 0,
                                                    static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom), 1}
                                        : D3D11_BOX{0, 0, 0, size.width, size.height, 1};
         HostRequest request;
@@ -636,7 +647,7 @@ public:
         if (flowGuide) {
             D3D11_TEXTURE2D_DESC gd{};
             flowGuide->GetDesc(&gd);
-            ID3D11Texture2D* remoteGuide = sameGpu_ ? flowGuide : guideUp_->Transfer(
+            ID3D11Texture2D* remoteGuide = (sameGpu_ || OnDevice(flowGuide, remote_)) ? flowGuide : guideUp_->Transfer(
                 flowGuide, RectI{0, 0, static_cast<int32_t>(gd.Width), static_cast<int32_t>(gd.Height)}, error);
             if (!remoteGuide) return false;
             if (!guide_ || guideDesc_.Width != gd.Width || guideDesc_.Height != gd.Height || guideDesc_.Format != gd.Format) {

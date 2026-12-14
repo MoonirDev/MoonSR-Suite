@@ -1,7 +1,7 @@
 // Owner: lead
 // Pipeline stages that run on a different GPU from the engine's main device.
 //
-// The main device (the Upscaling stage's GPU) captures, upscales and presents. When the user puts Frame generation
+// The main device (the Upscaling stage's GPU) usually captures, upscales and presents. When the user puts Frame generation
 // or Neural rendering on another GPU, the engine creates the stage through these wrappers. They implement the same
 // interfaces as the local stage, run the real stage on the other GPU's device, and move frames across with
 // CrossAdapterLink (src/gpu/cross_adapter.h), so the frame loop does not change:
@@ -12,6 +12,7 @@
 //    crosses back, once per pair. Real frames stay on the main device. MotionField() is not available
 //    across GPUs (valid = false); MoonSR then uses a motion generator on the main device instead.
 //  - RemoteNeuralBridge: each processed frame and its optical-flow guide go to the remote GPU, the result comes back.
+//    Both neural wrappers skip uploads for input and motion already on the inference device.
 //  - HostedNeuralBridge (NVIDIA neural rendering on a GPU other than the output monitor's): the real bridge runs in a
 //    helper process, MoonSR_NrHost.exe. NVIDIA's NGX creates features only on the adapter of the OLDEST live D3D11 or
 //    D3D12 device of a process: with an older device alive on another GPU, CreateFeature returns FAIL_PlatformError

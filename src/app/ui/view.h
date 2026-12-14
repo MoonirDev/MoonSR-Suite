@@ -47,6 +47,11 @@ public:
     void SetShown(bool shown);
     void OnBlinkTimer();
     // Tests: scrolls the page / the first scrollable control under (x, y) (client DIPs).
+    bool TestControlHit(const Control* control) const {
+        if (!control->visible || cur_ >= static_cast<int>(pages_.size())) return false;
+        const Rect& r = control->bounds;
+        return pages_[cur_]->HitTest((r.left + r.right) / 2, (r.top + r.bottom) / 2) == control;
+    }
     void TestScroll(float y) { SetScroll(y); }
     void TestWheel(float x, float y, float notches);
     const Palette& palette() const { return pal_; }

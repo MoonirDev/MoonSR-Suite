@@ -2,6 +2,8 @@
 #include "present/screen_shader_settings.h"
 
 #include "core/version.h"
+#include "neural/neural_settings.h"
+#include "present/screen_shader_settings.h"
 
 namespace moonsr::app {
 namespace {
@@ -128,9 +130,9 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddTiles({u.tGame, u.tDisplayed, u.tGenerated, u.tFrameGen, u.tFgDelay, u.tLatency, u.tInput, u.tOutput});
 
         p->AddSection(L"Details");
-        u.details = p->AddDetails({L"GPU", L"GPU per stage", L"Capture method", L"Scaler", L"Processing order",
-                                   L"Anti-aliasing", L"Smart parallax", L"CPU per frame", L"Frames dropped",
-                                   L"Generated frames: scheduler late / skipped", L"State"});
+        u.details = p->AddDetails({L"Main GPU", L"Neural rendering GPU", L"GPU per stage", L"Capture method", L"Scaler", L"Processing order",
+                                   L"Anti-aliasing", L"Smart parallax", L"CPU per frame",
+                                   L"Frames dropped", L"Generated frames: scheduler late / skipped", L"State"});
         p->AddFree(u.diagnosticsLink, 0.0f, 24.0f);
     }
 
@@ -250,6 +252,13 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.openModels->text = L"Open models folder";
         u.activeModel = p->Make<ComboBox>();
         u.neural = p->Make<ToggleSwitch>();
+        u.nrRuntime = p->Make<ComboBox>();
+        u.nrRuntime->AddItem(L"MoonNR", static_cast<int>(NeuralRuntime::Shader));
+        u.nrRuntime->AddItem(L"DLSS 5", static_cast<int>(NeuralRuntime::Vendor));
+        u.nrShaderPreset = p->Make<ComboBox>();
+        u.nrShaderPreset->AddItem(L"Balanced (75%)", 0);
+        u.nrShaderPreset->AddItem(L"Quality (100%)", 1);
+        u.nrShaderPreset->AddItem(L"Performance (50%)", 2);
         u.nrPreset = p->Make<ComboBox>();
         u.nrPreset->AddItem(L"Model default", 0);
         u.nrPreset->AddItem(L"Original (A)", 1);
@@ -259,6 +268,12 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.nrPasses = p->Make<Slider>();
         u.nrPasses->Setup(1, 20, 1, L"");
         u.nrResolution = p->Make<Slider>(); u.nrResolution->Setup(25, 100, 5, L"%");
+        u.nrSuperlite = p->Make<ToggleSwitch>();
+        u.nrSuperliteQuality = p->Make<ComboBox>();
+        u.nrSuperliteQuality->AddItem(L"Quality (75%)", 0);
+        u.nrSuperliteQuality->AddItem(L"Balanced (67%)", 1);
+        u.nrSuperliteQuality->AddItem(L"Performance (50%)", 2);
+        u.nrSuperliteQuality->AddItem(L"Ultra Performance (33%)", 3);
         u.nrIntensity = p->Make<Slider>(); u.nrIntensity->Setup(0, 200, 5, L"%");
         u.nrStructure = p->Make<Slider>(); u.nrStructure->Setup(0, 200, 5, L"%");
         u.nrTone = p->Make<Slider>(); u.nrTone->Setup(0, 200, 5, L"%");
@@ -266,12 +281,6 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.nrDetail = p->Make<Slider>(); u.nrDetail->Setup(0, 400, 5, L"%");
         u.nrColour = p->Make<Slider>(); u.nrColour->Setup(0, 400, 5, L"%");
         u.nrAutoSkin = p->Make<ToggleSwitch>();
-        u.nrSuperlite = p->Make<ToggleSwitch>();
-        u.nrSuperliteQuality = p->Make<ComboBox>();
-        u.nrSuperliteQuality->AddItem(L"Quality (75%)", 0);
-        u.nrSuperliteQuality->AddItem(L"Balanced (67%)", 1);
-        u.nrSuperliteQuality->AddItem(L"Performance (50%)", 2);
-        u.nrSuperliteQuality->AddItem(L"Ultra Performance (33%)", 3);
         u.nrReset = p->Make<ui::Button>(); u.nrReset->text = L"Restore defaults";
         u.pictureEnabled = p->Make<ToggleSwitch>();
         u.pictureReset = p->Make<ui::Button>(); u.pictureReset->text = L"Reset picture";
@@ -283,13 +292,22 @@ void BuildPages(ui::View& view, AppUi& u) {
             u.pictureControls[i]->SetDisplayDivisor(100);
         }
 
+        p->AddSection(L"Runtime");
+        ui::Card& use = p->AddCard();
+        p->AddRow(use, kIconModel, L"Neural rendering runtime", L"Choose which runtime processes the captured frames",
+                  {{u.nrRuntime, 230.0f}});
+        u.neuralRow = &p->AddRow(use, kIconNeuralNav, L"Neural rendering", L"Enhances lighting and local detail",
+                                 {{u.neural, kToggleW}});
+        p->AddInfo(u.neuralNote);
+        u.nrActiveGpu = p->Make<ui::InfoBar>();
+        u.nrActiveGpu->SetVisible(false);
+        p->AddInfo(u.nrActiveGpu);
+
         // Guided setup: status and the next step for every GPU in this PC (filled by MainWindow::UpdateSetupPanel).
         p->AddSection(L"Set up neural rendering");
         u.nrSetupIntro = p->Make<ui::InfoBar>();
         u.nrSetupIntro->Set(ui::InfoBar::Severity::Info,
-                            L"Neural rendering runs on NVIDIA GeForce RTX cards, AMD Radeon RX 7000 and RX 9000 series, and "
-                            L"Intel Arc A- and B-series (on Intel it is far from real time). MoonSR includes no runtime or "
-                            L"model: you import your own files below.");
+                            L"DLSS 5 requires compatible hardware and model files. Follow the steps for the GPU you select.");
         p->AddInfo(u.nrSetupIntro);
         u.nrSetupToggle = p->Make<ui::Button>();
         u.nrSetupToggle->text = L"Hide details";
@@ -332,48 +350,39 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddSection(L"About");
         ui::Card& nrAbout = p->AddCard();
         p->AddRow(nrAbout, kIconNeuralNav, L"What neural rendering does",
-                  L"Uses a neural-network model to enhance captured frames, changing details, lighting and material "
-                  L"appearance. Results depend on the model and settings and may differ from the game's original look. "
-                  L"Processing runs on your GPU using runtime and model files you provide.", {});
+                  L"MoonNR uses a built-in Direct3D 11 model to refine local lighting and detail. "
+                  L"The DLSS 5 option uses the model installed for your selected GPU.", {});
         p->AddInfo(u.neuralInfo);
         p->AddInfo(u.neuralDev);
-        p->AddInfo(u.neuralNote);
 
-        p->AddSection(L"Model");
-        ui::Card& use = p->AddCard();
-        u.neuralRow = &p->AddRow(use, kIconNeuralNav, L"DLSS Neural Rendering",
-                                 L"Enhances frames with the selected model.",
-                                 {{u.neural, kToggleW}});
-        p->AddRow(use, kIconDocument, L"Active model file", L"Choose between your imported model versions", {{u.activeModel, 310.0f}});
-        u.localModelRow = &p->AddRow(use, kIconOpenLocal, L"Local model file", L"Review nvngx_dlssnr.dll from the MoonSR folder",
-                                    {{u.addLocalModel, 170.0f}});
-        u.localModelRow->visible = false;
-        p->AddRow(use, kIconAddFile, L"Add a model file", L"The file is copied and inspected before use", {{u.addModel, 170.0f}});
-        p->AddInfo(u.neuralMsg);
         auto* nrSettingsNote = p->Make<ui::InfoBar>();
         nrSettingsNote->Set(ui::InfoBar::Severity::Info,
                             L"Switch back to MoonSR to edit settings while scaling. Changes to the model, passes, or resolution may briefly pause the image.");
         p->AddInfo(nrSettingsNote);
-        p->AddSection(L"Model and performance");
+        p->AddSection(L"Performance");
+        u.nrShaderPresetRow = &p->AddRow(p->AddCard(), kIconFlow, L"Quality preset",
+                                         L"MoonNR inference resolution on each axis", {{u.nrShaderPreset, 220.0f}});
         ui::Card& perf = p->AddCard();
-        p->AddRow(perf, kIconFlow, L"Model network", L"Original (A) or Fast (B). AMDNR uses its fast network by default.", {{u.nrPreset, 220.0f}});
-        p->AddRow(perf, kIconRepeat, L"Passes", L"More passes use more GPU time and memory. AMDNR runs up to 3, Intel runs 1.", {{u.nrPasses, 300.0f}});
-        p->AddRow(perf, kIconFit, L"Working resolution", L"Percent of the captured image used by the model", {{u.nrResolution, 300.0f}});
+        u.nrVendorPresetRow = &p->AddRow(perf, kIconFlow, L"Model network", L"Original (A) or Fast (B). AMDNR defaults to Fast.",
+                                         {{u.nrPreset, 220.0f}});
+        u.nrPassesRow = &p->AddRow(perf, kIconRepeat, L"Passes", L"Higher values use more GPU time. AMDNR runs up to 3, Intel runs 1.",
+                                  {{u.nrPasses, 300.0f}});
+        p->AddRow(perf, kIconFit, L"Working resolution", L"Additional scale applied to the model's resolution", {{u.nrResolution, 300.0f}});
         p->AddRow(perf, kIconFit, L"NR Superlite", L"Runs the model at a lower resolution and upscales the neural effect to full size",
                   {{u.nrSuperlite, kToggleW}});
         p->AddRow(perf, 0, L"Superlite quality", L"Percent of the selected Working resolution used on each axis",
                   {{u.nrSuperliteQuality, 220.0f}});
         p->AddSection(L"Appearance");
         ui::Card& appearance = p->AddCard();
-        p->AddRow(appearance, kIconPersonalize, L"Style", L"Select the model's visual style", {{u.nrStyle, 220.0f}});
+        u.nrStyleRow = &p->AddRow(appearance, kIconPersonalize, L"Style", L"Select the model's visual style", {{u.nrStyle, 220.0f}});
         p->AddRow(appearance, kIconIntensity, L"Intensity", L"Strength requested from the model", {{u.nrIntensity, 300.0f}});
         p->AddRow(appearance, kIconStructure, L"Local structure", L"Controls local detail", {{u.nrStructure, 300.0f}});
         p->AddRow(appearance, kIconContrast, L"Local tone", L"Controls local lighting and tone", {{u.nrTone, 300.0f}});
-        p->AddRow(appearance, kIconSkinDetection, L"Automatic skin detection", L"Apply separate skin structure settings", {{u.nrAutoSkin, kToggleW}});
-        p->AddRow(appearance, kIconFace, L"Skin structure", L"Detail strength for detected skin", {{u.nrSkin, 300.0f}});
+        u.nrAutoSkinRow = &p->AddRow(appearance, kIconSkinDetection, L"Automatic skin detection", L"Apply separate skin structure settings", {{u.nrAutoSkin, kToggleW}});
+        u.nrSkinRow = &p->AddRow(appearance, kIconFace, L"Skin structure", L"Detail strength for detected skin", {{u.nrSkin, 300.0f}});
         p->AddRow(appearance, kIconDetail, L"Detail transfer", L"How much of the model's detail is applied", {{u.nrDetail, 300.0f}});
-        p->AddRow(appearance, kIconColour, L"Colour transfer", L"How much of the model's colour is applied", {{u.nrColour, 300.0f}});
-        p->AddRow(appearance, kIconReset, L"Restore defaults", L"Keeps the selected model file", {{u.nrReset, 160.0f}});
+        u.nrColourRow = &p->AddRow(appearance, kIconColour, L"Colour transfer", L"How much of the model's colour is applied", {{u.nrColour, 300.0f}});
+        p->AddRow(appearance, kIconReset, L"Restore defaults", L"Reset model performance and appearance settings", {{u.nrReset, 160.0f}});
         p->AddSection(L"Picture adjustments");
         ui::Card& picture = p->AddCard();
         p->AddRow(picture, kIconPicture, L"Enable picture adjustments", L"Adjust the finished neural image", {{u.pictureEnabled, kToggleW}});
@@ -400,8 +409,15 @@ void BuildPages(ui::View& view, AppUi& u) {
                       {{u.pictureControls[i], 300.0f}});
         }
         p->AddRow(picture, kIconReset, L"Reset picture", L"Restore picture values without changing model settings", {{u.pictureReset, 160.0f}});
-        p->AddSection(L"Installed models");
+        u.nrModelsSection = p->AddSection(L"DLSS 5 models");
         ui::Card& list = p->AddCard();
+        u.nrActiveModelRow = &p->AddRow(list, kIconDocument, L"Active model file", L"Choose between your imported NVIDIA models",
+                                        {{u.activeModel, 310.0f}});
+        u.localModelRow = &p->AddRow(list, kIconOpenLocal, L"Local model file", L"Review nvngx_dlssnr.dll from the MoonSR folder",
+                                    {{u.addLocalModel, 170.0f}});
+        u.localModelRow->visible = false;
+        u.nrAddModelRow = &p->AddRow(list, kIconAddFile, L"Add a model file", L"The file is copied and inspected before use", {{u.addModel, 170.0f}});
+        p->AddInfo(u.neuralMsg);
         for (int i = 0; i < AppUi::kModelRows; ++i) {
             u.modelVerify[i] = p->Make<ui::Button>();
             u.modelVerify[i]->text = L"Verify";
@@ -418,7 +434,7 @@ void BuildPages(ui::View& view, AppUi& u) {
         empty.gate = nullptr;
         u.modelEmptyRow = &empty;
         ui::Card& folder = p->AddCard();
-        p->AddRow(folder, kIconFolder, L"Models folder", L"Where the copies you added are stored", {{u.openModels, 0.0f}});
+        u.nrFolderRow = &p->AddRow(folder, kIconFolder, L"Models folder", L"Where the copies you added are stored", {{u.openModels, 0.0f}});
     }
 
     // ---------------------------------------------------------------- Anti-aliasing (experimental)
@@ -621,9 +637,9 @@ void BuildPages(ui::View& view, AppUi& u) {
 
         u.gpuHelp = p->Make<ui::InfoBar>();
         u.gpuHelp->Set(ui::InfoBar::Severity::Info,
-                       L"Choose the GPU for each stage; Auto is the GPU that drives the monitor. Capture and presentation "
-                       L"use the Upscaling GPU. When two consecutive stages use different GPUs, every frame is copied "
-                       L"between them. GPU choices apply when scaling starts.");
+                       L"Auto uses the GPU driving the monitor. The Upscaling GPU presents the result. "
+                       L"Multipass DLSS 5 can capture on the neural rendering GPU to reduce transfers. "
+                       L"GPU choices apply when scaling starts.");
         p->AddInfo(u.orderInfo);
         p->AddInfo(u.gpuHelp);
         p->AddInfo(u.orderNow);

@@ -39,6 +39,19 @@ int wmain(int argc, wchar_t** argv) {
     if (!WritePrivateProfileStringW(L"FrameGeneration", L"Enabled", L"1", path.c_str()) ||
         !LoadSettings().screenShaders.empty()) return 1;
 
+    // Profiles without a runtime key used Preset for DLSS. Early MoonNR previews
+    // used the same key for shader quality only when Runtime was explicitly zero.
+    if (!WritePrivateProfileStringW(L"Neural", L"Preset", L"2", path.c_str())) return 1;
+    auto nr = LoadSettings().neuralSettings;
+    if (nr.runtime != NeuralRuntime::Shader || nr.preset != 2 || nr.shaderPreset != 0) return 1;
+    if (!WritePrivateProfileStringW(L"Neural", L"Runtime", L"0", path.c_str())) return 1;
+    nr = LoadSettings().neuralSettings;
+    if (nr.preset != 0 || nr.shaderPreset != 2) return 1;
+    if (!WritePrivateProfileStringW(L"Neural", L"Runtime", L"1", path.c_str()) ||
+        !WritePrivateProfileStringW(L"Neural", L"ShaderPreset", L"1", path.c_str())) return 1;
+    nr = LoadSettings().neuralSettings;
+    if (nr.runtime != NeuralRuntime::Vendor || nr.preset != 2 || nr.shaderPreset != 1) return 1;
+
     if (!WritePrivateProfileStringW(L"Shaders", L"Preset", L"71", path.c_str()) ||
         !LoadSettings().screenShaders.empty() ||
         !WritePrivateProfileStringW(L"Shaders", L"Preset", L"1x", path.c_str()) ||

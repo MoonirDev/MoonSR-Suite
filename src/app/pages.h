@@ -61,7 +61,14 @@ struct AppUi {
     ui::Button *modelVerify[kModelRows] = {}, *modelRemove[kModelRows] = {};
     ui::Row* modelEmptyRow = nullptr;
     ui::ComboBox* activeModel = nullptr;
-    ui::ComboBox *nrPreset = nullptr, *nrStyle = nullptr, *nrSuperliteQuality = nullptr;
+    ui::ComboBox *nrRuntime = nullptr, *nrPreset = nullptr, *nrShaderPreset = nullptr,
+                 *nrStyle = nullptr, *nrSuperliteQuality = nullptr;
+    ui::Row *nrActiveModelRow = nullptr, *nrVendorPresetRow = nullptr, *nrShaderPresetRow = nullptr,
+            *nrPassesRow = nullptr, *nrStyleRow = nullptr, *nrAutoSkinRow = nullptr,
+            *nrSkinRow = nullptr, *nrColourRow = nullptr;
+    ui::Row *nrAddModelRow = nullptr, *nrFolderRow = nullptr;
+    bool* nrModelsSection = nullptr;
+    ui::InfoBar* nrActiveGpu = nullptr;
     ui::Slider* nrPasses = nullptr;
     ui::Slider *nrResolution = nullptr, *nrIntensity = nullptr, *nrStructure = nullptr, *nrTone = nullptr,
                *nrSkin = nullptr, *nrDetail = nullptr, *nrColour = nullptr;
@@ -155,7 +162,7 @@ struct AppUi {
 };
 
 // Detail rows on the Home page, in display order.
-enum DetailRow { DetGpu, DetStageGpus, DetCapture, DetScaler, DetOrder, DetAa, DetRelief, DetCpu, DetDropped, DetSkipped, DetState, DetCount };
+enum DetailRow { DetGpu, DetNrGpu, DetStageGpus, DetCapture, DetScaler, DetOrder, DetAa, DetRelief, DetCpu, DetDropped, DetSkipped, DetState, DetCount };
 
 void BuildPages(ui::View& view, AppUi& ui);
 

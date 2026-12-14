@@ -1,11 +1,66 @@
-# MoonSR Neural Rendering bridge
+# MoonSR Neural Rendering runtimes
 
-MoonSR loads `MoonSR_NrBridge.dll` from the same folder as `MoonSR.exe` when Neural Rendering is enabled.
+## MoonNR
+
+MoonNR is the default when neural rendering is enabled. It runs on Direct3D 11
+feature level 11_0 or higher with Shader Model 5 pixel shaders. Inference uses standard floating-point shader
+operations and embedded weights. Select **DLSS 5** to use the existing bridge. It loads the installed NVIDIA, AMD, or Intel backend for the selected GPU.
+Settings saved before a runtime selector existed default to MoonNR. Imported models remain available in
+the **DLSS 5** option.
+
+MoonNR keeps its quality preset separate from the DLSS 5 network selection. Old Runtime 0 profiles retain their
+shader quality. Runtime 1 stays on the same backend under the DLSS 5 label, and retired Runtime 2 profiles open on MoonNR. The pass slider accepts
+1–20 iterations. Each iteration processes the previous output on the selected GPU. The first pass crops the input
+and the final pass applies picture adjustments once. More passes increase GPU cost and can exaggerate detail.
+
+Choose the Neural rendering GPU in Load order before starting scaling. Auto follows the output monitor.
+The main GPU handles capture, upscaling and presentation. Home and Neural rendering show the active neural GPU
+once it has processed a frame. Keep MoonSR_NrHost.exe and MoonSR_NrBridge.dll beside MoonSR.exe for the **DLSS 5** option.
+
+The built-in model reads captured color and predicts two luminance residuals for local detail and tone. A full-size
+composition pass bounds the gain, attenuates it near high-contrast edges and flat areas, and preserves color ratios
+and alpha. A capture can contain overlays with low-contrast edges, so edge protection is approximate. The SDR
+path accepts BGRA8 and RGBA8. The HDR path uses scRGB float, preserves signed RGB channels and keeps highlights above
+SDR white. Picture adjustments apply when enabled. The model uses only the current frame, so its output has no history
+to reset after resizes, scene cuts, or load-order changes. The input provides no scene depth, material IDs, or light
+geometry. Enhancement follows visible structures in the captured image.
+
+**Balanced** uses up to 75% of the frame per axis for inference, **Quality** uses 100%, and **Performance** uses 50%.
+Working resolution and NR Superlite multiply that scale. The inference texture is capped at 3840 × 2160 while
+composition stays at the stage input size. The Neural rendering stage can run on a separate adapter through MoonSR's
+existing frame transport. MoonSR bypasses MoonNR and reports the error if it cannot initialize or process a frame.
+
+The 8 → 12 → 2 ReLU model was fitted to deterministic procedural examples of surfaces with simplified and enhanced
+lighting. The training script creates the examples, reports held-out error, and exports the HLSL weights. To reproduce
+the checked-in weights with Python 3 and NumPy, run `python tools/benchmarks/train_shader_nr.py --check`. To test the
+runtime from a local build, run `moonsr_nr_engine_smoke --shader-fixture` for readback and GPU timings, or
+`moonsr_nr_engine_smoke --shader 0 live` for window capture and presentation. `MOONSR_NR_SMOKE_ADAPTER` selects an adapter
+by name. Set `MOONSR_NR_SMOKE_STAGE_ADAPTER` to exercise a separate Neural rendering GPU in the window test.
+In the CLI use `--neural moonnr --nr-quality balanced --nr-passes 2`. The earlier `--neural shader` name still works.
+
+On an RTX 5060, a single MoonNR iteration (inference and composition) measured a median of 0.087 ms at 1920 × 1080 and 0.446 ms at
+3840 × 2160 with Balanced. These are GPU timestamp measurements on a synthetic texture, excluding capture,
+presentation, frame generation and adapter transfers. The held-out procedural material pairs measured 11.688
+8-bit levels of source luminance RMSE and 10.712 after the model's bounded prediction. The readback fixture
+also verified scRGB highlights, signed color values and alpha, and measured a peak difference of two 8-bit levels
+after aligning a three-pixel translation at Balanced. Hardware compatibility and visual results in games require
+separate measurement.
+
+## DLSS 5
+
+With **DLSS 5** selected, MoonSR loads `MoonSR_NrBridge.dll` from the same folder as `MoonSR.exe`.
 The bridge owns vendor runtime loading, motion guides where supported, shared-resource synchronization, model evaluation,
-and the OptiScaler composition pass. MoonSR sends the image at the selected position in the load order, plus
-a phase-matched image as the optical-flow guide.
+and the OptiScaler composition pass. MoonSR sends the image at the selected position in the load order. For
+NVIDIA, MoonSR also sends the original Windows Graphics Capture image as the optical-flow guide when an earlier
+stage has transformed a real capture.
 
-The C ABI is [moonsr_nr_bridge.h](../sdk/include/moonsr_nr_bridge.h), version 6. The `MoonSR_NrBridge` target builds
+With NVIDIA DLSS 5 and frame generation off, MoonSR allows up to two frames in flight. This lets
+inference start while the previous frame waits for display. The wait before capture still bounds the
+queue. Under sustained load the extra slot can add up to one queued frame. Switching to MoonNR,
+disabling neural rendering or starting frame generation restores the usual one-frame limit.
+Run `moonsr_gpu_smoke --present 2 --vsync --check-overlap` to exercise both transitions.
+
+The C ABI is [moonsr_nr_bridge.h](../sdk/include/moonsr_nr_bridge.h), version 6, with compatibility for versions 4 and 5. The `MoonSR_NrBridge` target builds
 the bridge and `NeuralRendering_nvngx.dll` from the sources in `addons/moonsr_nr_bridge/neural_rendering`; the MoonSR target
 builds both beside the executable. The separate `MoonSR_NrBridgeTemplate` is an ABI example only.
 
@@ -13,8 +68,18 @@ The Neural rendering page selects the imported runtime file independently of its
 Original A, or Fast B). It also sets 1–20 passes, 25–100% working resolution, style, model intensity, local
 structure and tone, automatic skin detection and skin strength, and detail and colour transfer. Settings can
 be edited during scaling. MoonSR applies them between frame schedules. Changing the runtime, network, number
-of passes, or working resolution rebuilds model resources. Fast is a hint and older runtimes may ignore it.
+of passes, working resolution, or Superlite preset can rebuild model resources. Fast is a hint and older runtimes may ignore it.
 Later passes have independent model histories and use zero local tone, matching the reference multipass behavior.
+
+When NVIDIA DLSS 5 runs two or more passes on a separate GPU, MoonSR can capture directly on
+that GPU and calculate motion there. Only the enhanced image crosses back to the main GPU for
+presentation. This keeps the requested pass count, model and working resolution. The main GPU
+handles capture when upscaling precedes DLSS, a temporal upscaler is active, or frame generation,
+anti-aliasing, Smart Parallax, split view or recording needs the original. If direct capture fails,
+MoonSR falls back to capture on the main GPU.
+
+To check live switching with separate GPUs, set the two smoke-test adapter variables above and run
+`moonsr_nr_engine_smoke <model-id> 0 multipass-live`. Repeat with order 4 for upscaling before DLSS.
 
 **NR Superlite** in Neural Rendering → Model and performance scales the selected Working resolution on each axis.
 Choose Quality (75%), Balanced (67%), Performance (50%), or Ultra Performance (33%). Quality is the default.
@@ -131,9 +196,9 @@ Then choose the Intel GPU for Neural rendering on the **Load order** page and en
 
 ## Neural rendering on a different GPU
 
-The **Load order** page sets a GPU per stage. Neural rendering can run on a GPU other than the Upscaling GPU (the GPU
-that captures and presents); each frame and its optical-flow guide are then copied to that GPU and the result copied
-back (`src/engine/remote_stages.cpp`).
+The **Load order** page sets a GPU per stage. The Upscaling GPU presents the result. When neural rendering
+runs on a separate GPU, MoonSR copies inputs and motion guides only if they are on another device
+(`src/engine/remote_stages.cpp`).
 
 **NVIDIA (on any NVIDIA GPU in the PC, verified 2026-11-21/22 on an RTX 5060 + RTX A400, driver 621.14, Windows 11 build 26300).**
 NVIDIA's NGX only creates features on the GPU of the process's oldest live D3D11/D3D12 device. On another NVIDIA GPU
@@ -145,7 +210,7 @@ process, `MoonSR_NrHost.exe` (built with the bridge, shipped beside `MoonSR.exe`
 neural rendering GPU:
 
 - Frames reach the neural rendering GPU through `CrossAdapterLink` if needed, then through shared NT-handle textures
-  and two shared D3D11 fences. Each frame costs one named-pipe round trip (protocol v4). The call returns when the
+  and two shared D3D11 fences. Each frame costs one named-pipe round trip (protocol v6). The call returns when the
   helper has submitted the work, not when it has finished.
 - The pipe DACL is limited to the current user, the client PID is checked and the pipe uses SQOS identification.
 - The helper runs in a kill-on-close job object. Timeouts are 30 s for creation and the first frame, 2 s afterwards.

@@ -9,6 +9,10 @@ moonsr_add_shader(scale/bilinear_ps.hlsl    ps_5_0 g_ps_bilinear)
 moonsr_add_shader(screen/emulation_ps.hlsl ps_5_0 g_ps_screen_shader)
 moonsr_add_shader(scale/nearest_ps.hlsl     ps_5_0 g_ps_nearest)
 
+# MoonNR
+moonsr_add_shader(neural/shader_nr.hlsl ps_5_0 g_ps_nr_infer ENTRY Infer)
+moonsr_add_shader(neural/shader_nr.hlsl ps_5_0 g_ps_nr_compose ENTRY Compose)
+
 # --- shader-engineer: conventional scalers and filters ---
 moonsr_add_shader(scale/bicubic_ps.hlsl     ps_5_0 g_ps_bicubic)
 moonsr_add_shader(scale/lanczos_ps.hlsl     ps_5_0 g_ps_lanczos)

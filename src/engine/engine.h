@@ -160,6 +160,8 @@ struct EngineStats {
     uint64_t neuralProcessedFrames = 0, neuralProcessedGeneratedFrames = 0;
     Size neuralInputSize;
     std::wstring neuralRenderingNote;
+    std::wstring neuralAdapterName;
+    LUID neuralAdapterLuid{};
     // The order actually in effect, as text, e.g. "Frame generation > Upscaling" (inactive stages left out), and a
     // note when the requested order could not be honoured or has a cost the user should know about.
     std::wstring pipelineOrderText;
@@ -200,6 +202,7 @@ struct EngineStats {
     std::wstring adapterName;
     Vendor adapterVendor = Vendor::Unknown;
     std::wstring captureMethod;
+    LUID captureAdapterLuid{};
     std::wstring scalerName;
     std::wstring error;         // last error; non-empty when state == Failed or the engine stopped by itself
 };

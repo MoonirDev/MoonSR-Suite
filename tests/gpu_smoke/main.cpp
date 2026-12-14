@@ -7,7 +7,7 @@
 //                                                    --foreground tries to activate it, --resize / --shrink resize
 //                                                    it to 1280x720 / 640x360 at 50 %, --close destroys it at 60 %, --hold <ms> holds each
 //                                                    frame before ReleaseFrame to provoke drops)
-//   moonsr_gpu_smoke --present [seconds] [--vsync] [--nowait] [--adapter <index>] [--monitor <index>]
+//   moonsr_gpu_smoke --present [seconds] [--vsync] [--nowait] [--check-overlap] [--adapter <index>] [--monitor <index>]
 //                                                    Presenter on the primary (or chosen) monitor (default 2 s); the
 //                                                    device is on the monitor's adapter unless --adapter overrides it
 //
@@ -291,7 +291,7 @@ int RunCapture(HWND target, double seconds, const std::wstring& label, const Cap
 
 // ---- present mode -------------------------------------------------------------------------------------------------
 
-int RunPresent(double seconds, bool vsync, bool wait, int adapterIndex, int monitorIndex, bool checkCapture = false) {
+int RunPresent(double seconds, bool vsync, bool wait, int adapterIndex, int monitorIndex, bool checkCapture, bool checkOverlap) {
     MonitorInfo primary;
     const auto monitors = EnumerateMonitors();
     for (size_t i = 0; i < monitors.size(); ++i)
@@ -339,11 +339,20 @@ int RunPresent(double seconds, bool vsync, bool wait, int adapterIndex, int moni
                       primary.deviceName, bb.width, bb.height, primary.refreshHz, dev->Info().name, seconds,
                       YesNo(vsync), YesNo(wait), YesNo(dev->Info().supportsTearing)));
     HANDLE waitable = pres->FrameLatencyWaitable();
+    if (checkOverlap && (!waitable || !wait)) {
+        Print(L"FAIL: overlap check requires a waitable swapchain and waiting enabled\n");
+        return 1;
+    }
     uint64_t ok = 0, occluded = 0, waitTimeouts = 0;
     PresentStatus bad = PresentStatus::Ok;
     bool pumpFailed = false;
     const int64_t start = QpcNow();
     while (QpcToMs(QpcNow() - start) < seconds * 1000.0) {
+        // Exercise both live transitions while a previous present can still be outstanding.
+        if (checkOverlap && !pres->SetFrameOverlap(ok >= 5 && ok < 15)) {
+            Print(L"FAIL: could not change maximum frame latency\n");
+            return 1;
+        }
         if (wait && waitable && WaitForSingleObjectEx(waitable, 1000, TRUE) != WAIT_OBJECT_0) waitTimeouts++;
         if (!pres->PumpMessages()) {
             pumpFailed = true;
@@ -406,6 +415,7 @@ int RunPresent(double seconds, bool vsync, bool wait, int adapterIndex, int moni
                       YesNo(pumpFailed)));
     outputCapture.reset();
     pres.reset();
+    if (checkOverlap && (ok < 20 || waitTimeouts || pumpFailed || bad != PresentStatus::Ok)) return 1;
     if (checkCapture) {
         Print(std::format(L"Output capture: desktop screenshot={}, WGC recording={}\n", YesNo(desktopOk), YesNo(wgcOk)));
         return desktopOk && wgcOk ? 0 : 1;
@@ -502,17 +512,18 @@ int wmain(int argc, wchar_t** argv) {
         st.thread.join();
     } else if (mode == L"--present" || mode == L"--present-capture") {
         double secs = 2.0;
-        bool vsync = false, wait = true;
+        bool vsync = false, wait = true, checkOverlap = false;
         int adapter = -1, monitor = -1;
         for (int i = 2; i < argc; ++i) {
             const std::wstring a = argv[i];
             if (a == L"--vsync") vsync = true;
             else if (a == L"--nowait") wait = false;
+            else if (a == L"--check-overlap") checkOverlap = true;
             else if (a == L"--adapter" && i + 1 < argc) adapter = _wtoi(argv[++i]);
             else if (a == L"--monitor" && i + 1 < argc) monitor = _wtoi(argv[++i]);
             else if (_wtof(a.c_str()) > 0) secs = _wtof(a.c_str());
         }
-        rc = RunPresent(secs, vsync, wait, adapter, monitor, mode == L"--present-capture");
+        rc = RunPresent(secs, vsync, wait, adapter, monitor, mode == L"--present-capture", checkOverlap);
     } else {
         PrintAdapters();
         PrintMonitors();
