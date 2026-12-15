@@ -1,105 +1,229 @@
 # MoonSR Suite
 
-**Version 1.3.4**
+MoonSR scales a game or app window to your monitor resolution, generates intermediate frames, and applies
+optional image effects. It uses Windows Graphics Capture and displays the result in a borderless window
+without injecting code into the game. Lossless Scaling inspired the project.
 
-MoonSR brings upscaling, frame generation, and neural rendering (plus more to come) to any game, program or window.
-It then shows the result in a borderless window at monitor resolution. It runs on Windows 10/11 and works across 
-GPU vendors (NVIDIA, AMD, Intel). Lossless Scaling inspired the design. MoonSR does not inject anything into the 
-game process.
+**[Download for Windows](https://github.com/MoonirDev/MoonSR-Suite/releases/latest)** ·
+[Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
+[Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-It is an experimental personal project. Quality and speed claims come only from the measurements in
-[documentation/BENCHMARKS.md](documentation/BENCHMARKS.md), with the hardware and settings stated there.
+**New in [v1.4.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.0)** — MoonNR brings built-in
+neural rendering to MoonSR. You can try it without downloading a model. Existing imported models remain
+available under **DLSS 5**.
+
+## Getting started
+
+You need Windows 10 or 11 and an NVIDIA, AMD, or Intel GPU with Direct3D 11 feature level 11_0
+and Shader Model 5.0 support.
+
+1. Download and run `MoonSR-Setup-<version>.exe` from the [latest release](https://github.com/MoonirDev/MoonSR-Suite/releases/latest).
+   The installer runs offline for the current user. Windows SmartScreen may warn because the installer is unsigned.
+2. Launch your game in a window. Choose an upscaler on the **Upscaling** page and start scaling the game window.
+3. Use **Home** to compare the original capture with the processed image. Try one effect at a time
+   and check its GPU cost on the **Benchmark** page.
+
+**Cursor control** — Press Alt+Tab or Ctrl+Alt+S to release the cursor. You can turn off **Keep cursor in the
+game window** under **Upscaling**.
+
+**Screenshots and recording** — Capture the display to include MoonSR effects. Capturing just the game
+window records the original image.
+
+### Updates, privacy, and removal
+
+MoonSR works offline. It has no telemetry, accounts, automatic downloads, or update checks. Links open in your
+browser. Third-party runtimes you import operate independently of MoonSR.
+
+- **Update manually** through the releases link in **Settings → Application**. Close MoonSR and run the
+  newer installer. It updates `%LOCALAPPDATA%\Programs\MoonSR` in place and keeps your settings, themes,
+  and models in `%LOCALAPPDATA%\MoonSR`.
+- **Uninstall** from Windows **Settings → Apps** or the Start menu. The uninstaller removes imported runtimes
+  and asks whether to delete your settings. It keeps them by default.
 
 ## Features
 
-- **Shaders** applies an ordered stack of effects to the final SDR image. Add, reorder, and tune CRT Monitor or CRT TV with adjustable curvature, Handheld LCD, Game Boy Dot Matrix, Game Boy Pocket, Scanlines, Vibrance, Vignette, and Adaptive Sharpen. The stack runs at the end of **Load order** on the presentation GPU.
-- **Screenshots and recording:** screen capture can include the final scaled image. Capture the display to include MoonSR processing; capturing the game alone records its original image.
+| Stage | What you can adjust |
+| --- | --- |
+| Upscaling | Choose Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial, or MoonSR v2 temporal reconstruction. Adjust sharpening separately. |
+| Frame generation | Set a fixed multiplier from 2× to 20× or use Auto to target a frame rate. Generated frames include HUD protection. With V-Sync off, output can exceed the display refresh rate. |
+| Neural rendering | Use MoonNR for lighting and detail, or load your own compatible model under DLSS 5. |
+| [Anti-aliasing](documentation/research/anti_aliasing.md) | Enable Spatial, Directional, or experimental Temporal AA. Temporal AA tracks real frames and uses Spatial AA on generated frames. |
+| [Smart Parallax](documentation/research/screen_space_relief.md) | Add highlights and shadows with Shading, shift texture detail with Parallax, or use Motion depth to reduce relief on distant surfaces. Motion depth falls back to Parallax when compatible motion is unavailable. |
+| Display shaders | Stack and tune CRT Monitor, CRT TV, Handheld LCD, Game Boy Dot Matrix, Game Boy Pocket, Scanlines, Vibrance, Vignette, and Adaptive Sharpen. |
 
-- **Notices:** closed notices and warnings stay dismissed across restarts. Restore them with the Restore notices button in Settings.
+Use **Load order** to reorder stages and assign GPUs. Switching GPUs between stages requires a frame copy
+and can cause dropped frames under load. Display shaders always run last on the presentation GPU at output
+resolution. For emulators, capture the video area and enter the native resolution if the emulator already
+scaled the picture.
 
-- **Capture:** Windows Graphics Capture of any window, with the cursor drawn in software.
-- **Cursor:** stays inside a windowed game while it is in front, so it cannot slide off it in menus (Alt+Tab or Ctrl+Alt+S
-  frees it; can be turned off on the Upscaling page; limits in [KNOWN_ISSUES](documentation/KNOWN_ISSUES.md)).
-- **Upscaling:** Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial (edge-adaptive) and MoonSR v2
-  (temporal reconstruction from estimated motion), plus sharpening.
-- **Frame generation:** Fixed mode (2X to 20X) or Auto mode (type a target frame rate; MoonSR generates as many
-  frames as needed, placing each at its true time between real frames). With V-Sync off it is not capped to the
-  display's refresh rate. Motion is estimated from the captured frames only. HUD protection applies to generated
-  frames.
-- **Neural rendering (optional):** [MoonNR](documentation/NR_BRIDGE.md) uses a built-in Direct3D 11 shader model
-  for local lighting and detail. Select a quality preset and 1–20 passes. Select **DLSS 5** on the
-  Neural rendering page to use separately installed model files on supported cards:
-  - NVIDIA: your DLSS Neural Rendering model (`nvngx_dlssnr.dll`).
-  - AMD: the AMDNR runtime.
-  - Intel: the DLSS5_INTEL runtime (experimental and far from real time).
+MoonSR estimates motion and relative depth from captured images. It has no access to the game's motion vectors,
+depth buffer, or camera jitter. Displayed FPS includes generated frames, so it doesn't measure input responsiveness.
+See [benchmarks](documentation/BENCHMARKS.md) for test hardware, settings, and results.
 
-  **NR Superlite** reduces the model's working resolution on each axis and reconstructs the neural effect at full size.
+### Neural rendering
+
+- **MoonNR** is the default when you enable neural rendering. Choose Balanced, Quality, or Performance
+  and run 1–20 passes. Each pass processes the previous result.
+- **DLSS 5** is MoonSR's selector for imported runtimes. Supported options include NVIDIA `nvngx_dlssnr.dll`,
+  AMDNR, and experimental DLSS5_INTEL. The Intel path is far from real time.
+- **NR Superlite** reduces the model's working resolution on each axis and reconstructs the effect at full size.
   Choose Quality (75%), Balanced (67%), Performance (50%), or Ultra Performance (33%).
 
-  See [documentation/NR_BRIDGE.md](documentation/NR_BRIDGE.md).
-- **Frame generation hardware acceleration (experimental, off by default):** runs part of the motion analysis on NVIDIA tensor
-  cores, AMD matrix cores or Intel XMX cores, with shaders as the fallback. A bar on the page shows when it is really in use. It
-  is slower than the shaders on the two NVIDIA GPUs tested, and untested on AMD and Intel.
-- **GPU per stage:** on the Load order page, each stage (neural rendering, frame generation, upscaling,
-  anti-aliasing, Smart parallax) can run on
-  its own GPU; frames are copied between GPUs where consecutive stages differ. NVIDIA neural rendering on a second GPU
-  runs in a small helper process (`MoonSR_NrHost.exe`).
-- **Smart parallax (experimental):** adds surface relief to textured parts of the captured picture. Shading adds
-  highlights and shadows. Parallax also shifts surface detail by up to 3 output pixels. Motion depth reuses compatible
-  frame-generation motion and uses Parallax when that motion is unavailable. See the
-  [Smart parallax design](documentation/research/screen_space_relief.md).
-- **Anti-aliasing (experimental):** a spatial filter that finds the ends of hard edge runs and reconstructs their
-  coverage, leaving straight edges, text, HUD strokes and fine texture alone. **Spatial** is the default; **Directional**
-  is a roofline-safe 45-degree corner gate (top eligible in the synthetic suite); **Temporal** is an experimental
-  motion-compensated history tier on real frames.
-  It is off by default,
-  sits after upscaling in Load order, and can run on its own GPU. A ground-truth benchmark (`moonsr_bench --aa-suite` /
-  `--aa-sweep`) ranks settings and writes a visual review pack. See the
-  [anti-aliasing design note](documentation/research/anti_aliasing.md).
-- **Benchmark:** measures what each feature costs on the GPU you choose, in milliseconds and as a share of that GPU at your
-  target frame rate: upscaling between common resolutions, frame generation (and how many frames per second the GPU can
-  generate), each neural rendering pass, anti-aliasing and Smart parallax. Results can be copied or saved as CSV.
-- **Themes:** Windows 11 Light, Windows 11 Dark, Terminal and Amber Terminal, plus your own `.moontheme` files
-  ([documentation/THEMES.md](documentation/THEMES.md)). Optional transparency, glow and animations.
-- **Notices and warnings:** close them with the × button. They briefly shrink and fade when visual effects are on.
-- **Output window:** stays directly above the game, so other windows can be placed over it. MoonSR can close to the
-  system tray.
-- **Scheduling:** MoonSR runs at the realtime GPU scheduling class, so its work goes ahead of the game's on a busy
-  GPU.
+See the [neural rendering guide](documentation/NR_BRIDGE.md) for GPU compatibility and import instructions.
 
-Displayed frame rate includes generated frames. It is not the game's frame rate and does not reflect input
-responsiveness.
+### Desktop and themes
 
-## Install
+The output stays above the game while other windows can cover it. MoonSR can close to the system tray.
+Choose Windows 11 Light, Windows 11 Dark, Retro, or Retro Amber, or [import a custom theme](documentation/THEMES.md).
+**Settings → Restore notices** brings back dismissed warnings and notices.
 
-Download `MoonSR-Setup-<version>.exe` and run it. It installs for the current Windows user into
-`%LOCALAPPDATA%\Programs\MoonSR` without an administrator prompt and needs no internet connection or extra runtime.
+## Changelog
 
-- **Updating:** run the newer installer. It updates the existing installation in place; your settings, themes and
-  models in `%LOCALAPPDATA%\MoonSR` are kept. Close MoonSR first (the installer asks if it is running).
-- **Uninstalling:** Windows Settings > Apps > MoonSR, or the uninstaller in the Start menu. It removes the program
-  and any neural rendering runtimes you imported through MoonSR, and asks whether to also delete your settings
-  (default: keep them).
-- The installer is not code-signed yet, so Windows SmartScreen may warn the first time.
+Each version links to its full GitHub release notes and installer. Dates use UTC.
 
-### No internet connection, ever
+[1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
 
-MoonSR never connects to the internet: no update checks, telemetry, analytics, downloads or accounts. It will not
-gain any such feature. Links in the app (for example to this page) open in your own web browser; MoonSR itself sends
-nothing. Neural rendering runtimes you install yourself (NVIDIA, AMD or Intel) are third-party software that MoonSR
-loads but does not control.
+### 1.4 series
 
-**Updates are manual.** Settings > Application has a link that opens the releases page in your browser; download
-the newer installer and run it. Your settings are kept.
+#### [v1.4.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.0) — MoonNR and faster DLSS 5 processing (2026-12-14)
 
-## Requirements
+- Added built-in MoonNR with three quality presets, 1–20 passes, and GPU status on Home and Neural rendering.
+  Renamed the imported runtime option to DLSS 5 and preserved imported models and network settings.
+- NVIDIA DLSS 5 can process the next frame while the previous one waits for display when frame generation is off.
+  This can queue one extra frame. Compatible multipass setups can capture and estimate motion on the second GPU,
+  sending only the enhanced image back.
 
-- Windows 10 or 11. A Direct3D 11 GPU (feature level 11_0, Shader Model 5.0).
-- To build: Visual Studio with the C++ desktop workload (developed with Visual Studio 2026, MSVC 14.52; C++20), CMake
+### 1.3 series
+
+#### [v1.3.6](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.6) — NVIDIA rendering stability (2026-12-12)
+
+- Kept motion buffers allocated across capture gaps to avoid rebuilding cross-GPU transfers.
+  Short submission stalls preserve detail history when capture motion continues. Actual capture breaks still reset it.
+
+#### [v1.3.5](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.5) — Shared motion and depth (2026-12-12)
+
+- Compatible stages now share one motion estimate per captured frame pair. Stages on the same GPU also reuse
+  motion data, HUD masks, and depth.
+- Smart Parallax and temporal upscaling share relative depth. The upscaler uses depth changes to discard
+  old image data when a previously hidden surface comes into view.
+
+#### [v1.3.4](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.4) — Display shaders (2026-12-12)
+
+- Added a reorderable stack of nine individually adjustable effects, including two CRT modes with curvature controls.
+  Existing single-effect settings migrate automatically.
+- Shaders run last at output resolution. Load order shows the active count and links to the controls.
+
+#### [v1.3.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.3) — Smart Parallax refinements (2026-12-12)
+
+- Improved displacement on textured walls and floors. Reduced relief on smooth surfaces, strong reflections,
+  and areas estimated to be farther away.
+- Protected HUD elements earlier, matched relief height to the selected frame source, and split shader paths
+  for processing before and after frame generation.
+
+#### [v1.3.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.2) — NR Superlite (2026-12-05)
+
+- Added Quality, Balanced, Performance, and Ultra Performance presets at 75%, 67%, 50%, and 33% of each
+  working dimension. The full-size input guides reconstruction.
+- Reduced NVIDIA multipass brightness drift and flicker in stationary areas. Neural rendering after frame
+  generation now uses motion matched to the frame being processed.
+
+#### [v1.3.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.1) — Independent Temporal AA (2026-12-04)
+
+- Temporal AA can estimate motion on its own GPU with frame generation on or off. It preserves letterbox
+  pixels and rejects stale history more reliably.
+- Improved diagonal and shallow edges, reduced edge-mask memory, combined coverage and blending,
+  and fixed the processing order of AA and Smart Parallax.
+
+#### [v1.3.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.3.0) — Second-GPU frame generation and benchmarking (2026-12-01)
+
+- Reduced motion-search cost above 50% flow scale when frame generation and upscaling use different GPUs.
+  A slower second GPU can still cause uneven playback with V-Sync.
+- Added per-GPU performance tests, wrapping interface text, and optional cursor confinement with a helper
+  that releases the cursor if MoonSR stops responding.
+- Introduced optional experimental matrix acceleration for motion analysis. It was slower than shaders
+  on the RTX 5060 and RTX A400 in release testing.
+
+### 1.2 series
+
+#### [v1.2.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.2.3) — Cross-GPU transfer timing (2026-11-29)
+
+- Requested a 1 ms Windows timer only while multiple GPUs are active to address intermittent transfer
+  delays seen in benchmarks. Single-GPU operation stayed unchanged.
+
+#### [v1.2.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.2.2) — MoonSR v2 (2026-11-29)
+
+- Renamed the experimental temporal upscaler to MoonSR v2 and carried over saved selections.
+- Optimized upscaling and motion estimation while preserving identical output in the release tests.
+  The combined stages used 8–14% less GPU time across seven 720p-to-1080p replay clips on an RTX 5060.
+
+#### [v1.2.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.2.1) — Temporal upscaling and window correction (2026-11-29)
+
+- Improved stationary HUD text and edges, and sharpened games that already use temporal anti-aliasing.
+- Added automatic correction for undersized game windows, leaving borderless and maximized windows alone.
+- Implemented Directional and Temporal AA, with Spatial AA on generated frames. Added a Benchmark page
+  and source-based upscaling test tools.
+
+#### [v1.2.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.2.0) — Experimental anti-aliasing (2026-11-26)
+
+- Added an optional Spatial AA stage after upscaling with per-GPU selection, quality, strength, and
+  text and HUD protection. Home shows its status and GPU time.
+- Added `moonsr_bench --aa-suite` and `--aa-sweep` for reference comparisons, settings sweeps,
+  timing, and visual review.
+
+### 1.1 series
+
+#### [v1.1.4](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.1.4) — Neural rendering help (2026-11-25)
+
+- Kept the About explanation visible after dismissing neural rendering notices.
+  Replaced the restore switch with a **Restore notices** button.
+
+#### [v1.1.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.1.3) — Persistent notices and recording (2026-11-25)
+
+- Saved dismissed notices and warnings across restarts and added a way to restore them in Settings.
+  Display capture can now include MoonSR's processed output.
+
+#### [v1.1.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.1.2) — Smart Parallax edge fixes (2026-11-25)
+
+- Reduced halos, false pauses caused by grain, and GPU time for height estimation. Improved motion reuse
+  and HUD protection. Added an explanation when Motion depth falls back to Parallax.
+
+#### [v1.1.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.1.1) — Dismissible notices (2026-11-24)
+
+- Restored close buttons for notices, warnings, and errors in standard and Retro themes.
+  Messages shrink and fade when visual effects are enabled.
+
+#### [v1.1.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.1.0) — Smart Parallax and A/B comparison (2026-11-23)
+
+- Introduced Shading, Parallax, and Motion depth with adjustable stage order and GPU selection.
+  Improved handling of HUD boundaries, generated frames, dark scenes, and scene cuts.
+- Added a Home comparison between raw capture and finished output.
+
+### 1.0 series
+
+#### [v1.0.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.0.2) — V-Sync and model compatibility (2026-11-23)
+
+- Switched to three output buffers and fixed a frame-rate drop with neural rendering, frame generation,
+  and V-Sync enabled together.
+- Added hardware ID checks for RTX 20, 30, and 40 series cards and guided users toward the required
+  FP16-patched model, including on professional RTX cards.
+
+#### [v1.0.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.0.1) — Guided model setup (2026-11-22)
+
+- Added per-GPU status, compatibility guidance, and validated NVIDIA, AMD, and Intel runtime imports.
+- Added a manual update link in Settings. Updates keep imported runtimes and uninstalling removes them.
+
+#### [v1.0.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.0.0) — First installer release (2026-11-22)
+
+- Shipped the Windows installer, Fixed and Auto frame generation, uncapped output with V-Sync off,
+  and neural rendering on a separate GPU.
+- Added custom themes, a new logo, optional visual effects, tray support, and an output window that
+  other apps can cover.
+- Removed online learning, renamed the temporal upscaler to MoonSR, and added initial Smart Parallax settings.
+
+## Build from source
+
+Use Visual Studio with the C++ desktop workload (developed with Visual Studio 2026, MSVC 14.52; C++20), CMake
   3.24+, Ninja and the Windows SDK (for `fxc`). `tools\build.ps1` finds Visual Studio with `vswhere`.
-  Optional: the Vulkan SDK 1.3.290+ for frame generation's hardware acceleration.
-
-## Build
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build.ps1                  # RelWithDebInfo into build\main
@@ -121,81 +245,16 @@ Binaries are written to `build\main\bin`:
 - Test and benchmark tools: `moonsr_bench`, `moonsr_fgbench`, `moonsr_testpattern`, `moonsr_gpuload` and the smoke
   tests in `tests/`.
 
-## Releases
-
-- **1.4.0** (2026-12-14) adds MoonNR, a built-in Direct3D 11 neural renderer with its own quality
-  presets and up to 20 passes. The optional model-based runtime is labeled DLSS 5. NVIDIA DLSS 5 can now
-  overlap inference with presentation and capture directly on a separate neural GPU for multipass rendering.
-- **1.3.6** (2026-12-12) keeps NVIDIA neural motion buffers allocated across capture gaps and preserves detail history
-  through submission stalls when capture remains continuous. Reduces cross-GPU stalls with FP16 neural rendering.
-- **1.3.5** (2026-12-12) shares one motion estimate per capture pair across Frame Generation, MoonSR upscaling,
-  Temporal AA, Smart Parallax, and the bundled NVIDIA bridge when compatible. Smart Parallax and MoonSR upscaling
-  also reuse relative depth estimated from capture motion.
-
-- **1.3.4** (2026-12-12). Smart Parallax improves surface displacement, filters strong highlights and distant surfaces, and protects the HUD earlier.
-- **1.3.2** (2026-12-05). NR Superlite adds four quality presets that scale the selected Working resolution. It uses
-  the full-size input to guide reconstruction. On NVIDIA, Superlite also reduces accumulated brightness shifts
-  at three or more passes, and Neural Rendering uses a frame-matched motion guide to reduce flicker.
-
-- **1.3.1** (2026-12-04). Temporal anti-aliasing estimates motion independently of Frame Generation and runs on its
-  selected GPU. Directional AA handles both diagonal slopes. The AA filter combines coverage and blending into one
-  pass and preserves letterbox pixels. Custom load orders now apply Smart parallax and AA in the selected order.
-
-- **1.3.0** (2026-12-01): frame generation on a second GPU is faster above 50% flow scale (RTX 5060 + RTX A400, 1080p, 70%: about
-  67 to 97 generated frames per second in a benchmark; with V-Sync it can still be choppy, see the known issues). New performance
-  test on the Benchmark page. Subtext wraps; the Retro themes are now Terminal and Amber Terminal. The cursor stays inside the game window while scaling. Adds experimental hardware
-  acceleration for frame generation (tensor, matrix or XMX cores), off by default: it is slower than the shaders on the two
-  GPUs tested. None of this has been measured in games by the final build.
-- **1.2.3** (2026-11-29): fixes a delay of up to about 15 ms per frame that could occur under some conditions when a
-  stage runs on another GPU. Measured in a transfer benchmark; how often it
-  happens in games is not known.
-- **1.2.2** (2026-11-29): MoonSR (experimental) is now called MoonSR v2; saved settings carry over. MoonSR v2 and its
-  motion estimation, which frame generation also uses, take 8 to 14% less GPU time on an RTX 5060 in the measured clips
-  (720p to 1080p), with identical output.
-
-- **1.2.1** (2026-11-29): improves the MoonSR temporal upscaler (experimental): cleaner HUD text and edges, fewer
-  stair-steps on still HUD elements, and a sharper picture on smooth (TAA-style) games. MoonSR now corrects game windows
-  that Windows squeezes below their resolution, which blurred the picture. Anti-aliasing: the Directional mode protects
-  shallow rooflines and the experimental Temporal mode works on real frames. Adds a Benchmark page for developers. The
-  upscaler does not match DLSS, FSR 4 or XeSS 2; results and limits are in
-  [BENCHMARK_FRAMEWORK.md](documentation/BENCHMARK_FRAMEWORK.md).
-
-- **1.2.0** (2026-11-26): adds the experimental Anti-aliasing stage to Load order (after upscaling by default) with
-  its own page, Home status, per-stage GPU and text/HUD/thin-line protection. The spatial filter is a pattern-based
-  morphological pass that only touches staircase ends; a 4 px texture keeps its contrast and high-pass energy. The
-  source tree also gains a ground-truth benchmark suite and automated settings sweep (`moonsr_bench --aa-suite` /
-  `--aa-sweep`) with a visual review pack, measured on Helldivers 2, Black Mesa and ATLYSS. Anti-aliasing stays off by
-  default.
-
-- **1.1.4** (2026-11-25): Added a permanent explanation under About in the Neural rendering tab. Replaced the Settings switch for restoring dismissed notices with a button.
-
-- **1.1.3** (2026-11-25): Notices and warnings stay closed across restarts, with a Settings button to restore them and the closing animations kept. Screenshots and screen recordings can now include the final scaled image.
-
-- **1.1.2** (2026-11-25): improves Smart parallax around edges and during frame generation, reduces false pauses
-  from grain, and explains when Motion depth falls back to Parallax.
-- **1.1.1** (2026-11-24): restores the close button on notices and warnings, including the short closing animation.
-- **1.1.0** (2026-11-23): adds experimental Smart parallax with Shading, Parallax and Motion depth. Smart parallax
-  can move in Load order and run on a GPU of its own. Motion depth works with frame generation off. Home adds an
-  A/B comparison of the raw capture and the finished image.
-- **1.0.2** (2026-11-22): fixes. Frame generation with neural rendering and V-Sync on no longer drops to about 95 fps
-  (60 fps game, 2X: now 120 fps, the same as with V-Sync off); the output window uses three buffers. The neural
-  rendering setup now requires the FP16-patched model on RTX 20, 30 and 40 series cards (identified by hardware ID,
-  including professional RTX cards) and explains it when the standard model is selected.
-- **1.0.1** (2026-11-22): guided neural rendering setup on the Neural rendering page (status per GPU, the next step for
-  each, and Import buttons for `nvngx_dlssnr.dll`, the AMDNR release zip or files, and the DLSS5_INTEL bundle and
-  weights); clearer supported-card wording; an Updates row in Settings with a link to the releases page; uninstalling
-  now also removes runtimes imported through MoonSR.
-- **1.0.0** (2026-11-22): first versioned release with an installer. Frame generation Fixed (2X-20X) and Auto
-  (target frame rate) modes; no refresh-rate cap with V-Sync off; neural rendering on a GPU other than the one driving the monitor; themes with custom
-  theme import; new logo; close to tray; groundwork for Smart parallax; output window that other windows can cover; online learning removed and the
-  temporal upscaler renamed MoonSR.
+<!-- Development branch notes for the unreleased v3 upscaler
+- **[MoonSR v3 (experimental)](documentation/v3.md)** uses a trained filter with shared motion and depth to scale automatically to the fitted display size. Auto uses universal shaders. The optional Vulkan build can run the Catmull-Rom portion on cooperative matrices. Matrix mode measures cost and returns to shaders when needed. See the [engine comparisons](documentation/v3_engine_eval.md), [DLSS study](documentation/v3_dlss.md) and [standalone timings](documentation/v3_standalone.md).
+-->
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `src/core`, `src/gpu`, `src/capture`, `src/present` | Types and logging; Direct3D devices and monitors; capture; output window |
-| `src/upscale`, `src/framegen`, `src/neural` | Scalers and the MoonSR temporal upscaler; frame generation; host side of the neural rendering bridge |
+| `src/upscale`, `src/framegen`, `src/neural` | Scalers and the MoonSR temporal upscaler; frame generation; MoonNR and vendor bridge host |
 | `src/relief` | Smart parallax stage |
 | `src/engine` | Pipeline thread. `engine.h` is the only API the UI uses |
 | `src/app` | User interface |
