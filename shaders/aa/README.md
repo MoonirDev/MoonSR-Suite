@@ -11,7 +11,7 @@ Spatial tier T1 (experimental): a pattern-based morphological filter, written fr
 |---|---|---|
 | `aa_edge_ps.hlsl` | luma edge detection, local-contrast adaptation, thin-stroke and diagonal flags | RGBA8: R vertical edge, G horizontal edge, B thin stroke, A diagonal step |
 | `aa_weights_ps.hlsl` | run-length search along each edge, coverage weight at the two ends; compiled again with `AA_DIRECTIONAL=1` for the 45° corner gate and with `AA_SMAA_AREA=1` for the research L/U/Z area lookup | RGBA8: R north, G south, B west, A east |
-| `aa_temporal_ps.hlsl` | motion-cell reprojection, five-tap cross clamp, centre-mismatch guard, confidence/HUD/scene-cut, thin-stroke five-candidate vector refinement | final temporal image |
+| `aa_temporal_ps.hlsl` | motion-cell reprojection, five-tap cross clamp, centre-mismatch guard, confidence/HUD/scene-cut, local RGB patch matching on thin strokes | final temporal image |
 | `aa_stats_cs.hlsl` | hard-edge density on a 128x128 sample grid | two counters |
 
 `aa_common.hlsli` holds the 96-byte `AaConstants` block (mirrored in `src/aa/aa_pass.cpp`) and the content clamp. The

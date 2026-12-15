@@ -8,9 +8,9 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**New in [v1.4.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.0)** — MoonNR brings built-in
-neural rendering to MoonSR. You can try it without downloading a model. Existing imported models remain
-available under **DLSS 5**.
+**New in [v1.4.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.1)** — Experimental Temporal AA reduces shimmer on moving
+railings and other thin lines. To try it, turn on **Anti-aliasing** and set **Method** to
+**Temporal (experimental)**.
 
 ## Getting started
 
@@ -84,6 +84,14 @@ Each version links to its full GitHub release notes and installer. Dates use UTC
 [1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
 
 ### 1.4 series
+
+#### [v1.4.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.1) — Steadier thin lines in Temporal AA (2026-12-15)
+
+- Temporal AA checks nearby pixels when a thin edge moves differently from the background.
+  If two matches are too close to call, it uses the current frame’s Spatial AA result.
+- In the [moving railing benchmark](documentation/BENCHMARKS.md#temporal-aa-in-v141), mean brightness
+  error fell by one third on a one-pixel post moving two pixels per frame with zero estimated motion.
+  The test detected no trail behind that post.
 
 #### [v1.4.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.0) — MoonNR and faster DLSS 5 processing (2026-12-14)
 

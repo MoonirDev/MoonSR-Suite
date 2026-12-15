@@ -22,6 +22,8 @@ struct AaBenchOptions {
     bool protectText = true;
 };
 
+int RunAaRailing(const moonsr::AdapterInfo& adapter, bool timing);
+
 // Runs the synthetic scenes (hard edges at several angles, thin lines, text/HUD over texture, high-frequency texture,
 // gradient) through the real AaPass on `adapter`, prints the metric table, the self-checks and the GPU timing.
 // Returns 1 if any self-check fails.

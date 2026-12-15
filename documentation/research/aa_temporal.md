@@ -254,13 +254,13 @@ T3a/T3b/T3c and the T3d spatial fallback are experimental. Temporal is not the d
 ## 10. What is implemented now
 
 - `AaMotionInput` in `src/aa/aa_pass.h`, including `frameSize`, `stageScale`, scene-cut stats and `realFrame`.
-- Temporal pass in `shaders/aa/aa_temporal_ps.hlsl`: slice-1 reprojection, five-tap cross clamp, centre-mismatch guard,
-  confidence, residual, HUD mask and GPU scene-cut buffer. The pixel shader binds a linear sampler (history) and a point
-  sampler (one-pixel HUD mask); without the sampler binding, sampling was undefined. T3c adds the thin/low-confidence
-  five-candidate refinement, the five-tap luma match, the large-base-error early out and the `TemporalRefine` debug
-  view.
-- Destination-format history and spatial-result targets in `src/aa/aa_pass.cpp`; history copy, reset on settings,
-  resize, scene cut and missing motion; stats reason and accumulated-frame count.
+- The Temporal pass samples slice 1 and checks confidence, residual, HUD protection and the GPU scene-cut
+  flag. T3c searches up to two pixels from the coarse estimate on thin strokes and colour ridges.
+  It scores five-tap RGB patches and rejects weak or ambiguous matches. The TemporalRefine debug
+  view marks accepted motion corrections in red.
+- The resolve writes display and history together on compatible targets. Other targets use a copy.
+  Changes to settings, size, content bounds, scene cuts and missing motion invalidate history.
+  See the [v1.4.1 comparison](../BENCHMARKS.md#temporal-aa-in-v141).
 - Engine wiring in `src/engine/engine.cpp`: the generator is kept alive as a local motion source when Temporal is
   selected, `MotionField()` is passed only for real frames on the main device with a valid field, and generated
   frames keep history. Cross-GPU and remote-generator cases fall back.

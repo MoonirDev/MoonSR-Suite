@@ -32,6 +32,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -331,10 +332,10 @@ struct Harness {
     uint32_t cellPx = 8;
     uint32_t w = 0, h = 0;
 
-    bool Init(GpuDevice& d, uint32_t W, uint32_t H, const AaSettings& s, std::string& err) {
+    bool Init(GpuDevice& d, uint32_t W, uint32_t H, const AaSettings& s, std::string& err, bool measureGpuTime = true) {
         dev = &d; w = W; h = H;
         std::wstring e;
-        pass = AaPass::Create(d, e);
+        pass = AaPass::Create(d, e, measureGpuTime);
         if (!pass) { err = "AaPass::Create: " + Narrow(e); return false; }
         pass->SetSettings(s);
         D3D11_TEXTURE2D_DESC td{};
@@ -963,13 +964,20 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     railMean /= std::max(1, railFrames);
     railChanged /= std::max(1, railFrames);
 
-    // Prove the T3c path is doing work: the debug view marks pixels where the 3x3 refinement beat the cell vector.
+    // Prove the T3c path is doing work: the debug view marks pixels where local refinement beat the cell vector.
     AaSettings debug = temporal;
     debug.debugView = AaDebugView::TemporalRefine;
     ht.pass->SetSettings(debug);
     Image debugOut;
     for (int k = 0; k < 2; ++k) {
-        ht.Upload(lastRail);
+        // Replay the final moving pair so the +4 field misses the post by one pixel.
+        if (k == 0) {
+            Image previousRail;
+            GenRailingScene(base, 16 + 4 * 5, railX + 3, W, H, previousRail);
+            ht.Upload(previousRail);
+        } else {
+            ht.Upload(lastRail);
+        }
         ht.UploadMask(zeroMask);
         ht.UploadMotion(4, 0, false);
         AaMotionInput m = ht.MotionInput(true, false);
@@ -1037,7 +1045,7 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     }
 
     // Moving-mode timing at the two budget resolutions. The static timing loop elsewhere takes the refinement
-    // early-out; this loop runs the actual railing and zoom fields so the 3x3 search is exercised where it matters.
+    // early-out; this loop runs the actual railing and zoom fields so the local search is exercised where it matters.
     auto measureMoving = [&](uint32_t MW, uint32_t MH, bool railing, const AaSettings& settings, double& outMs) {
         Harness mh;
         if (!mh.Init(dev, MW, MH, settings, err)) {
@@ -1176,7 +1184,560 @@ int RunTemporalChecks(const AaBenchOptions& o, GpuDevice& dev, std::string& err)
     return failures;
 }
 
+int RunRailingCheck(GpuDevice& dev, bool timing) {
+    constexpr uint32_t W = 640, H = 360;
+    constexpr int kRailX = W / 2, kNominal = 194, kFlicker = 8, kFrames = 16;
+    printf("\nTemporal T3c unmasked 1-px railing (640x360, Balanced, strength 0.70):\n");
+    AaSettings temporal;
+    temporal.mode = AaMode::Temporal;
+    AaSettings spatial = temporal;
+    spatial.mode = AaMode::Spatial;
+    Harness ht, hs;
+    std::string err;
+    if (!ht.Init(dev, W, H, temporal, err, timing) || !hs.Init(dev, W, H, spatial, err, timing)) {
+        printf("error: railing harness: %s\n", err.c_str());
+        return 1;
+    }
+    AaMotionInput motion = ht.MotionInput(true, false);
+    motion.staticMask = nullptr;
+    motion.stats = nullptr;
+
+    Image background, cur, spatialOut;
+    GenPanBase(W, H, background);
+    struct PostDirection {
+        int slope = 0;
+        int period = 1;
+        bool transposed = false;
+        int advance = 1;
+    };
+    auto postAcross = [](int centre, int along, PostDirection dir) {
+        const int extent = dir.transposed ? W : H;
+        return centre + dir.slope * (((along - extent / 8) * dir.advance) / dir.period -
+                                     ((3 * extent / 8) * dir.advance) / dir.period);
+    };
+    using PostColor = std::array<uint8_t, 3>; // BGRA image channel order, without alpha.
+    struct PostPalette {
+        PostColor nominal, flicker;
+        const Image* base = nullptr;
+    };
+    const PostPalette grey{{kNominal, kNominal, kNominal}, {kFlicker, kFlicker, kFlicker}};
+    const PostPalette redFlicker{{64, 154, 224}, {0, 0, kFlicker}};
+    Image greyBase;
+    greyBase.Alloc(W, H);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) SetPx(greyBase, static_cast<int>(x), static_cast<int>(y), 128, 128, 128);
+    const PostPalette colourRidge{{36, 124, 171}, {0, 0, kFlicker}, &greyBase};
+    auto grayPost = [](uint8_t luma) -> PostColor { return {luma, luma, luma}; };
+    auto drawPost = [&](Image& frame, int centre, const PostColor& color, PostDirection dir, int alongOffset = 0) {
+        const int extent = dir.transposed ? W : H;
+        for (int along = extent / 8; along < 7 * extent / 8; ++along) {
+            const int across = postAcross(centre, along - alongOffset, dir);
+            SetPx(frame, dir.transposed ? along : across, dir.transposed ? across : along, color[0], color[1], color[2]);
+        }
+    };
+    auto postSample = [](const Image& frame, int along, int across, PostDirection dir) {
+        return dir.transposed ? frame.Row(across) + along * 4 : frame.Row(along) + across * 4;
+    };
+    auto rgbDifference = [](const uint8_t* a, const uint8_t* b) {
+        return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])});
+    };
+    auto render = [&](const Image& frame) {
+        ht.Upload(frame);
+        hs.Upload(frame);
+        return ht.Apply(&motion) && ht.Read(cur) && hs.Apply() && hs.Read(spatialOut);
+    };
+    auto printTiming = [&](const AaStats& temporalStats) {
+        if (!timing) return;
+        const auto spatialStats = hs.pass->Stats();
+        if (temporalStats.gpuMs > 0.0 && spatialStats.gpuMs > 0.0)
+            printf("  GPU cost                %.3f ms Temporal, %.3f ms Spatial (whole AA, timestamp median)\n",
+                   temporalStats.gpuMs, spatialStats.gpuMs);
+        else
+            printf("  GPU cost                timestamp unavailable\n");
+    };
+
+    // Modulate the moving post around a known luma so pure Spatial fallback cannot pass the stabilization gate.
+    // Measure the old post and nearby background separately from the live post to avoid diluting a trail.
+    const std::array<int, kFrames> reversalOffsets{0, 1, 2, 3, 4, 4, 4, 4, 3, 2, 1, 0, 0, 0, 0, 1};
+    const auto [pathStart, pathEnd] = std::minmax_element(reversalOffsets.begin(), reversalOffsets.end());
+    auto runMovingPost = [&](const char* label, int step, float coarseStep, PostDirection dir = {},
+                             float coarseAlong = 0.0f, const PostPalette* palette = nullptr,
+                             bool splitMotion = false, bool stopAndReverse = false) {
+        const auto& [nominal, flicker, base] = palette ? *palette : grey;
+        const int extent = dir.transposed ? W : H;
+        const int centre = dir.transposed ? H / 2 : kRailX;
+        const float flowX = dir.transposed ? coarseAlong : coarseStep;
+        const float flowY = dir.transposed ? coarseStep : coarseAlong;
+        ht.pass->Reset();
+        double railError = 0.0, spatialError = 0.0;
+        std::array<double, 2> seamError{}, seamSpatialError{};
+        std::array<int, 2> seamSamples{};
+        std::array<double, 2> phaseError{}, phaseSpatialError{};
+        std::array<int, 2> phaseSamples{};
+        int samples = 0;
+        const float nominalLuma = Lum8(nominal[0], nominal[1], nominal[2]);
+        int trailError = 0, trailMax = 0, trailSamples = 0;
+        int trailMaxFrame = 0, trailMaxOffset = 0;
+        int trailMaxAlong = 0;
+        int previousOffset = step;
+        for (int f = 0; f < kFrames; ++f) {
+            Image frame = base ? *base : background;
+            const bool right = f % 2 != 0;
+            const int offset = stopAndReverse ? reversalOffsets[f] : (right ? step : 0);
+            const int delta = offset - previousOffset;
+            previousOffset = offset;
+            const int post = centre + offset;
+            const float sign = delta < 0 ? 1.0f : delta > 0 ? -1.0f : 0.0f;
+            if (splitMotion) {
+                std::vector<float> cells(static_cast<size_t>(ht.motionCells.width) * ht.motionCells.height * 4);
+                for (uint32_t y = 0; y < ht.motionCells.height; ++y) {
+                    for (uint32_t x = 0; x < ht.motionCells.width; ++x) {
+                        const bool odd = (dir.transposed ? x : y) % 2 != 0;
+                        const float across = odd ? 1.75f : 0.0f;
+                        const float along = odd ? -0.5f : 0.5f;
+                        float* v = cells.data() + (static_cast<size_t>(y) * ht.motionCells.width + x) * 4;
+                        v[0] = sign * (dir.transposed ? along : across);
+                        v[1] = sign * (dir.transposed ? across : along);
+                        v[2] = 1.0f;
+                    }
+                }
+                ht.UploadMotionCells(std::move(cells));
+            } else {
+                ht.UploadMotion(sign * flowX, sign * flowY);
+            }
+            PostColor color{};
+            for (size_t c = 0; c < color.size(); ++c)
+                color[c] = static_cast<uint8_t>(nominal[c] + (right ? flicker[c] : -flicker[c]));
+            drawPost(frame, post, color, dir);
+            if (!render(frame)) { printf("error: railing Apply/read failed\n"); return false; }
+            if (f == 0) continue;
+            for (int along = extent / 4; along < 3 * extent / 4; ++along) {
+                const int ridge = postAcross(post, along, dir);
+                const int x = dir.transposed ? along : ridge;
+                const int y = dir.transposed ? ridge : along;
+                const double error = base ? rgbDifference(cur.Row(y) + x * 4, nominal.data())
+                                          : std::abs(LumaAt(cur, x, y) - nominalLuma);
+                const double spatial = base ? rgbDifference(spatialOut.Row(y) + x * 4, nominal.data())
+                                            : std::abs(LumaAt(spatialOut, x, y) - nominalLuma);
+                railError += error;
+                spatialError += spatial;
+                if (stopAndReverse) {
+                    const size_t phase = delta == 0 ? 0 : 1;
+                    phaseError[phase] += error;
+                    phaseSpatialError[phase] += spatial;
+                    ++phaseSamples[phase];
+                }
+                const uint32_t cellOffset = along % ht.cellPx;
+                if (splitMotion && (cellOffset == 0 || cellOffset + 1 == ht.cellPx)) {
+                    const size_t band = (along / ht.cellPx) % 2;
+                    seamError[band] += error;
+                    seamSpatialError[band] += spatial;
+                    ++seamSamples[band];
+                }
+                ++samples;
+                const int trailFirst = stopAndReverse ? ridge - offset + *pathStart - 2 : ridge - std::max(delta, 0) - 2;
+                const int trailLast = stopAndReverse ? ridge - offset + *pathEnd + 2 : ridge - std::min(delta, 0) + 2;
+                for (int across = trailFirst; across <= trailLast; ++across) {
+                    if (across == ridge) continue;
+                    const int d = rgbDifference(postSample(cur, along, across, dir),
+                                                postSample(spatialOut, along, across, dir));
+                    trailError += d;
+                    if (d > trailMax) {
+                        trailMax = d;
+                        trailMaxFrame = f;
+                        trailMaxAlong = along;
+                        trailMaxOffset = across - ridge;
+                    }
+                    ++trailSamples;
+                }
+            }
+        }
+        const AaStats temporalStats = ht.pass->Stats();
+        const double railMean = railError / samples;
+        const double spatialMean = spatialError / samples;
+        const double trailMean = static_cast<double>(trailError) / trailSamples;
+        const bool stabilizesSeams = !splitMotion || (seamSamples[0] > 0 && seamSamples[1] > 0 &&
+                                    seamError[0] <= 0.85 * seamSpatialError[0] && seamError[1] <= 0.85 * seamSpatialError[1]);
+        const double holdLimit = dir.slope == 0 ? 0.85 : 1.0;
+        const bool phaseOk = !stopAndReverse || (phaseSamples[0] > 0 && phaseSamples[1] > 0 &&
+                             phaseError[0] <= holdLimit * phaseSpatialError[0] && phaseError[1] <= 0.85 * phaseSpatialError[1]);
+        const double trailLimit = stopAndReverse ? 0.1 : 0.5;
+        const bool ok = spatialMean > 0.0 && railMean <= 0.85 * spatialMean && stabilizesSeams && phaseOk &&
+                        trailMean <= trailLimit && trailMax <= 3 && temporalStats.historyFrames == kFrames &&
+                        temporalStats.modeInEffect == AaMode::Temporal;
+        printf("  %-23s %s error %.3f/255 (Spatial %.3f)  RGB trail mean %.3f, max %d/255  %s\n",
+               label, base ? "RGB" : "luma", railMean, spatialMean, trailMean, trailMax, ok ? "pass" : "FAIL");
+        if (splitMotion && seamSamples[0] > 0 && seamSamples[1] > 0)
+            printf("  At cell seams           %.3f/255 vs %.3f Spatial, %.3f/255 vs %.3f Spatial\n",
+                   seamError[0] / seamSamples[0], seamSpatialError[0] / seamSamples[0],
+                   seamError[1] / seamSamples[1], seamSpatialError[1] / seamSamples[1]);
+        if (stopAndReverse && phaseSamples[0] > 0 && phaseSamples[1] > 0)
+            printf("  Hold and motion          %.3f/255 vs %.3f Spatial, %.3f/255 vs %.3f Spatial\n",
+                   phaseError[0] / phaseSamples[0], phaseSpatialError[0] / phaseSamples[0],
+                   phaseError[1] / phaseSamples[1], phaseSpatialError[1] / phaseSamples[1]);
+        if (trailMax > 3)
+            printf("  Trail maximum at frame %d, %s %d, offset %+d from the current post\n",
+                   trailMaxFrame, dir.transposed ? "column" : "row", trailMaxAlong, trailMaxOffset);
+        printTiming(temporalStats);
+        return ok;
+    };
+    int failures = 0;
+    failures += !runMovingPost("2 px, zero cell flow", 2, 0.0f);
+    failures += !runMovingPost("1 px, exact cell flow", 1, 1.0f);
+    failures += !runMovingPost("1 px, exact flow, row", 1, 1.0f, {0, 1, true});
+    failures += !runMovingPost("1 px, half-px cell flow", 1, 0.5f);
+    failures += !runMovingPost("+45 deg, zero cell flow", 2, 0.0f, {1});
+    failures += !runMovingPost("-45 deg, zero cell flow", 2, 0.0f, {-1});
+    failures += !runMovingPost("+45 deg, half-px X flow", 1, 0.5f, {1});
+    // The cell has the correct motion across the ridge, but a fractional offset along it blurs the history sample.
+    failures += !runMovingPost("-45 deg, half-px XY flow", 1, 0.5f, {-1}, 0.5f);
+    failures += !runMovingPost("+26.6 deg, zero flow", 2, 0.0f, {1, 2});
+    failures += !runMovingPost("-26.6 deg, half-px X", 1, 0.5f, {-1, 2});
+    failures += !runMovingPost("+26.6 deg, half-px X", 1, 0.5f, {1, 2});
+    failures += !runMovingPost("2:1 steps, half-px Y", 1, 0.5f, {-1, 2, true});
+    failures += !runMovingPost("+26.6 deg, half-px XY", 1, 0.5f, {1, 2}, 0.5f);
+    failures += !runMovingPost("-26.6 deg, half-px XY", 1, 0.5f, {-1, 2}, 0.5f);
+    failures += !runMovingPost("2:1 steps, half-px XY", 1, 0.5f, {-1, 2, true}, 0.5f);
+    failures += !runMovingPost("2:1 steps, half-px along", 1, 1.0f, {1, 2}, 0.5f);
+    failures += !runMovingPost("3:1 steps, half-px XY", 1, 0.5f, {1, 3}, 0.5f);
+    failures += !runMovingPost("3:1 steps, half-px along", 1, 1.0f, {-1, 3}, 0.5f);
+    failures += !runMovingPost("3:1 steps, transposed", 1, 0.5f, {-1, 3, true}, 0.5f);
+    failures += !runMovingPost("5:2 steps, half-px XY", 1, 0.5f, {1, 5, false, 2}, 0.5f);
+    failures += !runMovingPost("5:2 steps, half-px along", 1, 1.0f, {-1, 5, false, 2}, 0.5f);
+    failures += !runMovingPost("5:2 steps, transposed", 1, 0.5f, {-1, 5, true, 2}, 0.5f);
+    failures += !runMovingPost("4:1 steps, half-px XY", 1, 0.5f, {1, 4}, 0.5f);
+    failures += !runMovingPost("4:1 steps, half-px along", 1, 1.0f, {-1, 4}, 0.5f);
+    failures += !runMovingPost("4:1 steps, transposed", 1, 0.5f, {-1, 4, true}, 0.5f);
+    failures += !runMovingPost("2:1 steps, quarter XY", 1, 0.25f, {1, 2}, 0.25f);
+    failures += !runMovingPost("4:1 steps, 3/4-px XY", 1, 0.75f, {-1, 4}, 0.75f);
+    failures += !runMovingPost("5:2 steps, quarter along", 1, 1.0f, {1, 5, false, 2}, 0.25f);
+    failures += !runMovingPost("3:1 steps, quarter XY T", 1, 0.25f, {-1, 3, true}, 0.25f);
+    failures += !runMovingPost("2:1 steps, 1/16-px XY", 1, 0.0625f, {1, 2}, 0.0625f);
+    failures += !runMovingPost("4:1 steps, 15/16-px XY", 1, 0.9375f, {-1, 4}, 0.9375f);
+    failures += !runMovingPost("Motion rows, 5:2 steps", 1, 0.0f, {1, 5, false, 2}, 0.0f, nullptr, true);
+    failures += !runMovingPost("Motion columns, 4:1", 1, 0.0f, {-1, 4, true}, 0.0f, nullptr, true);
+    failures += !runMovingPost("Stop/reverse, 5:2 steps", 1, 0.5f, {1, 5, false, 2}, 0.5f, nullptr, false, true);
+    failures += !runMovingPost("Stop/reverse, vertical", 1, 0.5f, {}, 0.0f, nullptr, false, true);
+    failures += !runMovingPost("Red-only flicker", 2, 0.0f, {}, 0.0f, &redFlicker);
+    failures += !runMovingPost("Red-only steps, XY", 1, 0.5f, {1, 2}, 0.5f, &redFlicker);
+    failures += !runMovingPost("Colour ridge, vertical", 1, 0.5f, {}, 0.0f, &colourRidge);
+    failures += !runMovingPost("Colour ridge, 2:1 steps", 1, 0.5f, {1, 2}, 0.5f, &colourRidge);
+
+    // Seed once, then vary confidence and residual on the same geometry and reprojection.
+    const auto checkMotionWeights = [&]() {
+        struct MotionWeight { float confidence, residual; };
+        constexpr std::array<MotionWeight, 5> weights{{{1.0f, 0.0f}, {0.5f, 0.0f}, {1.0f, 0.5f},
+                                                       {0.0f, 0.0f}, {1.0f, 1.0f}}};
+        ht.pass->Reset();
+        hs.pass->Reset();
+        Image frame = greyBase;
+        drawPost(frame, kRailX, grayPost(kNominal - kFlicker), {});
+        ht.UploadMotion(0.0f, 0.0f);
+        if (!render(frame)) return false;
+        std::vector<float> field(static_cast<size_t>(ht.motionCells.width) * ht.motionCells.height * 4);
+        for (uint32_t row = 0; row < ht.motionCells.height; ++row) {
+            const auto [confidence, residual] = weights[row % weights.size()];
+            for (uint32_t column = 0; column < ht.motionCells.width; ++column) {
+                float* cell = field.data() + (static_cast<size_t>(row) * ht.motionCells.width + column) * 4;
+                cell[0] = -0.5f;
+                cell[2] = confidence;
+                cell[3] = residual;
+            }
+        }
+        ht.UploadMotionCells(std::move(field));
+        frame = greyBase;
+        drawPost(frame, kRailX + 1, grayPost(kNominal + kFlicker), {});
+        if (!render(frame)) return false;
+        std::array<int, weights.size()> leastBlend, mostBlend{};
+        leastBlend.fill(255);
+        int trailMax = 0;
+        for (uint32_t y = H / 4; y < 3 * H / 4; ++y) {
+            const size_t band = (y / ht.cellPx) % weights.size();
+            const auto* live = cur.Row(y) + (kRailX + 1) * 4;
+            const auto* spatial = spatialOut.Row(y) + (kRailX + 1) * 4;
+            for (int channel = 0; channel < 3; ++channel) {
+                const int blend = spatial[channel] - live[channel];
+                leastBlend[band] = std::min(leastBlend[band], blend);
+                mostBlend[band] = std::max(mostBlend[band], blend);
+            }
+            trailMax = std::max(trailMax, rgbDifference(cur.Row(y) + kRailX * 4, spatialOut.Row(y) + kRailX * 4));
+        }
+        const auto stats = ht.pass->Stats();
+        const bool ok = trailMax <= 3 && leastBlend[1] > 0 && leastBlend[1] == mostBlend[1] &&
+                        leastBlend[2] == leastBlend[1] && mostBlend[2] == mostBlend[1] &&
+                        leastBlend[0] > mostBlend[1] && leastBlend[0] == mostBlend[0] &&
+                        leastBlend[3] == 0 && mostBlend[3] == 0 && leastBlend[4] == 0 && mostBlend[4] == 0 &&
+                        stats.historyFrames == 2 && stats.modeInEffect == AaMode::Temporal;
+        printf("  %-23s full %d, half-confidence %d, half-residual %d, zero-confidence %d, full-residual %d/255, "
+               "trail max %d/255  %s\n", "Motion confidence", mostBlend[0], mostBlend[1], mostBlend[2], mostBlend[3],
+               mostBlend[4], trailMax, ok ? "pass" : "FAIL");
+        return ok;
+    };
+    failures += !checkMotionWeights();
+
+    // A low-contrast ramp can contain some of the old post's colour in its neighbourhood.
+    // Compare the covered band with a replay whose post stays covered under the same motion.
+    Harness controlHarness;
+    if (!controlHarness.Init(dev, W, H, temporal, err, false)) {
+        printf("error: railing control: %s\n", err.c_str());
+        return 1;
+    }
+    auto runOccludedPost = [&](const char* label, float coarseStep, int postContrast, double maxCoveredMean = 0.25) {
+        const bool dark = postContrast < 0;
+        const auto postLuma = static_cast<uint8_t>(100 + postContrast);
+        Image ramp;
+        ramp.Alloc(W, H);
+        for (int y = 0; y < static_cast<int>(H); ++y) {
+            for (int x = 0; x < static_cast<int>(W); ++x) {
+                const auto luma = static_cast<uint8_t>(100 + (dark ? -5 : 5) * std::clamp(x - kRailX, -8, 8));
+                SetPx(ramp, x, y, luma, luma, luma);
+            }
+        }
+        ht.pass->Reset();
+        controlHarness.pass->Reset();
+        int maxTrail = 0, totalTrail = 0, maxFromSpatial = 0, samples = 0;
+        int maxReveal = 0, totalReveal = 0, revealSamples = 0;
+        Image controlOut;
+        for (int f = 0; f < kFrames; ++f) {
+            const bool right = (f % 2) != 0;
+            const bool covered = f % 4 >= 2;
+            const int post = kRailX + (right ? 1 : 0);
+            Image frame = ramp;
+            drawPost(frame, post, grayPost(postLuma), {});
+            Image control = frame;
+            for (uint32_t y = H / 4; y < 3 * H / 4; ++y)
+                std::memcpy(control.Row(y) + post * 4, ramp.Row(y) + post * 4, 4);
+            ht.UploadMotion(right ? -coarseStep : coarseStep, 0.0f);
+            controlHarness.Upload(control);
+            if (!render(covered ? control : frame) || !controlHarness.Apply(&motion) ||
+                !controlHarness.Read(controlOut)) {
+                printf("error: occluded railing Apply/read failed\n");
+                return false;
+            }
+            if (f > 0 && f % 4 == 0) {
+                for (uint32_t y = H / 4 + 2; y < 3 * H / 4 - 2; ++y) {
+                    const int d = rgbDifference(cur.Row(y) + post * 4, spatialOut.Row(y) + post * 4);
+                    maxReveal = std::max(maxReveal, d);
+                    totalReveal += d;
+                    ++revealSamples;
+                }
+            }
+            if (!covered) continue;
+            for (uint32_t y = H / 4 + 2; y < 3 * H / 4 - 2; ++y) {
+                for (int x = kRailX - 2; x <= kRailX + 3; ++x) {
+                    const auto* pixel = cur.Row(y) + x * 4;
+                    const int d = rgbDifference(pixel, controlOut.Row(y) + x * 4);
+                    maxTrail = std::max(maxTrail, d);
+                    maxFromSpatial = std::max(maxFromSpatial, rgbDifference(pixel, spatialOut.Row(y) + x * 4));
+                    totalTrail += d;
+                    ++samples;
+                }
+            }
+        }
+        const auto stats = ht.pass->Stats();
+        const auto controlStats = controlHarness.pass->Stats();
+        const double mean = static_cast<double>(totalTrail) / samples;
+        const bool ok = mean <= maxCoveredMean && maxTrail <= 1 && maxReveal <= 1 && stats.historyFrames == kFrames &&
+                        stats.modeInEffect == AaMode::Temporal && controlStats.historyFrames == kFrames &&
+                        controlStats.modeInEffect == AaMode::Temporal;
+        printf("  %-23s covered RGB trail mean %.3f, max %d/255 (Spatial max %d/255)  %s\n",
+               label, mean, maxTrail, maxFromSpatial, ok ? "pass" : "FAIL");
+        printf("  %-23s revealed post RGB error mean %.3f, max %d/255\n", "",
+               static_cast<double>(totalReveal) / revealSamples, maxReveal);
+        printTiming(stats);
+        return ok;
+    };
+    failures += !runOccludedPost("Covered, zero flow", 0.0f, 16);
+    failures += !runOccludedPost("Covered, half-px flow", 0.5f, 16);
+    failures += !runOccludedPost("Revealed, bright post", 0.5f, 11);
+    failures += !runOccludedPost("Revealed, dark post", 0.5f, -11, 0.5);
+
+    const RectI letterbox{7, 9, static_cast<int32_t>(W) - 6, static_cast<int32_t>(H) - 8};
+    const Size frameSize{W, H};
+    AaMotionInput boxedMotion = motion;
+    boxedMotion.frameSize = {static_cast<uint32_t>(letterbox.Width()), static_cast<uint32_t>(letterbox.Height())};
+    boxedMotion.cells = {(boxedMotion.frameSize.width + ht.cellPx - 1) / ht.cellPx,
+                         (boxedMotion.frameSize.height + ht.cellPx - 1) / ht.cellPx};
+    const auto applyBoxed = [&](Harness& harness, const Image& input, const AaMotionInput* field, Image& out) {
+        harness.Upload(input);
+        return harness.pass->Apply(harness.inSrv.Get(), frameSize, harness.outRtv.Get(), frameSize, letterbox, 1.0f, field) &&
+               harness.Read(out);
+    };
+    auto runBoxedPosts = [&](const char* label, bool transposed) {
+        ht.pass->Reset();
+        hs.pass->Reset();
+        controlHarness.pass->Reset();
+        const int left = transposed ? letterbox.top : letterbox.left;
+        const int right = transposed ? letterbox.bottom : letterbox.right;
+        const int extent = transposed ? W : H;
+        const PostDirection direction{0, 1, transposed};
+        std::array<int, 2> liveError{}, spatialError{};
+        int trail = 0, maxLeak = 0, maxBarChange = 0;
+        Image fromBars;
+        for (int f = 0; f < kFrames; ++f) {
+            const bool advancing = f % 2 != 0;
+            const int posts[] = {left + 1 + advancing, right - 3 + advancing};
+            const float coarse = advancing ? -0.5f : 0.5f;
+            ht.UploadMotion(transposed ? 0.0f : coarse, transposed ? coarse : 0.0f);
+            Image frame = greyBase;
+            for (int post : posts)
+                drawPost(frame, post, grayPost(static_cast<uint8_t>(kNominal + (advancing ? kFlicker : -kFlicker))), direction);
+            Image bars = frame;
+            for (int y = 0; y < static_cast<int>(H); ++y)
+                for (int x = 0; x < static_cast<int>(W); ++x) {
+                    if (x >= letterbox.left && x < letterbox.right && y >= letterbox.top && y < letterbox.bottom) continue;
+                    const auto level = static_cast<uint8_t>((x + y + f) % 2 != 0 ? 255 : 0);
+                    SetPx(bars, x, y, level, 0, static_cast<uint8_t>(255 - level));
+                    bars.Row(y)[4 * x + 3] = level;
+                }
+            if (!applyBoxed(ht, bars, &boxedMotion, cur) || !applyBoxed(controlHarness, frame, &boxedMotion, fromBars) ||
+                !applyBoxed(hs, bars, nullptr, spatialOut)) {
+                printf("error: letterbox railing Apply/read failed\n");
+                return false;
+            }
+            for (int y = 0; y < static_cast<int>(H); ++y)
+                for (int x = 0; x < static_cast<int>(W); ++x) {
+                    const auto* pixel = cur.Row(y) + x * 4;
+                    const bool inside = x >= letterbox.left && x < letterbox.right &&
+                                        y >= letterbox.top && y < letterbox.bottom;
+                    const auto* reference = (inside ? fromBars : bars).Row(y) + x * 4;
+                    const int difference = std::max(rgbDifference(pixel, reference), std::abs(pixel[3] - reference[3]));
+                    int& worst = inside ? maxLeak : maxBarChange;
+                    worst = std::max(worst, difference);
+                }
+            if (f == 0) continue;
+            for (size_t side = 0; side < std::size(posts); ++side)
+                for (int along = extent / 4; along < 3 * extent / 4; ++along) {
+                    const int post = posts[side];
+                    liveError[side] += std::abs(postSample(cur, along, post, direction)[0] - kNominal);
+                    spatialError[side] += std::abs(postSample(spatialOut, along, post, direction)[0] - kNominal);
+                    const int vacated = post + (advancing ? -1 : 1);
+                    trail = std::max(trail, rgbDifference(postSample(cur, along, vacated, direction),
+                                                           postSample(spatialOut, along, vacated, direction)));
+                }
+        }
+        const auto stats = ht.pass->Stats();
+        const auto controlStats = controlHarness.pass->Stats();
+        const bool ok = stats.modeInEffect == AaMode::Temporal && stats.historyFrames == kFrames &&
+                        controlStats.modeInEffect == AaMode::Temporal && controlStats.historyFrames == kFrames &&
+                        maxLeak == 0 && maxBarChange == 0 && trail <= 3 &&
+                        liveError[0] <= 0.85 * spatialError[0] && liveError[1] <= 0.85 * spatialError[1];
+        const int samples = (kFrames - 1) * (extent / 2);
+        printf("  %-23s live error %.3f, %.3f/255 (Spatial %.3f, %.3f), RGB trail max %d/255  %s\n",
+               label, static_cast<double>(liveError[0]) / samples, static_cast<double>(liveError[1]) / samples,
+               static_cast<double>(spatialError[0]) / samples, static_cast<double>(spatialError[1]) / samples,
+               trail, ok ? "pass" : "FAIL");
+        printf("  Letterbox isolation     max RGBA content difference %d/255, max bar change %d/255\n", maxLeak, maxBarChange);
+        printTiming(stats);
+        return ok;
+    };
+    failures += !runBoxedPosts("Letterbox side posts", false);
+    failures += !runBoxedPosts("Letterbox top/bottom", true);
+
+    // Leave history active while two previous posts compete to explain the current one.
+    Image flatBackground;
+    flatBackground.Alloc(W, H);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) SetPx(flatBackground, static_cast<int>(x), static_cast<int>(y), 50, 50, 50);
+    enum class PostLayout { Aligned, Staggered };
+    auto runCompetingPosts = [&](const char* label, int step, float coarseStep, PostDirection dir = {}, float coarseAlong = 0.0f,
+                                 int secondPostLumaDelta = 0, int expectedDecrease = 0,
+                                 PostLayout layout = PostLayout::Aligned, const PostPalette* palette = nullptr) {
+        const int extent = dir.transposed ? W : H;
+        const int centre = dir.transposed ? H / 2 : kRailX;
+        ht.pass->Reset();
+        ht.UploadMotion(dir.transposed ? coarseAlong : coarseStep, dir.transposed ? coarseStep : coarseAlong);
+        const auto& [nominal, flicker, base] = palette ? *palette : grey;
+        const Image& back = base ? *base : flatBackground;
+        PostColor first{}, second{}, current{};
+        for (size_t c = 0; c < nominal.size(); ++c) {
+            first[c] = static_cast<uint8_t>(nominal[c] - flicker[c]);
+            second[c] = static_cast<uint8_t>(first[c] + secondPostLumaDelta);
+            current[c] = static_cast<uint8_t>(nominal[c] + flicker[c]);
+        }
+        Image frame = back;
+        drawPost(frame, centre - step, first, dir);
+        // Staggered posts put the second matching patch on the adjacent row. Leave a wider gap
+        // between the posts so their cross-patch neighbours do not overlap.
+        const bool staggered = layout == PostLayout::Staggered;
+        drawPost(frame, centre + step + (staggered ? 1 : 0), second, dir, staggered ? -1 : 0);
+        if (!render(frame)) { printf("error: competing railing seed failed\n"); return false; }
+        frame = back;
+        drawPost(frame, centre, current, dir);
+        if (!render(frame)) { printf("error: competing railing Apply/read failed\n"); return false; }
+        int maxDiff = 0;
+        int minDecrease = 255;
+        int maxDiffAlong = 0;
+        for (int along = extent / 4; along < 3 * extent / 4; ++along) {
+            const int across = postAcross(centre, along, dir);
+            const auto* resolved = postSample(cur, along, across, dir);
+            const auto* spatialPixel = postSample(spatialOut, along, across, dir);
+            const int diff = rgbDifference(resolved, spatialPixel);
+            if (diff > maxDiff) {
+                maxDiff = diff;
+                maxDiffAlong = along;
+            }
+            minDecrease = std::min({minDecrease, spatialPixel[0] - resolved[0],
+                                    spatialPixel[1] - resolved[1], spatialPixel[2] - resolved[2]});
+        }
+        const AaStats stats = ht.pass->Stats();
+        const bool matched = expectedDecrease == 0 ? maxDiff == 0
+                                                   : minDecrease == expectedDecrease && maxDiff == expectedDecrease;
+        const bool ok = matched && stats.historyFrames == 2 && stats.modeInEffect == AaMode::Temporal;
+        if (expectedDecrease == 0) printf("  %-23s fallback max %d/255  %s\n", label, maxDiff, ok ? "pass" : "FAIL");
+        else printf("  %-23s post decrease %d..%d/255  %s\n", label, minDecrease, maxDiff, ok ? "pass" : "FAIL");
+        if (!matched && maxDiff > 0)
+            printf("  Match difference peaks at %s %d\n", dir.transposed ? "column" : "row", maxDiffAlong);
+        return ok;
+    };
+    failures += !runCompetingPosts("Ambiguous, zero flow", 2, 0.0f);
+    // The cell lands on one previous post, but the other is equally good two pixels away.
+    failures += !runCompetingPosts("Ambiguous, aligned cell", 1, 1.0f);
+    failures += !runCompetingPosts("Ambiguous, half-px flow", 1, 0.5f);
+    failures += !runCompetingPosts("Ambiguous +45 deg", 2, 0.0f, {1});
+    failures += !runCompetingPosts("Ambiguous +45 deg, XY", 1, 0.5f, {1}, 0.5f);
+    failures += !runCompetingPosts("Ambiguous 2:1 steps", 1, 0.5f, {1, 2});
+    failures += !runCompetingPosts("Ambiguous transposed", 1, 0.5f, {-1, 2, true});
+    failures += !runCompetingPosts("Ambiguous steps, XY", 1, 0.5f, {1, 2}, 0.5f);
+    failures += !runCompetingPosts("Ambiguous transpose XY", 1, 0.5f, {-1, 2, true}, 0.5f);
+    failures += !runCompetingPosts("Ambiguous across rows", 1, 0.5f, {1, 2}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous across columns", 1, 0.5f, {1, 2, true}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Near tie across rows", 1, 0.5f, {1, 2}, -0.5f, 3, 0, PostLayout::Staggered);
+    // On a staircase, three of the six patch weights lie on the post, so eight levels give a clear four-level lead.
+    failures += !runCompetingPosts("Clear adjacent-row match", 1, 0.5f, {1, 2}, -0.5f, 8, 4, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous 3:1 rows", 1, 0.5f, {1, 3}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous 3:1 columns", 1, 0.5f, {1, 3, true}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous 5:2 rows", 1, 0.5f, {1, 5, false, 2}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous 5:2 columns", 1, 0.5f, {1, 5, true, 2}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous 4:1 rows", 1, 0.5f, {1, 4}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Ambiguous 4:1 columns", 1, 0.5f, {1, 4, true}, -0.5f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("Quarter-pixel tie, rows", 1, 0.25f, {1, 4}, -0.25f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("3/4-pixel tie, columns", 1, 0.75f, {1, 4, true}, -0.75f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("1/16-pixel tie, rows", 1, 0.0625f, {1, 2}, -0.0625f, 0, 0, PostLayout::Staggered);
+    failures += !runCompetingPosts("15/16-pixel tie, columns", 1, 0.9375f, {1, 4, true}, -0.9375f, 0, 0,
+                                   PostLayout::Staggered);
+    failures += !runCompetingPosts("Colour ridge tie", 1, 0.5f, {}, 0.0f, 0, 0, PostLayout::Aligned, &colourRidge);
+    // Four of the six patch-cost weights lie on a vertical post. These luma differences put
+    // the two pairs on opposite sides of the 3/255 match margin.
+    failures += !runCompetingPosts("Near tie, zero flow", 2, 0.0f, {}, 0.0f, 3);
+    failures += !runCompetingPosts("Clear match, zero flow", 2, 0.0f, {}, 0.0f, 6, 4);
+    return failures;
+}
+
 } // namespace
+
+int RunAaRailing(const AdapterInfo& adapter, bool timing) {
+    std::wstring deviceError;
+    auto dev = GpuDevice::Create(&adapter.luid, deviceError);
+    if (!dev) {
+        printf("error: adapter '%s': %s\n", Narrow(adapter.name).c_str(), Narrow(deviceError).c_str());
+        return 1;
+    }
+    printf("\n-- Adapter: %s\n", Narrow(adapter.name).c_str());
+    const int failures = RunRailingCheck(*dev, timing);
+    printf("\n%s (%d failing check%s)\n", failures ? "FAILED" : "all checks passed", failures, failures == 1 ? "" : "s");
+    return failures ? 1 : 0;
+}
 
 int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
     std::string err;
@@ -1326,6 +1887,7 @@ int RunAaBench(const AaBenchOptions& o, const AdapterInfo& adapter) {
     if (o.mode == 3) {
         printf("\nTemporal T3a checks (640x360, synthetic cell field, ghosting/flicker gates):\n");
         failures += RunTemporalChecks(o, *dev, err);
+        failures += RunRailingCheck(*dev, o.timing);
     }
 
     // GPU time on a busy, texture-like picture at the two target resolutions (median of the pass's own timestamps).

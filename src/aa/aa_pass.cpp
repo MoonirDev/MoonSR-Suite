@@ -1,9 +1,9 @@
-// Anti-aliasing: spatial tier (T1) and the Temporal T3a resolve.
+// Anti-aliasing: spatial tier (T1) and the experimental Temporal resolve.
 //
 // An edge mask detects luminance steps. The spatial resolve walks the edge runs and blends each end pixel
 // towards the neighbour across the strongest edge.
 // Temporal adds a resolve (aa_temporal_ps.hlsl) that reprojects the previous resolved frame with a cell motion field,
-// clamps it to the current 3x3 result and blends. It runs only on real frames with a local field; otherwise the pass
+// clamps it to the current five-tap cross and blends. It runs only on real frames with a local field; otherwise the pass
 // writes the spatial result and reports why.
 //
 // The filter is written from the published descriptions of MLAA (Reshetov, Intel, 2009) and SMAA (Jimenez et al.,
@@ -22,8 +22,10 @@
 #include "g_cs_aa_stats.h"
 #include "g_ps_aa_edge.h"
 #include "g_ps_aa_temporal.h"
+#include "g_ps_aa_temporal_mrt.h"
 #include "g_ps_aa_weights.h"
 #include "g_ps_aa_weights_directional.h"
+#include "g_vs_aa_temporal.h"
 #include "g_vs_fullscreen.h"
 
 #include <wrl/client.h>
@@ -33,6 +35,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 namespace moonsr {
 namespace {
@@ -64,7 +67,7 @@ struct AaConstants {
     float motionScale;
     float historyWeight;
     uint32_t sceneCutIndex;
-    uint32_t reserved;
+    uint32_t useHudMask;
     float motionCellsPerContent[2];
 };
 static_assert(sizeof(AaConstants) == 96, "AaConstants must match the HLSL constant buffer");
@@ -132,29 +135,27 @@ struct Targets {
     }
 };
 
-// Temporal tier: the spatial result of this frame and the accumulated result of the previous real frame. Both keep
-// the destination format so the history copy is a plain CopyResource.
+struct HistorySurface {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+};
+
+// The two resolved surfaces swap when we write display and history in the same draw.
 struct HistoryTargets {
     Size size;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D11Texture2D> spatial, history;
-    ComPtr<ID3D11RenderTargetView> spatialRtv;
-    ComPtr<ID3D11ShaderResourceView> spatialSrv, historySrv;
+    HistorySurface spatial, previous, next;
+    bool spatialTried = false, nextTried = false;
 
     void Reset() {
-        spatialSrv.Reset();
-        historySrv.Reset();
-        spatialRtv.Reset();
-        spatial.Reset();
-        history.Reset();
-        size = {};
-        format = DXGI_FORMAT_UNKNOWN;
+        *this = {};
     }
 };
 
 class AaPassImpl final : public AaPass {
 public:
-    static std::unique_ptr<AaPass> Create(GpuDevice& device, std::wstring& error);
+    static std::unique_ptr<AaPass> Create(GpuDevice& device, std::wstring& error, bool measureGpuTime);
 
     void SetSettings(const AaSettings& settings) override {
         const AaSettings clean = Sanitize(settings);
@@ -182,9 +183,12 @@ public:
 private:
     explicit AaPassImpl(GpuDevice& device) : device_(device) {}
 
-    bool Init(std::wstring& error);
+    bool Init(std::wstring& error, bool measureGpuTime);
     bool EnsureTargets(Size size);
     bool EnsureHistory(Size size, DXGI_FORMAT format);
+    bool EnsureSpatialHistoryTarget();
+    bool EnsureNextHistoryTarget();
+    HRESULT CreateHistorySurface(HistorySurface& surface, bool createRtv);
     void InvalidateHistory();
     void CollectTimings();
     void CollectStats();
@@ -193,7 +197,8 @@ private:
     GpuDevice& device_;
     AaSettings settings_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psWeightsDirectional_, psTemporal_;
+    ComPtr<ID3D11VertexShader> vsTemporal_;
+    ComPtr<ID3D11PixelShader> psEdge_, psWeights_, psWeightsDirectional_, psTemporal_, psTemporalMrt_;
     ComPtr<ID3D11ComputeShader> csStats_;
     ComPtr<ID3D11Buffer> cbDraw_, cbStats_;
     ComPtr<ID3D11SamplerState> sampler_, pointSampler_;
@@ -204,10 +209,6 @@ private:
 
     Targets targets_;
     HistoryTargets history_;
-    ComPtr<ID3D11Buffer> dummyStats_;
-    ComPtr<ID3D11ShaderResourceView> dummyStatsSrv_;
-    ComPtr<ID3D11Texture2D> dummyMask_;
-    ComPtr<ID3D11ShaderResourceView> dummyMaskSrv_;
     RectI historyContent_{};
     bool historyValid_ = false;
     uint32_t historyFrames_ = 0;
@@ -220,9 +221,10 @@ private:
     bool logOnce_ = false;
 };
 
-bool AaPassImpl::Init(std::wstring& error) {
+bool AaPassImpl::Init(std::wstring& error, bool measureGpuTime) {
     ID3D11Device1* d = device_.Device();
     HRESULT hr = d->CreateVertexShader(g_vs_fullscreen, sizeof(g_vs_fullscreen), nullptr, &vs_);
+    if (SUCCEEDED(hr)) hr = d->CreateVertexShader(g_vs_aa_temporal, sizeof(g_vs_aa_temporal), nullptr, &vsTemporal_);
     if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_edge, sizeof(g_ps_aa_edge), nullptr, &psEdge_);
     if (SUCCEEDED(hr)) hr = d->CreatePixelShader(g_ps_aa_weights, sizeof(g_ps_aa_weights), nullptr, &psWeights_);
     if (SUCCEEDED(hr))
@@ -234,6 +236,7 @@ bool AaPassImpl::Init(std::wstring& error) {
         error = L"Anti-aliasing shaders could not be created: " + HrToString(hr);
         return false;
     }
+    d->CreatePixelShader(g_ps_aa_temporal_mrt, sizeof(g_ps_aa_temporal_mrt), nullptr, &psTemporalMrt_);
 
     D3D11_BUFFER_DESC cb{};
     cb.Usage = D3D11_USAGE_DYNAMIC;
@@ -253,36 +256,6 @@ bool AaPassImpl::Init(std::wstring& error) {
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     if (SUCCEEDED(hr)) hr = d->CreateSamplerState(&sd, &pointSampler_);
 
-    // Temporal fallbacks for inputs that the caller does not provide: one zero uint (no scene cut), a 1x1 zero HUD
-    // mask.
-    if (SUCCEEDED(hr)) {
-        D3D11_BUFFER_DESC sb{};
-        sb.ByteWidth = sizeof(uint32_t);
-        sb.Usage = D3D11_USAGE_DEFAULT;
-        sb.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const uint32_t zero = 0;
-        D3D11_SUBRESOURCE_DATA sd0{&zero, 0, 0};
-        hr = d->CreateBuffer(&sb, &sd0, &dummyStats_);
-        if (SUCCEEDED(hr)) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-            sv.Format = DXGI_FORMAT_R32_UINT;
-            sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-            sv.Buffer.NumElements = 1;
-            hr = d->CreateShaderResourceView(dummyStats_.Get(), &sv, &dummyStatsSrv_);
-        }
-    }
-    if (SUCCEEDED(hr)) {
-        D3D11_TEXTURE2D_DESC md{};
-        md.Width = md.Height = 1;
-        md.MipLevels = md.ArraySize = md.SampleDesc.Count = 1;
-        md.Format = DXGI_FORMAT_R8_UNORM;
-        md.Usage = D3D11_USAGE_DEFAULT;
-        md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const uint8_t zero = 0;
-        D3D11_SUBRESOURCE_DATA md0{&zero, 1, 0};
-        hr = d->CreateTexture2D(&md, &md0, &dummyMask_);
-        if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(dummyMask_.Get(), nullptr, &dummyMaskSrv_);
-    }
     // Two counters (aliased-edge samples, samples taken), copied to a small staging ring a few frames later.
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = 2 * sizeof(uint32_t);
@@ -304,6 +277,7 @@ bool AaPassImpl::Init(std::wstring& error) {
         return false;
     }
 
+    if (!measureGpuTime) return true;
     timingAvailable_ = true;
     for (QuerySet& q : timing_.sets) {
         D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
@@ -351,28 +325,33 @@ bool AaPassImpl::EnsureTargets(Size size) {
     return true;
 }
 
+HRESULT AaPassImpl::CreateHistorySurface(HistorySurface& surface, bool createRtv) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = history_.size.width;
+    td.Height = history_.size.height;
+    td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+    td.Format = history_.format;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    ID3D11Device1* d = device_.Device();
+    HistorySurface created;
+    HRESULT hr = d->CreateTexture2D(&td, nullptr, &created.texture);
+    if (SUCCEEDED(hr) && createRtv) hr = d->CreateRenderTargetView(created.texture.Get(), nullptr, &created.rtv);
+    if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(created.texture.Get(), nullptr, &created.srv);
+    if (SUCCEEDED(hr)) surface = std::move(created);
+    return hr;
+}
+
 bool AaPassImpl::EnsureHistory(Size size, DXGI_FORMAT format) {
-    if (history_.size == size && history_.format == format && history_.spatialSrv && history_.historySrv)
-        return true;
+    if (history_.size == size && history_.format == format && history_.previous.srv) return true;
     history_.Reset();
     InvalidateHistory();
     if (size.Empty() || format == DXGI_FORMAT_UNKNOWN) return false;
+    history_.size = size;
+    history_.format = format;
 
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = size.width;
-    td.Height = size.height;
-    td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
-    td.Format = format;
-    td.Usage = D3D11_USAGE_DEFAULT;
-
-    ID3D11Device1* d = device_.Device();
-    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    HRESULT hr = d->CreateTexture2D(&td, nullptr, &history_.spatial);
-    if (SUCCEEDED(hr)) hr = d->CreateRenderTargetView(history_.spatial.Get(), nullptr, &history_.spatialRtv);
-    if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(history_.spatial.Get(), nullptr, &history_.spatialSrv);
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (SUCCEEDED(hr)) hr = d->CreateTexture2D(&td, nullptr, &history_.history);
-    if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(history_.history.Get(), nullptr, &history_.historySrv);
+    const HRESULT hr = CreateHistorySurface(history_.previous, false);
     if (FAILED(hr)) {
         if (!logOnce_) {
             logOnce_ = true;
@@ -382,12 +361,32 @@ bool AaPassImpl::EnsureHistory(Size size, DXGI_FORMAT format) {
         history_.Reset();
         return false;
     }
-    history_.size = size;
-    history_.format = format;
     return true;
 }
 
+bool AaPassImpl::EnsureSpatialHistoryTarget() {
+    if (!history_.spatialTried) {
+        history_.spatialTried = true;
+        CreateHistorySurface(history_.spatial, true);
+    }
+    return history_.spatial.rtv != nullptr;
+}
+
+bool AaPassImpl::EnsureNextHistoryTarget() {
+    if (psTemporalMrt_ && !history_.nextTried) {
+        history_.nextTried = true;
+        // If the second target cannot be created, keep resolving with a history copy.
+        const HRESULT hr = device_.Device()->CreateRenderTargetView(history_.previous.texture.Get(), nullptr,
+                                                                      &history_.previous.rtv);
+        if (SUCCEEDED(hr) && FAILED(CreateHistorySurface(history_.next, true))) history_.previous.rtv.Reset();
+    }
+    return history_.next.rtv != nullptr;
+}
+
 void AaPassImpl::InvalidateHistory() {
+    // A reset can retry an earlier allocation failure without dropping usable textures.
+    if (!history_.spatial.rtv) history_.spatialTried = false;
+    if (!history_.next.rtv) history_.nextTried = false;
     historyValid_ = false;
     historyFrames_ = 0;
     temporalUsedLast_ = false;
@@ -432,7 +431,9 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
                           settings_.debugView != AaDebugView::EdgeMask && settings_.debugView != AaDebugView::BlendWeight;
     const bool real = !motion || motion->realFrame;
     ComPtr<ID3D11Texture2D> dstTexture;
-    bool useHistory = false, updateHistory = false;
+    UINT historySource = 0;
+    bool copyWholeFrame = false;
+    bool useHistory = false, updateHistory = false, writeHistoryWithResolve = false;
     if (temporal && real) {
         const bool field = motion && motion->flow && !motion->cells.Empty();
         const bool seed = motion && motion->seedHistory;
@@ -442,10 +443,31 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
             dst->GetResource(&dstResource);
             D3D11_TEXTURE2D_DESC desc{};
             if (SUCCEEDED(dstResource.As(&dstTexture))) dstTexture->GetDesc(&desc);
-            if (EnsureHistory(srcSize, desc.Format)) {
-                useHistory = field && !motion->sceneCut && historyValid_;
+            D3D11_RENDER_TARGET_VIEW_DESC view{};
+            dst->GetDesc(&view);
+            const bool singleView = view.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D;
+            const bool arrayView = view.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY &&
+                                   view.Texture2DArray.ArraySize == 1;
+            const UINT mip = singleView ? view.Texture2D.MipSlice : arrayView ? view.Texture2DArray.MipSlice : 0;
+            const bool canStoreHistory = (singleView || arrayView) && desc.SampleDesc.Count == 1 &&
+                                         desc.SampleDesc.Quality == 0 && mip < desc.MipLevels &&
+                                         std::max(1u, desc.Width >> mip) == dstSize.width &&
+                                         std::max(1u, desc.Height >> mip) == dstSize.height;
+            if (canStoreHistory && EnsureHistory(srcSize, view.Format)) {
+                const bool historyReady = field && !motion->sceneCut && historyValid_;
+                useHistory = historyReady && EnsureSpatialHistoryTarget();
                 updateHistory = true;
+                const bool singleSurface = singleView && desc.MipLevels == 1 && desc.ArraySize == 1 &&
+                                           view.Format == desc.Format;
+                writeHistoryWithResolve = useHistory && singleSurface &&
+                                          settings_.debugView != AaDebugView::TemporalRefine && EnsureNextHistoryTarget();
+                historySource = D3D11CalcSubresource(mip, arrayView ? view.Texture2DArray.FirstArraySlice : 0,
+                                                     desc.MipLevels);
+                copyWholeFrame = singleSurface && content.left == 0 && content.top == 0 &&
+                                 content.Width() == static_cast<int32_t>(dstSize.width) &&
+                                 content.Height() == static_cast<int32_t>(dstSize.height);
                 if (useHistory) temporalFallback_.clear();
+                else if (historyReady) temporalFallback_ = L"Temporal resolve target is unavailable. Showing Spatial.";
                 else if (motion->sceneCut) temporalFallback_ = L"Temporal reset after a scene cut.";
                 else temporalFallback_ = L"Temporal is building history.";
             } else {
@@ -483,7 +505,8 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
         c.motionCells[0] = static_cast<float>(motion->cells.width);
         c.motionCells[1] = static_cast<float>(motion->cells.height);
         c.motionScale = ClampFinite(motion->stageScale, 0.05f, 16.0f, 1.0f);
-        c.sceneCutIndex = motion->stats ? motion->sceneCutIndex : 0u;
+        c.sceneCutIndex = motion->stats ? motion->sceneCutIndex : ~0u;
+        c.useHudMask = settings_.protectHud && motion->staticMask ? 1u : 0u;
         c.motionCellsPerContent[0] = c.motionCells[0];
         c.motionCellsPerContent[1] = c.motionCells[1];
         if (std::isfinite(motion->cellSizePx) && motion->cellSizePx > 0.0f && !motion->frameSize.Empty()) {
@@ -527,7 +550,7 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     }
 
     // Compute the weights and resolve the spatial image in one draw.
-    ID3D11RenderTargetView* blendTarget = useHistory ? history_.spatialRtv.Get() : dst;
+    ID3D11RenderTargetView* blendTarget = useHistory ? history_.spatial.rtv.Get() : dst;
     ctx->OMSetRenderTargets(1, &blendTarget, nullptr);
     ctx->PSSetShader(settings_.mode == AaMode::Directional ? psWeightsDirectional_.Get() : psWeights_.Get(), nullptr, 0);
     ID3D11ShaderResourceView* spatialInputs[] = {src, targets_.edgeSrv.Get()};
@@ -537,29 +560,38 @@ bool AaPassImpl::Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11Render
     ID3D11ShaderResourceView* nullSpatialInputs[2]{};
     ctx->PSSetShaderResources(0, 2, nullSpatialInputs);
 
-    // Temporal resolve. t0 is the spatial result of this frame; t3 the previous resolved frame; t4 the cell motion
-    // field; t5 the estimator's same-pair scene-cut buffer; t6 the optional static HUD mask.
+    // The fullscreen vertices read the same-pair cut flag. The pixels read Spatial, edges, history, flow and HUD.
     if (useHistory) {
-        ID3D11ShaderResourceView* spatialSrv = history_.spatialSrv.Get();
-        ID3D11ShaderResourceView* historySrv = history_.historySrv.Get();
-        ID3D11ShaderResourceView* motionSrv = motion->flow;
-        ID3D11ShaderResourceView* statsSrv = motion && motion->stats ? motion->stats : dummyStatsSrv_.Get();
-        ID3D11ShaderResourceView* maskSrv = motion && motion->staticMask ? motion->staticMask : dummyMaskSrv_.Get();
-        ctx->OMSetRenderTargets(1, &dst, nullptr);
-        ctx->PSSetShader(psTemporal_.Get(), nullptr, 0);
-        ctx->PSSetShaderResources(0, 1, &spatialSrv);
-        ctx->PSSetShaderResources(3, 1, &historySrv);
-        ctx->PSSetShaderResources(4, 1, &motionSrv);
-        ctx->PSSetShaderResources(5, 1, &statsSrv);
-        ctx->PSSetShaderResources(6, 1, &maskSrv);
-        ctx->PSSetShaderResources(1, 1, targets_.edgeSrv.GetAddressOf());
+        ID3D11ShaderResourceView* temporalInputs[] = {
+            history_.spatial.srv.Get(), targets_.edgeSrv.Get(), nullptr, history_.previous.srv.Get(), motion->flow,
+            nullptr,
+            c.useHudMask ? motion->staticMask : nullptr,
+        };
+        ID3D11RenderTargetView* resolveTargets[] = {dst, history_.next.rtv.Get()};
+        ctx->OMSetRenderTargets(writeHistoryWithResolve ? 2 : 1, resolveTargets, nullptr);
+        ctx->VSSetShader(vsTemporal_.Get(), nullptr, 0);
+        ctx->VSSetConstantBuffers(0, 1, cbDraw_.GetAddressOf());
+        ctx->VSSetShaderResources(5, 1, &motion->stats);
+        ctx->PSSetShader(writeHistoryWithResolve ? psTemporalMrt_.Get() : psTemporal_.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, ARRAYSIZE(temporalInputs), temporalInputs);
         ctx->Draw(3, 0);
-        ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
-        ID3D11ShaderResourceView* nullSrvs7[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        ctx->PSSetShaderResources(0, 7, nullSrvs7);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView* nullTemporalInputs[ARRAYSIZE(temporalInputs)]{};
+        ctx->PSSetShaderResources(0, ARRAYSIZE(nullTemporalInputs), nullTemporalInputs);
+        ctx->VSSetShaderResources(5, 1, nullTemporalInputs);
+        ID3D11Buffer* nullVertexConstants = nullptr;
+        ctx->VSSetConstantBuffers(0, 1, &nullVertexConstants);
     }
     if (updateHistory) {
-        ctx->CopyResource(history_.history.Get(), dstTexture.Get());
+        if (writeHistoryWithResolve) std::swap(history_.previous, history_.next);
+        else if (copyWholeFrame) ctx->CopyResource(history_.previous.texture.Get(), dstTexture.Get());
+        else {
+            // Every history sample stays inside the current content. A change to it reseeds history.
+            const UINT left = static_cast<UINT>(content.left), top = static_cast<UINT>(content.top);
+            const D3D11_BOX box{left, top, 0, static_cast<UINT>(content.right), static_cast<UINT>(content.bottom), 1};
+            ctx->CopySubresourceRegion(history_.previous.texture.Get(), 0, left, top, 0,
+                                       dstTexture.Get(), historySource, &box);
+        }
         historyContent_ = content;
         historyValid_ = true;
         historyFrames_ = useHistory ? historyFrames_ + 1 : 1;
@@ -671,17 +703,17 @@ AaStats AaPassImpl::Stats() const {
     return st;
 }
 
-std::unique_ptr<AaPass> AaPassImpl::Create(GpuDevice& device, std::wstring& error) {
+std::unique_ptr<AaPass> AaPassImpl::Create(GpuDevice& device, std::wstring& error, bool measureGpuTime) {
     auto pass = std::unique_ptr<AaPassImpl>(new AaPassImpl(device));
-    if (!pass->Init(error)) return nullptr;
+    if (!pass->Init(error, measureGpuTime)) return nullptr;
     MSR_LOG_INFO(L"Anti-aliasing (spatial, pattern-based) ready on '{}'", device.Info().name);
     return pass;
 }
 
 } // namespace
 
-std::unique_ptr<AaPass> AaPass::Create(GpuDevice& device, std::wstring& error) {
-    return AaPassImpl::Create(device, error);
+std::unique_ptr<AaPass> AaPass::Create(GpuDevice& device, std::wstring& error, bool measureGpuTime) {
+    return AaPassImpl::Create(device, error, measureGpuTime);
 }
 
 } // namespace moonsr

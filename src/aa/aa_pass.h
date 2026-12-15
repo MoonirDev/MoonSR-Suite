@@ -82,7 +82,8 @@ struct AaStats {                 // read with a lag; never stalls the CPU
 
 class AaPass {
 public:
-    static std::unique_ptr<AaPass> Create(GpuDevice& device, std::wstring& error);
+    // A caller measuring the pass inside a larger GPU timing interval can disable its own timestamp queries.
+    static std::unique_ptr<AaPass> Create(GpuDevice& device, std::wstring& error, bool measureGpuTime = true);
     virtual ~AaPass() = default;
 
     virtual void SetSettings(const AaSettings& settings) = 0;

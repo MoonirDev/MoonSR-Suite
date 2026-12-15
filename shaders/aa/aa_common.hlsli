@@ -29,8 +29,8 @@ cbuffer AaConstants : register(b0)
     float2 aaMotionCells;      // motion grid resolution (cells)
     float  aaMotionScale;      // stage pixels per frame pixel for the reprojection vector
     float  aaHistoryWeight;    // base history weight on a static, confident pixel
-    uint   aaSceneCutIndex;    // element of motionStats that is non-zero on a scene cut
-    uint   aaReserved;
+    uint   aaSceneCutIndex;    // element of motionStats with the cut flag, or ~0u when no buffer is bound
+    uint   aaUseHudMask;       // 1 when the Temporal resolve has an enabled static HUD mask bound
     float2 aaMotionCellsPerContent; // unrounded grid extent across the visible frame
 };
 

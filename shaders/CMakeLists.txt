@@ -108,7 +108,9 @@ moonsr_add_shader(aa/aa_resolve_ps.hlsl            ps_5_0 g_ps_aa_weights_direct
 # Research variant: the SMAA-style L/U/Z area lookup. Not selected by the pass; the one-texel gate is the shipped
 # Directional rule (higher suite score and lower cost). Kept compiled so the experiment stays reproducible.
 moonsr_add_shader(aa/aa_weights_ps.hlsl            ps_5_0 g_ps_aa_weights_directional_smaa DEFINES AA_DIRECTIONAL=1 AA_SMAA_AREA=1)
+moonsr_add_shader(common/fullscreen_vs.hlsl       vs_5_0 g_vs_aa_temporal DEFINES AA_TEMPORAL_CUT=1)
 moonsr_add_shader(aa/aa_temporal_ps.hlsl           ps_5_0 g_ps_aa_temporal)
+moonsr_add_shader(aa/aa_temporal_ps.hlsl           ps_5_0 g_ps_aa_temporal_mrt DEFINES AA_WRITE_HISTORY=1)
 moonsr_add_shader(aa/aa_stats_cs.hlsl              cs_5_0 g_cs_aa_stats)
 
 # --- gpu-rendering-engineer: cursor overlay ---

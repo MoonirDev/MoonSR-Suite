@@ -41,7 +41,7 @@ struct Options {
     float reliefDetail = -1.0f;
     std::vector<std::string> reliefImages;
     bool aa = false, aaNoTime = false;
-    bool aaSuite = false, aaSweep = false;
+    bool aaSuite = false, aaSweep = false, aaRailing = false;
     uint32_t aaW = 1280, aaH = 720;
     int aaSupersample = 4;
     std::vector<int> aaQualities;
@@ -123,6 +123,7 @@ Modes (combine freely):
                          (--aa-image <file> (repeatable; real screenshot)  --aa-no-time  --aa-quality
                          performance|balanced|quality  --aa-strength 0..1  --aa-mode spatial|directional|temporal
                          --save-images writes to <out>/aa)
+  --aa-railing           Test moving one-pixel railings with Temporal AA (--aa-no-time skips timing output)
   --aa-suite             Thorough AA benchmark: supersampled ground truth, gate checks, scene table and an HTML
                          visual-review pack (--aa-image adds real captures; --out-dir <dir>)
   --aa-sweep             As --aa-suite, and rank a grid of quality/strength/threshold/floor candidates
@@ -194,6 +195,7 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--relief-parallax") { o.reliefParallax = true; o.relief = true; }
         else if (a == "--relief-motion-depth") o.reliefMotionDepth = true;
         else if (a == "--aa") o.aa = true;
+        else if (a == "--aa-railing") { o.aaRailing = true; o.aa = true; }
         else if (a == "--aa-no-time") o.aaNoTime = true;
         else if (a == "--aa-quality") { if (!(v = need(i))) return false; o.aaQuality = std::strcmp(v, "performance") == 0 ? 0 : std::strcmp(v, "quality") == 0 ? 2 : std::strcmp(v, "balanced") == 0 ? 1 : -1; }
         else if (a == "--aa-strength") { if (!(v = need(i))) return false; o.aaStrength = static_cast<float>(atof(v)); }
@@ -294,6 +296,10 @@ bool Parse(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--gt-dir") { if (!(v = need(i))) return false; o.gtDir = v; }
         else if (a == "--tag") { if (!(v = need(i))) return false; o.tag = Safe(v); }
         else { err = "unknown option " + a; return false; }
+    }
+    if (o.aaRailing && (o.aaSuite || !o.aaImages.empty())) {
+        err = "--aa-railing cannot be combined with --aa-suite, --aa-sweep or --aa-image";
+        return false;
     }
     return true;
 }
@@ -756,7 +762,10 @@ int main(int argc, char** argv) {
         aa.debugView = o.aaView;
         aa.protectText = o.aaProtect;
         for (const auto& im : o.aaImages) aa.images.emplace_back(im);
-        for (auto& a : adapters) rc |= aa.images.empty() ? RunAaBench(aa, a) : RunAaImage(aa, a);
+        for (auto& a : adapters) {
+            if (o.aaRailing) rc |= RunAaRailing(a, aa.timing);
+            else rc |= aa.images.empty() ? RunAaBench(aa, a) : RunAaImage(aa, a);
+        }
     }
     if (o.aaSuite && !adapters.empty()) {
         AaSuiteOptions suite;

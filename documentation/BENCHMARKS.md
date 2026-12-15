@@ -3080,3 +3080,32 @@ Performance Temporal is 0.714 ms at 1440p. **Decision: no automatic quality drop
 at the user-selected quality, the railing and static cases meet 0.3/0.6, the zoom is reported as a stress case, and the
 user can disable Temporal or accept the cost. A content-adaptive quality switch would need an owner decision. The
 spatial and Directional tiers are unchanged.
+
+## Temporal AA in v1.4.1
+
+Run `moonsr_bench --aa-railing --adapter "RTX 5060"` for the 72 focused checks. Add
+`--aa-no-time` for quality alone. The full `--aa --aa-mode temporal` suite also checks
+scene cuts, generated frames, static overlays, pan, zoom, rotation and GPU budgets.
+
+The same 640×360 tests ran on the v1.4.0 renderer and the release candidate at Balanced,
+70% strength with a supplied motion field and no HUD mask. The old renderer failed 49
+focused checks. The new one passed all 72. Mean absolute luma error measures deviation
+from the nominal post brightness. Peak trail measures the largest absolute RGB channel
+difference from Spatial in the swept background. Both use 8-bit levels.
+
+| One-pixel post | Mean error v1.4.0 → v1.4.1 | Peak trail v1.4.0 → v1.4.1 |
+|---|---:|---:|
+| Two-pixel step, zero estimated motion | 8.000 → 5.333 | 0 → 0 |
+| One-pixel step, half-pixel estimate | 8.000 → 5.333 | 0 → 0 |
+| Vertical, exact motion | 5.333 → 5.333 | 0 → 0 |
+| Horizontal, exact motion | 5.346 → 5.433 | 1 → 1 |
+| 2:1 staircase, half-pixel estimate on both axes | 9.611 → 7.370 | 5 → 3 |
+
+When the cell landed on one of two equally good previous posts, the maximum difference
+from Spatial fell from 5 to 0. These synthetic tests isolate motion matching on thin
+features. Results in games depend on the captured image and motion estimate.
+
+On an RTX 5060, three full release-candidate runs measured median moving-railing AA
+times of 0.134 ms at 1080p and 0.233 ms at 1440p. The dense zoom added 0.099 ms and
+0.177 ms over Spatial respectively. All three runs passed. GPU timestamps exclude
+motion estimation, capture and presentation.
