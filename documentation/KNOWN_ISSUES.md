@@ -7,12 +7,8 @@ Version 1.1.3 remembers closed messages across restarts; 1.1.4 provides a Restor
 
 ## MoonSR temporal upscaling (experimental)
 
-- On two 720p to 1080p test sequences (House and Forest), V3 Delta lowered perceptual error
-  (LPIPS) by 2.24% against native and 2.10% against supersampled frames compared with Harbor.
-  Motion-compensated error rose by 0.36% and 0.39% respectively. Results vary by scene.
-  In separate Bistro and Metro replay tests on RTX 5060 and 3050, Delta required 22–26% more GPU
-  time than Harbor. Manual sharpening disables Delta's finishing passes.
-
+- At 1.5×, V3's automatic edge refinement adds GPU work and can slightly increase motion error.
+  Raising Sharpness adds a separate display pass and may make shimmer more visible.
 - The capture path receives composited frames without engine depth, motion vectors or camera jitter.
   Still scenes supply no new subpixel samples. Rotation, zoom, thin geometry and HUD elements remain
   weak points in the synthetic baseline.

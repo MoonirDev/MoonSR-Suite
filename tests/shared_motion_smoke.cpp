@@ -166,16 +166,25 @@ int wmain(int argc, wchar_t** argv) {
                 auto target = MakeFrame(*gpu, size, 0, true);
                 ComPtr<ID3D11RenderTargetView> view;
                 Check(SUCCEEDED(gpu->Device()->CreateRenderTargetView(target.Get(), nullptr, &view)), "create v3 target");
-                bool finished = false;
+                unsigned passes = 0;
                 auto observe = [](void* state, AlsrPass pass, bool begin) {
-                    if (!begin && pass == AlsrPass::Final) *static_cast<bool*>(state) = true;
+                    if (!begin && pass == AlsrPass::Final) ++*static_cast<unsigned*>(state);
                 };
-                Check(scaler->Render(*source, view.Get(), size, v3, observe, &finished) && finished == (size.width == 294),
+                Check(scaler->Render(*source, view.Get(), size, v3, observe, &passes) && passes == (size.width == 294),
                       "select Delta at 3:2 and Harbor at neighboring scales");
                 auto sample = [&] { return Read<uint32_t>(*gpu, target.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, 122, 87) & 255u; };
                 const auto first = sample();
                 Check(first < 255 && scaler->RenderSingle(image.Get(), view.Get(), size, v3) &&
                       std::abs(int(first) - int(sample())) <= 1, "consistent v3 bootstrap and single-frame reconstruction");
+                scaler->Reset();
+                passes = 0;
+                v3.sharpness = 0.6f;
+                Check(scaler->Render(*source, view.Get(), size, v3, observe, &passes) &&
+                      passes == (size.width == 294 ? 2u : 1u), "manual sharpening follows reconstruction");
+                const auto sharp = sample();
+                Check(scaler->RenderSingle(image.Get(), view.Get(), size, v3) &&
+                      std::abs(int(sharp) - int(sample())) <= 1, "consistent sharpened real and single frames");
+                v3.sharpness = 0.0f;
                 scaler->Reset();
             }
         }

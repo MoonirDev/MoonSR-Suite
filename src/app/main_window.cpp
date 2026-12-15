@@ -4048,8 +4048,7 @@ void MainWindow::UpdateAlsrUi() {
             case ScalerKind::Bicubic: d = L"Catmull-Rom over 16 pixels. Sharper than bilinear with slight halos. Cheap."; break;
             case ScalerKind::Lanczos: d = L"Lanczos-3 over 36 pixels. The sharpest classic filter; can ring on hard edges. Cheap."; break;
             case ScalerKind::MoonSRSpatial: d = L"MoonSR's edge-aware single-frame upscaler. Works on any game, no motion needed."; break;
-            case ScalerKind::MoonSRV3: d = L"Reconstructs fine detail using motion and previous frames. For Delta, scale by 1.5x "
-                                           L"on both axes and leave Sharpness at 0%."; break;
+            case ScalerKind::MoonSRV3: d = L"Reconstructs fine detail using motion and previous frames. Sharpness applies after upscaling."; break;
             case ScalerKind::MoonALSR: d = L"Temporal: rebuilds detail from several frames using estimated motion. Best on steady "
                                            L"camera movement (about 0.6 ms at 1080p on an RTX 5060, plus motion estimation)."; break;
             default: break;

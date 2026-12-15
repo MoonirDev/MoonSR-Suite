@@ -849,9 +849,8 @@ private:
         auto* prior = valid ? motion->RealFrameSrv(1) : nullptr;
         if (valid && !prior && motion->RealFrame(1)) prior = SourceView(motion->RealFrame(1));
         const bool sharpen = settings.sharpness > 0 && debugView_ == AlsrDebugView::None;
-        // Exact training ratio only. Explicit sharpening keeps the user's
-        // original final pass, without stacking a second detail filter.
-        const bool delta = !sharpen && debugView_ == AlsrDebugView::None &&
+        // Select reconstruction independently of the display sharpness.
+        const bool delta = debugView_ == AlsrDebugView::None &&
                 out.width * 2 == input.width * 3 && out.height * 2 == input.height * 3;
         if (delta && out != deltaSize_) {
             deltaSize_ = {};
@@ -859,7 +858,7 @@ private:
                 !CreateRt(deltaAa_, out, DXGI_FORMAT_R16G16B16A16_FLOAT, L"v3 delta AA")) return false;
             deltaSize_ = out;
         }
-        if (!motion && sharpen && out != v3ScratchSize_) {
+        if (!motion && sharpen && !delta && out != v3ScratchSize_) {
             v3ScratchSize_ = {};
             if (!CreateRt(v3Scratch_, out, DXGI_FORMAT_R8G8B8A8_UNORM, L"v3 generated frame")) return false;
             v3ScratchSize_ = out;
@@ -899,12 +898,16 @@ private:
             auto* aa = deltaAa_.rtv.Get();
             Draw(psDeltaAa_.Get(), cb_.Get(), &aa, 1, &phaseInput, 1, out);
             auto* aaInput = deltaAa_.srv.Get();
-            Draw(psDeltaSharp_.Get(), cb_.Get(), &dst, 1, &aaInput, 1, out);
+            // The AA pass has consumed the phase texture. Reuse it for the
+            // completed image when manual sharpening needs a separate input.
+            auto* finished = sharpen ? deltaPhase_.rtv.Get() : dst;
+            Draw(psDeltaSharp_.Get(), cb_.Get(), &finished, 1, &aaInput, 1, out);
             if (observer) observer(user, AlsrPass::Final, false);
         }
         if (sharpen) {
             if (observer) observer(user, AlsrPass::Final, true);
-            auto* image = motion ? v3History_[next].srv.Get() : v3Scratch_.srv.Get();
+            auto* image = delta ? deltaPhase_.srv.Get()
+                                : motion ? v3History_[next].srv.Get() : v3Scratch_.srv.Get();
             Draw(psFinal_.Get(), cb_.Get(), &dst, 1, &image, 1, out);
             if (observer) observer(user, AlsrPass::Final, false);
         }

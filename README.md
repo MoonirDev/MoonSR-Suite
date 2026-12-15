@@ -8,9 +8,8 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**New in [v1.5.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.0)** — [MoonSR v3](#using-moonsr-v3)
-uses a trained filter to reconstruct fine detail from recent frames. Select it under **Upscaling → Scaler**.
-The update keeps your current scaler and saved settings.
+**[v1.5.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.1)** — The **Sharpness** slider
+now adjusts the finished [MoonSR v3](#using-moonsr-v3) image without changing how V3 reconstructs detail.
 
 ## Getting started
 
@@ -32,17 +31,15 @@ window records the original image.
 ### Using MoonSR v3
 
 For a 1080p display, try a 1280 × 720 game window. For a 4K display, try 2560 × 1440.
-Choose **MoonSR v3**, use **Fit**, and leave **Sharpness** at **0%**. When the fitted image
-is exactly 1.5× the captured width and height, V3 runs **Delta**. It refines edges and adds
-a small amount of sharpening after reconstruction. These adjustments stay out of the frame history.
+Choose **Upscaling → Scaler → MoonSR v3** and set **Fit mode** to **Fit**.
+At exactly 1.5× on both axes, V3 automatically refines edges. At 1:1 it skips temporal reconstruction.
 
-At other enlargement ratios V3 uses **Harbor**. Raising **Sharpness** also selects Harbor and applies
-your chosen sharpening instead of Delta's finish. At 1:1, V3 skips temporal reconstruction.
-Both paths use Direct3D 11 and need no model download. The CLI accepts `--scaler moonsr-v3`.
+Start with **Sharpness** at **0%** to see the upscaler's own output. Raise it gradually for crisper
+edges. The slider applies extra sharpening after upscaling to both real and generated frames.
+It leaves the reconstruction method and stored frame history unchanged.
 
-Delta recovered more fine detail in our 720p to 1080p tests against native and supersampled images.
-It also took more GPU time and showed slightly higher motion error than Harbor. Use **Home** while
-panning across foliage or railings to judge stability. Check **Benchmark → Upscaling** for GPU cost.
+Press **Home** to compare against the original capture. Check **Benchmark → Upscaling** for GPU cost.
+V3 uses Direct3D 11 and needs no model download. The CLI accepts `--scaler moonsr-v3`.
 
 ### Updates, privacy, and removal
 
@@ -100,10 +97,15 @@ Each version links to its full GitHub release notes and installer. Dates use UTC
 
 ### 1.5 series
 
+#### [v1.5.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.1) — Sharpness hotfix (2026-12-15)
+
+- Fixed an issue where raising Sharpness disabled V3 edge refinement at 1.5×.
+- Updated the scaler description and setup instructions.
+
 #### [v1.5.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.0) — MoonSR v3 (2026-12-15)
 
 - Added MoonSR v3 to the scaler list, command line and GPU benchmark. V2 remains available.
-- Added Delta edge refinement at 1.5× with zero manual sharpening. V3 uses estimated motion and
+- Added edge refinement at 1.5× with zero manual sharpening. V3 uses estimated motion and
   relative depth to decide where earlier frames can contribute detail.
 - Removed the experimental label from Smart parallax and updated its help text. The effect is unchanged.
 
