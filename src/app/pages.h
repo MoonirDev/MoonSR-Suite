@@ -105,7 +105,7 @@ struct AppUi {
     // Smart parallax (experimental)
     ui::InfoBar *reliefDev = nullptr, *reliefNote = nullptr, *reliefModeNote = nullptr;
     ui::ToggleSwitch *relief = nullptr, *reliefSplit = nullptr;
-    ui::ComboBox* reliefMode = nullptr;  // item data: 0 Shading, 1 Parallax, 2 Motion depth
+    ui::ComboBox* reliefMode = nullptr;  // item data: 0 Shading, 1 Parallax, 2 Motion depth, 3 Occlusion mapping
     ui::Slider *reliefStrength = nullptr, *reliefParallax = nullptr, *reliefDetail = nullptr;
     ui::Row* reliefParallaxRow = nullptr;
     ui::ComboBox *shaderPreset = nullptr, *shaderActive = nullptr, *shaderGrid = nullptr, *shaderStripeOrder = nullptr;

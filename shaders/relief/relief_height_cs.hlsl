@@ -32,7 +32,9 @@ void HeightPixel(int2 p, bool cut)
     const float keep = smoothstep(0.08, 0.95, edge);
     const float hRaw = keep * ReliefTanh(d / (cSigmaK * sigma + cSigmaFloor));
 
-    const bool pixelChanged = gate.z > 0.25; // change exceeded the gate pass's luminance-dependent noise floor
+    // Material gates use flow when available and current-frame height otherwise.
+    // In that mode the blue channel instead holds the POM path mask.
+    const bool pixelChanged = (cFlags & RELIEF_F_MATERIAL_GATES) || gate.z > 0.25;
 
     // Temporal history.
     float alpha = 1.0;
@@ -51,6 +53,9 @@ void HeightPixel(int2 p, bool cut)
     float h = hRaw;
     alpha = lerp(1.0, alpha, keep);
     if (alpha < 1.0) h = lerp(prevH.SampleLevel(linClamp, prevPos / float2(cSize), 0), hRaw, alpha);
+    // Stop sub-texel history drift at the precision of the stored half-float height.
+    // Otherwise stationary frame pairs can round differently after strong lighting.
+    if ((cFlags & RELIEF_F_MATERIAL_GATES) && abs(h - hRaw) < 0.00025) h = hRaw;
     outH[p] = h;
 }
 

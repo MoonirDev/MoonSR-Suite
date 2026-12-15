@@ -100,7 +100,7 @@ struct MotionSample {
     FrameGenAcceleration acceleration = FrameGenAcceleration::None;
 };
 
-// Capture-grid signed relative inverse depth, confidence, independent motion, and distance suppression.
+// Capture-grid signed relative inverse depth, confidence, independent motion, and near-surface weight.
 // The depth is scene-local and can be unknown (zero confidence). Views sample normalized content UVs
 // after multiplying by uvScale to account for the partial final cell.
 struct MotionDepthView {

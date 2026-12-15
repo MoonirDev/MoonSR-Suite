@@ -258,6 +258,8 @@ int wmain(int argc, wchar_t** argv) {
         Check(XMConvertHalfToFloat(foregroundDepth[1]) > 0.5f &&
               XMConvertHalfToFloat(foregroundDepth[0]) - XMConvertHalfToFloat(backgroundDepth[0]) > 0.2f,
               "shared depth identifies the faster foreground plane");
+        Check(XMConvertHalfToFloat(foregroundDepth[3]) > 0.0f && XMConvertHalfToFloat(backgroundDepth[3]) == 0.0f,
+              "shared depth enables relief only on the near plane");
         Check(motion.ForStage(*gpu, kSize, true).field.staticMask &&
               (!remote || motion.ForStage(*remote, kSize, true).field.staticMask), "the HUD mask is shared when requested");
         puts("Shared motion and depth smoke passed.");

@@ -2050,7 +2050,7 @@ void MainWindow::ApplySettingsToUi() {
     for (int i = 0; i < AppUi::kPictureControls; ++i) ui_.pictureControls[i]->SetValue(pictureValues[i]);
     UpdatePictureState();
     ui_.relief->SetChecked(settings_.reliefEnabled);
-    ui_.reliefMode->SetSelected(std::clamp(settings_.reliefMode, 0, 2));
+    ui_.reliefMode->SetSelected(std::clamp(settings_.reliefMode, 0, 3));
     ui_.reliefStrength->SetValue(std::clamp(settings_.reliefStrengthPercent, 0, 100));
     ui_.reliefParallax->SetValue(std::clamp(settings_.reliefParallaxHundredths, 0, 300));
     ui_.reliefDetail->SetValue(std::clamp(settings_.reliefDetailHundredths, 75, 400));
@@ -2102,7 +2102,7 @@ AppSettings MainWindow::CaptureSettings() const {
     s.neuralSettings = CurrentNeuralSettings();
     s.pictureSettings = CurrentPictureSettings();
     s.reliefEnabled = ui_.relief->checked();
-    s.reliefMode = std::clamp(ui_.reliefMode->Selected(), 0, 2);
+    s.reliefMode = std::clamp(ui_.reliefMode->Selected(), 0, 3);
     s.reliefStrengthPercent = ui_.reliefStrength->value();
     s.reliefParallaxHundredths = ui_.reliefParallax->value();
     s.reliefDetailHundredths = ui_.reliefDetail->value();
@@ -4076,9 +4076,10 @@ ReliefSettings MainWindow::CurrentRelief() const {
     ReliefSettings r;  // protectHud / protectEdges / protectCharacters and autoDisable stay at their defaults (on)
     const long long mode = ui_.reliefMode->Selected() >= 0 ? ui_.reliefMode->ItemData(ui_.reliefMode->Selected()) : 0;
     r.tier = !ui_.relief->checked() ? ReliefTier::Off
-           : mode == 2              ? ReliefTier::MotionDepth
+           : mode >= 2              ? ReliefTier::MotionDepth
            : mode == 1              ? ReliefTier::Parallax
                                     : ReliefTier::Shading;
+    r.occlusionMapping = mode == 3;
     r.strength = static_cast<float>(ui_.reliefStrength->value()) / 100.0f;
     r.parallaxMaxPx = static_cast<float>(ui_.reliefParallax->value()) / 100.0f;
     r.detailScalePx = static_cast<float>(ui_.reliefDetail->value()) / 100.0f;
@@ -4093,25 +4094,31 @@ void MainWindow::UpdateReliefUi() {
     ui_.reliefStrength->SetEnabled(on);
     ui_.reliefDetail->SetEnabled(on);
     const bool parallax = mode >= 1;
-    const bool layoutChange = ui_.reliefParallaxRow->visible != parallax || ui_.reliefModeNote->visible != (mode == 2);
+    const bool showModeNote = mode >= 2;
+    const bool layoutChange = ui_.reliefParallaxRow->visible != parallax || ui_.reliefModeNote->visible != showModeNote;
     ui_.reliefParallaxRow->visible = parallax;
     ui_.reliefParallax->SetVisible(parallax);
     ui_.reliefParallax->SetEnabled(on);
-    ui_.reliefModeNote->SetVisible(mode == 2);
+    if (showModeNote) {
+        ui_.reliefModeNote->Set(ui::InfoBar::Severity::Info, mode == 3
+            ? L"Occlusion mapping deepens nearby texture and fades out distant or low-contrast detail."
+            : L"Motion depth enhances nearby surfaces. When the camera is still, it uses foreground "
+              L"texture as a guide until movement reveals distance.");
+    }
+    ui_.reliefModeNote->SetVisible(showModeNote);
     if (layoutChange) view_.RequestLayout();
 }
 
 std::wstring MainWindow::ReliefSummary(const EngineStats* st) const {
     if (!ui_.relief->checked()) return L"Off";
+    const bool occlusionMapping = CurrentRelief().occlusionMapping;
     if (st && st->reliefActive) {
-        if (st->reliefTier == ReliefTier::MotionDepth) return L"Motion depth";
-        if (st->reliefTier == ReliefTier::Parallax)
-            return CurrentRelief().tier == ReliefTier::MotionDepth ? L"Parallax (fallback)" : L"Parallax";
+        if (st->reliefTier == ReliefTier::MotionDepth) return st->reliefOcclusionMapping ? L"Occlusion mapping" : L"Motion depth";
+        if (st->reliefTier == ReliefTier::Parallax) return L"Parallax";
         return L"Shading";
     }
-    if (st && !st->reliefNote.empty() && st->reliefTier == ReliefTier::Off) return L"On (could not start)";
     if (st && !st->reliefNote.empty()) return st->reliefNote;
-    return L"On";
+    return occlusionMapping ? L"Occlusion mapping" : L"On";
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -4375,7 +4382,10 @@ void MainWindow::RefreshOrderUi() {
             break;
         case PipelineStage::Relief:
             t += generated ? L"Adds relief to real and generated frames." : L"Adds relief to each game frame.";
-            t += L" Motion depth uses Parallax until compatible frame-generation motion is available.";
+            if (CurrentRelief().occlusionMapping)
+                t += L" Occlusion mapping favors nearby texture and reduces relief in haze and deep shadows.";
+            else
+                t += L" Motion depth uses camera movement and foreground texture to estimate where to add relief.";
             break;
         case PipelineStage::AntiAliasing:
             t += upscaled ? L"Smooths edges at output resolution on every displayed frame."

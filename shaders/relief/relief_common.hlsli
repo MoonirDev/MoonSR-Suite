@@ -38,6 +38,8 @@ cbuffer ReliefAnalyseCB : register(b0)
 #define RELIEF_F_MOTION_CUT    16u
 #define RELIEF_F_RESET         32u  // first frame after a reset: no history, HUD counter cleared
 #define RELIEF_F_DEPTH_HISTORY 64u
+#define RELIEF_F_MATERIAL_GATES 128u // shared material thresholds and packed path validity
+#define RELIEF_F_TEXTURE_POM    256u // apply to textured regions independently of their depth
 
 // Frame statistics buffer (written by the half-size gate pass), byte offsets. Each counter is spread over RS_SLOTS
 // addresses (chosen by thread group) so that thousands of groups do not serialise on one global atomic. The LAST group

@@ -46,6 +46,8 @@
 #include "g_ps_relief_apply_pair.h"
 #include "g_ps_relief_motion_apply.h"
 #include "g_ps_relief_motion_apply_filtered.h"
+#include "g_ps_relief_pom.h"
+#include "g_ps_relief_pom_filtered.h"
 #include "g_ps_relief_parallax.h"
 #include "g_ps_relief_parallax_filtered.h"
 #include "g_ps_relief_parallax_pair.h"
@@ -127,12 +129,13 @@ struct alignas(16) ApplyCB {
     float parallaxPx;
     float outTexel[2];
     uint32_t protectCharacters, hasMotion, hasHistory, hasDepthHistory;
-    uint32_t hasSelection, padding[3];
+    uint32_t hasSelection, protectHud, hasDepth, padding;
 };
 static_assert(sizeof(ApplyCB) % 16 == 0);
 
 constexpr uint32_t kFlagHud = 1, kFlagEdges = 2, kFlagAuto = 4, kFlagMotion = 8, kFlagMotionCut = 16, kFlagReset = 32;
 constexpr uint32_t kFlagDepthHistory = 64;
+constexpr uint32_t kFlagMaterialGates = 128, kFlagTexturePom = 256;
 constexpr uint32_t kDepthFitBytes = 48;
 constexpr uint32_t kStateSlots = 16;
 enum StateSlot : uint32_t { kFade = 0, kCovEma, kHudEma, kMeanY, kReason, kFrames, kCov, kHud, kCut, kChanged, kMotionFit };
@@ -226,15 +229,20 @@ public:
     void SetSettings(const ReliefSettings& settings) override {
         const ReliefSettings s = Sanitize(settings);
         if (s == settings_) return;
-        const bool tierChanged = s.tier != settings_.tier;
+        const bool tierChanged = s.tier != settings_.tier || s.occlusionMapping != settings_.occlusionMapping;
         const bool scaleChanged = s.detailScalePx != settings_.detailScalePx;
         settings_ = s;
-        if (tierChanged || scaleChanged) Reset(); // history of a different band-pass is not reusable
+        usedPom_ = false;
+        if (tierChanged || scaleChanged) Reset(); // discard incompatible material gates or band-pass history
     }
 
     bool Analyse(ID3D11Texture2D* capture, const RectI& rect, const MotionFieldView* motion, int64_t qpc,
                  const MotionDepthView* depth) override {
-        if (lastQpc_ && (qpc <= lastQpc_ || QpcToMs(qpc - lastQpc_) > 250.0)) Reset();
+        // Shared motion discards a pair after 250 ms. During a short capture stall retain
+        // the exposure and HUD counters, but never reproject stale height or depth.
+        const double gapMs = lastQpc_ ? QpcToMs(qpc - lastQpc_) : 0.0;
+        const bool shortGap = settings_.tier == ReliefTier::MotionDepth && gapMs > 250.0 && gapMs <= 750.0;
+        if (lastQpc_ && (qpc <= lastQpc_ || (gapMs > 250.0 && !shortGap))) Reset();
         if (!capture || rect.Empty() || rect.left < 0 || rect.top < 0) return false;
         if (settings_.tier == ReliefTier::Off) return false;
         D3D11_TEXTURE2D_DESC cd{};
@@ -284,6 +292,10 @@ public:
         motionCellPx_ = motionValid_ ? motion->cellSizePx : 0.0f;
         const bool wantDepth = settings_.tier == ReliefTier::MotionDepth && motionValid_;
         const bool useDepth = wantDepth && (depth ? depth->current && EnsureDepthApply() : EnsureMotionDepth(motionCells_));
+        // POM needs the texture field even while motion or shared depth is unavailable.
+        // Motion depth retains its original, short-gap-only spatial fallback.
+        const bool texturePom = settings_.tier == ReliefTier::MotionDepth && settings_.occlusionMapping && !pomFailed_;
+        spatialOnly_ = !useDepth && (texturePom || (shortGap && !resetPending_ && !motionValid_)) && EnsureDepthApply();
         sharedDepthCurrent_ = useDepth && depth ? depth->current : nullptr;
         sharedDepthPrevious_ = useDepth && depth ? depth->previous : nullptr;
 
@@ -300,12 +312,18 @@ public:
         c.sigmaK = kSigmaK;
         c.sigmaFloor = kSigmaFloor;
         std::memcpy(c.texGate, kTexGate, sizeof(c.texGate));
+        if (useDepth || spatialOnly_) {
+            // Fade out weak ripples before height normalisation can turn them into strong relief.
+            c.texGate[0] = 0.045f;
+            c.texGate[1] = 0.060f;
+        }
         std::memcpy(c.edgeGate, kEdgeGate, sizeof(c.edgeGate));
-        c.flags = (settings_.protectHud ? kFlagHud : 0) | (settings_.protectEdges ? kFlagEdges : 0) |
+        c.flags = (useDepth || spatialOnly_ ? kFlagMaterialGates : 0) | (texturePom ? kFlagTexturePom : 0) |
+                  (settings_.protectHud ? kFlagHud : 0) | (settings_.protectEdges ? kFlagEdges : 0) |
                   (settings_.autoDisable ? kFlagAuto : 0) | (motionValid_ ? kFlagMotion : 0) |
                   (motionValid_ && motion->stats ? kFlagMotionCut : 0) | (resetPending_ ? kFlagReset : 0);
         ID3D11ShaderResourceView* motionHud = motionValid_ && settings_.protectHud ? motion->staticMask : nullptr;
-        depthHistoryValid_ = useDepth && !resetPending_ && (depth ? sharedDepthPrevious_ != nullptr : depthAnalysed_);
+        depthHistoryValid_ = useDepth && !shortGap && !resetPending_ && (depth ? sharedDepthPrevious_ != nullptr : depthAnalysed_);
         if (depthHistoryValid_) c.flags |= kFlagDepthHistory;
         c.sceneCutIndex = motionValid_ ? motion->sceneCutIndex : 0;
         if (motionValid_) {
@@ -313,13 +331,13 @@ public:
             c.cells[0] = motion->cells.width;
             c.cells[1] = motion->cells.height;
         }
-        c.historyAlpha = kHistoryAlpha;
+        c.historyAlpha = shortGap ? 1.0f : kHistoryAlpha;
         c.frameChangedMin = kFrameChangedMin;
         if (!WriteCb(cbAnalyse_.Get(), &c, sizeof(c))) {
             EndTiming(analyseQ_, q);
             return false;
         }
-        historyValid_ = !resetPending_ && analysedFrames_ != 0;
+        historyValid_ = !resetPending_ && !shortGap && analysedFrames_ != 0;
         resetPending_ = false;
 
         const UINT zeros[4] = {0, 0, 0, 0};
@@ -368,6 +386,7 @@ public:
     bool Apply(ID3D11ShaderResourceView* src, Size srcSize, ID3D11RenderTargetView* dst, Size dstSize,
                const RectI& contentInDst, float phase, float outputPixelScale, bool filteredParallax,
                ID3D11ShaderResourceView* selection) override {
+        usedPom_ = false;
         if (!src || !dst || srcSize.Empty() || srcSize != dstSize) {
             if (!applyArgsLogged_) {
                 applyArgsLogged_ = true;
@@ -421,11 +440,22 @@ public:
         c.splitX = c.content[0] + std::floor(0.5f * c.content[2]);
         const bool hasMotion = motionValid_ && motionFlow_;
         const bool depth = settings_.tier == ReliefTier::MotionDepth && depthAnalysed_;
+        if (depth || spatialOnly_) {
+            // Increase headroom at the strong end of the slider. Keep the UV displacement cap.
+            c.shadeGain *= 1.35f;
+            c.maxDelta += 0.09f * settings_.strength;
+        } else if (settings_.tier == ReliefTier::MotionDepth) {
+            // An empty effect rectangle takes the existing pixel-exact pass-through path.
+            c.content[2] = c.content[3] = 0.0f;
+            c.parallaxPx = 0.0f;
+        }
         c.phase = ClampFinite(phase, 0.0f, 1.0f, 1.0f);
         c.hasHistory = historyValid_ ? 1u : 0u;
         c.hasMotion = hasMotion ? 1u : 0u;
+        c.hasDepth = depth ? 1u : 0u;
         c.hasDepthHistory = depthHistoryValid_ ? 1u : 0u;
         c.srcLinear = IsLinearFormat(svd.Format) ? 1u : 0u;
+        c.protectHud = settings_.protectHud ? 1u : 0u;
         c.protectCharacters = settings_.protectCharacters ? 1u : 0u;
         c.hasSelection = selection && hasMotion && historyValid_ && filteredParallax && c.phase < 1.0f &&
                          c.parallaxPx > 0.0f ? 1u : 0u;
@@ -444,7 +474,12 @@ public:
             const bool pair = hasMotion || (historyValid_ && c.phase < 1.0f);
             auto* ps = c.parallaxPx > 0.0f ? (pair ? psParallaxPair_[filteredParallax].Get() : psParallax_[filteredParallax].Get())
                                          : (pair ? psApplyPair_.Get() : psApply_.Get());
-            ctx->PSSetShader(depth ? psMotionDepth_[filteredParallax].Get() : ps, nullptr, 0);
+            if (depth || spatialOnly_) {
+                // The material mask applies to lighting too, even with the displacement slider at zero.
+                usedPom_ = settings_.occlusionMapping && EnsurePomApply(filteredParallax);
+                ps = usedPom_ ? psPom_[filteredParallax].Get() : psMotionDepth_[filteredParallax].Get();
+            }
+            ctx->PSSetShader(ps, nullptr, 0);
             ctx->RSSetState(nullptr);
             ctx->RSSetViewports(1, &vp);
             ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
@@ -474,18 +509,26 @@ public:
     void Reset() override {
         resetPending_ = true; // next Analyse: no history, HUD counter cleared, fade restarts from 0
         motionValid_ = false;
+        usedPom_ = false;
         depthAnalysed_ = false;
+        spatialOnly_ = false;
         depthHistoryValid_ = false;
         historyValid_ = false;
         motionFlow_.Reset();
         sharedDepthCurrent_.Reset();
         sharedDepthPrevious_.Reset();
         lastQpc_ = 0;
+        // A pending statistics copy describes the previous size or mode.
+        // Drop it without waiting for the GPU, just like the height history.
+        stateFrames_ = 0;
+        for (auto& readback : readback_) readback.pending = false;
     }
 
     ReliefStats Stats() const override {
         ReliefStats st;
-        st.tierInEffect = depthAnalysed_ ? settings_.tier : std::min(settings_.tier, ReliefTier::Parallax);
+        const bool waiting = settings_.tier == ReliefTier::MotionDepth && !depthAnalysed_ && !spatialOnly_;
+        st.occlusionMapping = usedPom_ && !waiting && settings_.occlusionMapping;
+        st.tierInEffect = waiting ? ReliefTier::Off : settings_.tier;
         st.analyseGpuMs = Median(analyseQ_);
         st.applyGpuMs = Median(applyQ_);
         if (settings_.tier == ReliefTier::Off) return st;
@@ -493,18 +536,21 @@ public:
         const float fade = haveState ? stateVals_[kFade] : 0.0f;
         const int reason = haveState ? static_cast<int>(stateVals_[kReason] + 0.5f) : 0;
         st.autoDisabled = reason != 0;
-        st.active = haveState && fade > 0.0f && analysedFrames_ > 0;
+        st.active = !waiting && haveState && fade > 0.0f && analysedFrames_ > 0;
         st.texturedCoverage = st.active ? std::clamp(stateVals_[kCov], 0.0f, 1.0f) : 0.0f;
         std::wstring why;
-        if (settings_.tier == ReliefTier::MotionDepth && !depthAnalysed_)
-            why = depthFailed_ ? L"Motion depth resources unavailable. Using Parallax."
-                               : L"Motion depth is unavailable. Using Parallax.";
-        else if (depthAnalysed_ && !sharedDepthCurrent_ && haveState && stateVals_[kMotionFit] > 2.5f && stateVals_[kCut] < 0.5f)
+        if (waiting)
+            why = depthFailed_ ? L"Motion depth resources unavailable. Select Parallax for relief without depth."
+                               : L"Waiting for motion depth.";
+        else if (!st.occlusionMapping && depthAnalysed_ && !sharedDepthCurrent_ && haveState &&
+                 stateVals_[kMotionFit] > 2.5f && stateVals_[kCut] < 0.5f)
             why = L"Motion depth is waiting for reliable flow.";
         auto add = [&why](const wchar_t* s) {
             if (!why.empty()) why += L' ';
             why += s;
         };
+        if (settings_.occlusionMapping && pomFailed_)
+            add(L"Occlusion mapping unavailable. Using Motion depth.");
         switch (reason) {
         case 1: add(L"Paused: few textured surfaces (flat-shaded or stylised picture, or mostly sky)."); break;
         case 2: add(L"Paused: the picture is mostly static overlay (menu or paused screen)."); break;
@@ -588,6 +634,19 @@ private:
         return hr;
     }
 
+    bool EnsurePomApply(bool filtered) {
+        if (pomFailed_) return false;
+        if (psPom_[filtered]) return true;
+        const HRESULT hr = device_.Device()->CreatePixelShader(
+            filtered ? g_ps_relief_pom_filtered : g_ps_relief_pom,
+            filtered ? sizeof(g_ps_relief_pom_filtered) : sizeof(g_ps_relief_pom), nullptr, &psPom_[filtered]);
+        if (FAILED(hr)) {
+            pomFailed_ = true;
+            MSR_LOG_WARN(L"Smart parallax: POM shader failed ({}); using Motion depth", HrToString(hr));
+        }
+        return !pomFailed_;
+    }
+
     bool EnsureDepthApply() {
         if (depthFailed_) return false;
         if (psMotionDepth_[0] && psMotionDepth_[1]) return true;
@@ -598,7 +657,7 @@ private:
                                       nullptr, &psMotionDepth_[1]);
         if (FAILED(hr)) {
             depthFailed_ = true;
-            MSR_LOG_WARN(L"Smart parallax: Motion depth apply shader failed ({}); using Parallax", HrToString(hr));
+            MSR_LOG_WARN(L"Smart parallax: Motion depth apply shader failed ({}); leaving input unchanged", HrToString(hr));
         }
         return !depthFailed_;
     }
@@ -619,7 +678,7 @@ private:
         for (Tex& depth : motionDepth_)
             if (SUCCEEDED(hr)) hr = CreateTex(cells, DXGI_FORMAT_R16G16B16A16_FLOAT, depth);
         if (FAILED(hr)) {
-            MSR_LOG_WARN(L"Smart parallax: Motion depth resources failed ({}); using Parallax", HrToString(hr));
+            MSR_LOG_WARN(L"Smart parallax: Motion depth resources failed ({}); leaving input unchanged", HrToString(hr));
             motionDepth_ = {};
             motionFit_ = {};
             depthFailed_ = true;
@@ -700,8 +759,7 @@ private:
         analysedSize_ = s;
         srcFormat_ = captureFormat;
         analysedFrames_ = 0;
-        resetPending_ = true;
-        depthAnalysed_ = false;
+        Reset();
         return true;
     }
 
@@ -806,7 +864,8 @@ private:
     ReliefSettings settings_;
     ComPtr<ID3D11VertexShader> vs_;
     ComPtr<ID3D11PixelShader> psApply_, psApplyPair_;
-    std::array<ComPtr<ID3D11PixelShader>, 2> psParallax_, psParallaxPair_, psMotionDepth_;
+    std::array<ComPtr<ID3D11PixelShader>, 2> psParallax_, psParallaxPair_, psMotionDepth_, psPom_;
+    bool pomFailed_ = false, usedPom_ = false;
     ComPtr<ID3D11ComputeShader> csLuma_, csGate_, csGateMotionHud_, csHeight_;
     ComPtr<ID3D11ComputeShader> csMotionFit_, csMotionDepth_;
     std::array<ComPtr<ID3D11ComputeShader>, 2> csBox_, csBoxR3_;
@@ -835,6 +894,7 @@ private:
     RawBuf motionFit_;
     Size depthCells_;
     bool depthAnalysed_ = false, depthHistoryValid_ = false, depthFailed_ = false;
+    bool spatialOnly_ = false;
     uint32_t cur_ = 0;
     bool resetPending_ = true, historyValid_ = false;
 

@@ -16,12 +16,14 @@ Buffer<uint> motionStats      : register(t3);
 ByteAddressBuffer frameState  : register(t3);
 #endif
 SamplerState linClamp          : register(s0);
-RWTexture2D<float4> nextDepth   : register(u0); // inverse depth, confidence, independent motion, distance suppression
+RWTexture2D<float4> nextDepth   : register(u0); // inverse depth, confidence, independent motion, near-surface weight
 
-float DistanceSuppression(float depth, float confidence)
+float NearWeight(float depth, float confidence, float previous)
 {
-    // The estimate is relative to the fitted plane. Unknown depth leaves the material gate in control.
-    return confidence * smoothstep(0.02, 0.10, -depth);
+    // Require positive separation from the fitted plane. Ease in over several measurements,
+    // but never let old relief persist on a newly distant or unreliable surface.
+    const float target = smoothstep(0.025, 0.20, depth) * smoothstep(0.25, 0.70, confidence);
+    return min(target, lerp(previous, target, 0.55));
 }
 
 [numthreads(8, 8, 1)]
@@ -46,18 +48,28 @@ void main(uint3 id : SV_DispatchThreadID)
     if ((cFlags & RELIEF_F_DEPTH_HISTORY) && all(prev >= 0.0) && all(prev < float2(cSize)))
         history = prevDepth.SampleLevel(linClamp, prev * cCellInv / float2(cCells), 0);
     history.y *= reliable;
-    if (mode == 0u || mode == 3u) {
+    const float2 plane = PlaneFlow(MotionNormalPosition(p), asfloat(fit.Load3(FIT_X)),
+                                   asfloat(fit.Load3(FIT_Y)), asfloat(fit.Load2(FIT_W)));
+    // Moving props can produce a plausible fit even when the camera is at rest.
+    // Subpixel motion on both the plane and the sample provides no distance baseline.
+    const float speed2 = max(dot(plane, plane), dot(flow.xy, flow.xy));
+    if (mode == 0u || mode == 3u || speed2 < 0.64) {
         // Pure rotation and still cameras provide no new depth. An unusable fit
         // fades history quickly; a sound rotation fit keeps its reprojected depth.
-        history.y *= mode == 0u ? 0.995 : 0.7;
-        history.z *= 0.8;
-        history.w = DistanceSuppression(history.x, history.y);
+        // A reliable, stationary match should keep exactly the same depth between display phases.
+        history.y *= mode == 3u ? 0.7 : (dot(flow.xy, flow.xy) < 0.0001 ? 1.0 : 0.995);
+        // Drop the sub-percent tail so generated phases cannot retain a different
+        // independent-motion mask after a stationary match has settled.
+        history.z = history.z < 0.01 ? 0.0 : history.z * 0.8;
+        // Preserve measured near and far surfaces. At a stationary start, the
+        // material pass can still shade well-resolved detail in the lower view.
+        const float still = reliable * (1.0 - smoothstep(0.16, 0.64, speed2));
+        history.w = history.y > 0.0 ? min(history.w, NearWeight(history.x, history.y, history.w))
+                                    : still;
         nextDepth[id.xy] = history;
         return;
     }
 
-    const float2 plane = PlaneFlow(MotionNormalPosition(p), asfloat(fit.Load3(FIT_X)),
-                                   asfloat(fit.Load3(FIT_Y)), asfloat(fit.Load2(FIT_W)));
     const float2 residual = flow.xy - plane;
     const float2 axis = asfloat(fit.Load2(FIT_AXIS));
     const float scale = asfloat(fit.Load(FIT_SCALE));
@@ -86,5 +98,5 @@ void main(uint3 id : SV_DispatchThreadID)
     const float depth = (oldWeight * history.x + newWeight * measured) / max(oldWeight + newWeight, 1e-4);
     const float fusedConfidence = max(confidence, 0.85 * history.y);
     nextDepth[id.xy] = float4(depth, fusedConfidence, max(inconsistent * reliable, 0.8 * history.z),
-                             DistanceSuppression(depth, fusedConfidence));
+                             NearWeight(depth, fusedConfidence, history.w * reliable));
 }

@@ -59,9 +59,9 @@ struct AppSettings {
     int alsrHistoryPercent = 85;  // 50..95
     // Smart parallax ([Relief], experimental). Files without the section load these defaults (off).
     bool reliefEnabled = false;
-    int reliefMode = 0;                // 0 = Shading, 1 = Parallax, 2 = Motion depth (moonsr::ReliefTier - 1)
+    int reliefMode = 0;                // 0 = Shading, 1 = Parallax, 2 = Motion depth, 3 = Occlusion mapping
     int reliefStrengthPercent = 50;    // 0..100
-    int reliefParallaxHundredths = 200; // output pixels x 100, 0..300 (Parallax and Motion depth)
+    int reliefParallaxHundredths = 200; // output pixels x 100, 0..300 (all modes except Shading)
     int reliefDetailHundredths = 200;  // game pixels x 100, 75..400
     bool reliefSplit = false;          // A/B split view (left half off, right half on)
     // Anti-aliasing ([AntiAliasing], experimental). Files without the section load these defaults (off).

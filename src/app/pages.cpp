@@ -502,11 +502,9 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.reliefMode->AddItem(L"Shading", 0);
         u.reliefMode->AddItem(L"Parallax", 1);
         u.reliefMode->AddItem(L"Motion depth", 2);
+        u.reliefMode->AddItem(L"Occlusion mapping", 3);
         u.reliefMode->SetSelected(0);
         u.reliefModeNote = p->Make<ui::InfoBar>();
-        u.reliefModeNote->Set(ui::InfoBar::Severity::Info,
-                              L"Motion depth uses compatible frame-generation motion to reduce relief on surfaces estimated to be farther away. "
-                              L"When that motion is unavailable, it uses Parallax.");
         u.reliefModeNote->visible = false;
         u.reliefStrength = p->Make<Slider>();
         u.reliefStrength->Setup(0, 100, 5, L"%");
@@ -525,7 +523,7 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddInfo(u.reliefNote);
         ui::Card& c = p->AddCard();
         p->AddRow(c, kIconReliefNav, L"Smart parallax", L"Adds estimated depth to textured surfaces", {{u.relief, kToggleW}});
-        p->AddRow(c, kIconPersonalize, L"Mode", L"Choose Shading, Parallax, or motion-based depth and protection",
+        p->AddRow(c, kIconPersonalize, L"Mode", L"Choose how Smart parallax adds surface relief",
                   {{u.reliefMode, 200.0f}});
         p->AddInfo(u.reliefModeNote);
         ui::Card& look = p->AddCard();

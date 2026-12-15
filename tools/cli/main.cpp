@@ -12,7 +12,7 @@
 //              [--nr-quality balanced|quality|performance]
 //              [--order <nr,fg,up,aa,relief in any order>] (load order; overrides --upscale-first)
 //              [--gpu-nr|--gpu-fg|--gpu-up|--gpu-aa|--gpu-relief <adapter name substring>] (--adapter sets all stages)
-//              [--relief off|shading|parallax|motion] [--relief-strength 0..1] (Smart parallax, experimental)
+//              [--relief off|shading|parallax|motion|pom] [--relief-strength 0..1] (Smart parallax, experimental)
 //              [--relief-parallax-px 0..3] [--relief-view none|split|height|normals|protection|offset|depth]
 //              [--aa off|spatial|directional|temporal] [--aa-strength 0..1] [--aa-quality performance|balanced|quality]
 //              [--aa-edge-threshold 0.02..0.5] [--aa-edge-floor 0..0.2] [--aa-no-protect]
@@ -319,9 +319,9 @@ int wmain(int argc, wchar_t** argv) {
     ReliefTier reliefTier = ReliefTier::Off;
     if (reliefMode == L"shading") reliefTier = ReliefTier::Shading;
     else if (reliefMode == L"parallax") reliefTier = ReliefTier::Parallax;
-    else if (reliefMode == L"motion" || reliefMode == L"motiondepth") reliefTier = ReliefTier::MotionDepth;
+    else if (reliefMode == L"motion" || reliefMode == L"motiondepth" || reliefMode == L"pom") reliefTier = ReliefTier::MotionDepth;
     else if (reliefMode != L"off") {
-        fwprintf(stderr, L"--relief takes off, shading, parallax or motion (got '%s')\n", reliefMode.c_str());
+        fwprintf(stderr, L"--relief takes off, shading, parallax, motion or pom (got '%s')\n", reliefMode.c_str());
         return 2;
     }
 
@@ -419,6 +419,7 @@ int wmain(int argc, wchar_t** argv) {
                                                                 : FrameGenQuality::Balanced;
     cfg.cursor = cursorMode == L"none" ? CursorMode::None : cursorMode == L"captured" ? CursorMode::Captured : CursorMode::Software;
     cfg.relief.tier = reliefTier;
+    cfg.relief.occlusionMapping = reliefMode == L"pom";
     cfg.splitView = compare;
     if (reliefStrength >= 0.0f) cfg.relief.strength = std::clamp(reliefStrength, 0.0f, 1.0f);
     if (reliefParallaxPx >= 0.0f) cfg.relief.parallaxMaxPx = std::min(reliefParallaxPx, 3.0f);
@@ -529,8 +530,9 @@ int wmain(int argc, wchar_t** argv) {
             wprintf(L"     MoonSR %s%s%s\n", s.alsrActive ? L"active" : L"NOT active", s.alsrNote.empty() ? L"" : L" | ",
                     s.alsrNote.c_str());
         if (reliefTier != ReliefTier::Off)
-            wprintf(L"     smart parallax: requested %s, in effect %s, %s, GPU %.4f ms%s%s\n", ReliefTierName(reliefTier),
-                    ReliefTierName(s.reliefTier), s.reliefActive ? L"active" : L"not active", s.reliefGpuMs,
+            wprintf(L"     smart parallax: requested %s, in effect %s, %s, GPU %.4f ms%s%s\n",
+                    cfg.relief.occlusionMapping ? L"pom" : ReliefTierName(reliefTier),
+                    s.reliefOcclusionMapping ? L"pom" : ReliefTierName(s.reliefTier), s.reliefActive ? L"active" : L"not active", s.reliefGpuMs,
                     s.reliefNote.empty() ? L"" : L" | ", s.reliefNote.c_str());
         if (aaRequested != AaMode::Off)
             wprintf(L"     anti-aliasing: requested %s, in effect %s, %s, edges %.1f %%, strength %.2f, GPU %.4f ms%s%s\n",

@@ -8,9 +8,10 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**New in [v1.4.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.1)** — Experimental Temporal AA reduces shimmer on moving
-railings and other thin lines. To try it, turn on **Anti-aliasing** and set **Method** to
-**Temporal (experimental)**.
+**New in [v1.4.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.2)** — Smart Parallax adds
+**Occlusion mapping**. Nearby grooves and tile edges stand out while distant detail fades.
+Open **Smart parallax (experimental)**, turn it on, and set **Mode** to **Occlusion mapping**.
+Start at 50% strength and press **Home** to compare the result with the original capture.
 
 ## Getting started
 
@@ -48,7 +49,7 @@ browser. Third-party runtimes you import operate independently of MoonSR.
 | Frame generation | Set a fixed multiplier from 2× to 20× or use Auto to target a frame rate. Generated frames include HUD protection. With V-Sync off, output can exceed the display refresh rate. |
 | Neural rendering | Use MoonNR for lighting and detail, or load your own compatible model under DLSS 5. |
 | [Anti-aliasing](documentation/research/anti_aliasing.md) | Enable Spatial, Directional, or experimental Temporal AA. Temporal AA tracks real frames and uses Spatial AA on generated frames. |
-| [Smart Parallax](documentation/research/screen_space_relief.md) | Add highlights and shadows with Shading, shift texture detail with Parallax, or use Motion depth to reduce relief on distant surfaces. Motion depth falls back to Parallax when compatible motion is unavailable. |
+| [Smart Parallax](documentation/research/screen_space_relief.md) | Add relief lighting with Shading, shift texture detail with Parallax, or use Motion depth for nearby rough surfaces. Occlusion mapping deepens nearby grooves, fades distant relief and suppresses faint detail in haze and shadows. |
 | Display shaders | Stack and tune CRT Monitor, CRT TV, Handheld LCD, Game Boy Dot Matrix, Game Boy Pocket, Scanlines, Vibrance, Vignette, and Adaptive Sharpen. |
 
 Use **Load order** to reorder stages and assign GPUs. Switching GPUs between stages requires a frame copy
@@ -84,6 +85,16 @@ Each version links to its full GitHub release notes and installer. Dates use UTC
 [1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
 
 ### 1.4 series
+
+#### [v1.4.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.2) — Parallax occlusion mapping (2026-12-15)
+
+- The new optional mode traces a short path through estimated surface height. A raised edge can hide
+  part of a groove as the view changes. Existing Smart Parallax modes and saved settings remain available.
+- Motion tracking steadies texture detail. The effect fades with estimated distance and reduces relief
+  on smooth surfaces, in haze and in deep shadows.
+- MoonSR estimates distance from camera movement. When the camera starts still, the effect favors the
+  lower part of the picture. It can miss nearby walls or add relief to distant ground. If reflections
+  shimmer, lower **Strength** or **Parallax amount**.
 
 #### [v1.4.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.1) — Steadier thin lines in Temporal AA (2026-12-15)
 

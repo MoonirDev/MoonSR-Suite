@@ -32,9 +32,13 @@ void ReliefFrameUpdate(uint texturedPx, uint hudPx, uint changedPx, uint absDl32
 
     float reason = 0.0;
     if (cFlags & RELIEF_F_AUTO_DISABLE) {
-        if (meanY < 0.004) reason = 3.0;            // very dark frame (mean linear Y; about sRGB 0.06 for a flat frame)
+        // A small rough patch still qualifies in a dark or mostly flat scene.
+        const bool texturePom = (cFlags & RELIEF_F_TEXTURE_POM) != 0;
+        if (!texturePom && meanY < 0.004) reason = 3.0;            // very dark frame (mean linear Y; about sRGB 0.06 for a flat frame)
         else if (hudEma > 0.6) reason = 2.0;        // mostly static overlay: a menu or a paused screen
-        else if (covEma < 0.2) reason = 1.0;        // little texture: flat-shaded or stylised content, or mostly sky
+        // Motion depth already rejects weak material locally. Keep a textured
+        // foreground active when smooth walls or sky occupy most of the frame.
+        else if (!texturePom && covEma < ((cFlags & RELIEF_F_MATERIAL_GATES) ? 0.065 : 0.2)) reason = 1.0;
     }
     if (cut) fade = 0.0;
     else fade = reason != 0.0 ? max(fade - 0.2, 0.0) : min(fade + 0.2, 1.0);

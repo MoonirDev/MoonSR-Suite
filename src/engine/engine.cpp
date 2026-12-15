@@ -1851,6 +1851,7 @@ struct Engine::Impl {
             stats.neuralRenderingActive = false;
             stats.reliefActive = false;
             stats.reliefTier = ReliefTier::Off;
+            stats.reliefOcclusionMapping = false;
             stats.reliefGpuMs = 0.0;
             stats.aaActive = false;
             stats.aaMode = AaMode::Off;
@@ -2866,6 +2867,7 @@ struct Engine::Impl {
                     const ReliefStats rs = relief->Stats();
                     stats.reliefActive = rs.active;
                     stats.reliefTier = rs.tierInEffect;
+                    stats.reliefOcclusionMapping = rs.occlusionMapping && !reliefCopyProblem;
                     stats.reliefNote = rs.reason;
                     if (reliefCopyProblem) {
                         stats.reliefActive = false;
@@ -2875,6 +2877,7 @@ struct Engine::Impl {
                 } else {
                     stats.reliefActive = false;
                     stats.reliefTier = ReliefTier::Off;
+                    stats.reliefOcclusionMapping = false;
                     stats.reliefGpuMs = 0.0;
                     stats.reliefNote = reliefSettings.tier != ReliefTier::Off && reliefFailed
                         ? L"Smart parallax could not start on this GPU (see the log)." : L"";

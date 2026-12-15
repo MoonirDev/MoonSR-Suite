@@ -29,7 +29,7 @@ int wmain(int argc, wchar_t** argv) {
     vignette.pattern = 73;
     const ScreenShaderStack stack{vignette, expected};
     if (verify) {
-        if (LoadSettings().screenShaders != stack) return 1;
+        if (LoadSettings().screenShaders != stack || LoadSettings().reliefMode != 3) return 1;
         std::puts("A new process read the saved shader stack in order.");
         return 0;
     }
@@ -72,7 +72,10 @@ int wmain(int argc, wchar_t** argv) {
     settings.screenShaders.clear();
     if (!SaveSettings(settings) || !LoadSettings().screenShaders.empty()) return 1;
     settings.screenShaders = stack;
-    if (!SaveSettings(settings)) return 1;
+    for (int mode = 0; mode <= 3; ++mode) {
+        settings.reliefMode = mode;
+        if (!SaveSettings(settings) || LoadSettings().reliefMode != mode) return 1;
+    }
     std::puts("Shader stack order, per-effect settings, empty stack, and legacy migration passed.");
     return 0;
 }

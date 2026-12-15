@@ -12,7 +12,7 @@
 //               never does). Smooth TEXTURED texels hold their count (a slow pan barely changes them); flat texels and
 //               texels near strong edges may count (a moving edge changes them, a static overlay edge does not).
 //               The frame-change share and the scene-cut flag it uses are the previous frame's (one frame late).
-// Output G = (hud, edge * tex, changed since the previous frame, SigmaEnc(sigma)) RGBA8. Frame statistics (pixels that receive relief, textured pixels under the
+// Output G = (hud, surface, path mask or change flag, SigmaEnc(sigma)) RGBA8. Frame statistics (pixels that receive relief, textured pixels under the
 // HUD gate, changed pixels, sum |dL|, sum Y; 4 pixels per half texel) are reduced per group, spread over slots, and the
 // last group to finish sums them and updates the frame state (relief_frame.hlsli), which the height pass and Apply read.
 #include "relief/relief_common.hlsli"
@@ -27,7 +27,7 @@ Texture2D<float>   motionHud   : register(t5); // frame-size static overlay mask
 #endif
 SamplerState       linClamp    : register(s0);
 
-RWTexture2D<unorm float4> outG : register(u0); // (hud, edge * tex, changed, SigmaEnc(sigma))
+RWTexture2D<unorm float4> outG : register(u0); // (hud, surface, path mask or change flag, SigmaEnc(sigma))
 globallycoherent RWByteAddressBuffer stats : register(u1); // coherent: the last group reads the other groups' sums
 RWByteAddressBuffer state   : register(u2);  // persistent frame state (relief_frame.hlsli)
 RWTexture2D<unorm float> outEdge : register(u4);
@@ -41,7 +41,7 @@ RWTexture2D<unorm float2> outCount : register(u3); // half-size (count / 64, LEn
 groupshared float3 gsBD[SIDE * SIDE]; // (B, D, signed change in L)
 groupshared float gsCnt[SIDE * SIDE];
 groupshared float gsG[GS * GS];
-groupshared float3 gsHorizontal[TILE * SIDE]; // horizontal sums of D² and flat samples, and maximum HUD count
+groupshared float4 gsHorizontal[TILE * SIDE]; // horizontal sums of squared detail, flat count, maximum HUD count, detail sum
 groupshared uint4 gsRed[TILE * TILE];  // (textured, hud, changed, |dL|)
 groupshared uint2 gsRedY[TILE * TILE];  // sum Y and coherent change
 groupshared uint gsLast;
@@ -71,10 +71,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
     for (uint j = gi; j < TILE * SIDE; j += TILE * TILE) {
         const uint first = (j / TILE) * SIDE + j % TILE;
-        float3 row = 0.0;
+        float4 row = 0.0;
         [unroll] for (uint dx = 0; dx < SIDE - TILE + 1; ++dx) {
             const float v = gsBD[first + dx].y;
             row.x += v * v;
+            row.w += v;
             row.y += abs(v) < 0.02 ? 1.0 : 0.0; // about one to two 8-bit code values
             row.z = max(row.z, gsCnt[first + dx]);
         }
@@ -87,10 +88,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     uint countY = 0;
     if (all(p < int2(cHalf))) {
         const int2 t = int2(gtid.xy) + HALO;
-        float e = 0.0, flat = 0.0, cmax = 0.0;
+        float e = 0.0, sum = 0.0, flat = 0.0, cmax = 0.0;
         [unroll] for (uint dy = 0; dy < SIDE - TILE + 1; ++dy) {
-            const float3 row = gsHorizontal[(gtid.y + dy) * TILE + gtid.x];
+            const float4 row = gsHorizontal[(gtid.y + dy) * TILE + gtid.x];
             e += row.x;
+            sum += row.w;
             flat += row.y;
             cmax = max(cmax, row.z);
         }
@@ -98,21 +100,41 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         // Flat-paint gate: detail that sits between perfectly flat areas (painted patterns, decals, signs, UI art,
         // cel shading) is albedo, not relief. Real surface texture has some detail almost everywhere.
         const float flatGate = 1.0 - smoothstep(0.2, 0.4, flat / 25.0);
-        const float texGate = smoothstep(cTexGate.x, cTexGate.y, sigma) * (1.0 - smoothstep(cTexGate.z, cTexGate.w, sigma)) * flatGate;
         float gmax = 0.0;
         [unroll] for (int ey = 0; ey < 3; ++ey)
             [unroll] for (int ex = 0; ex < 3; ++ex) {
                 gmax = max(gmax, gsG[(gtid.y + ey) * GS + gtid.x + ex]);
             }
         const float edgeGate = (cFlags & RELIEF_F_PROTECT_EDGES) ? 1.0 - smoothstep(cEdgeGate.x, cEdgeGate.y, gmax) : 1.0;
+        // Log contrast exaggerates faint ripples in shadows. Raise the noise floor only
+        // on smooth bases, preserving the texture around well-defined dark grooves.
+        const uint k0 = t.y * SIDE + t.x;
+        const float smoothBase = 1.0 - smoothstep(0.016, 0.027, gmax);
+        const float shadow = saturate((-gsBD[k0].x - 3.25) * 0.62) * smoothBase;
+        const float2 low = cTexGate.xy * ((cFlags & RELIEF_F_MATERIAL_GATES) ? 1.0 + shadow : 1.0);
+        // A smooth highlight can sit entirely above the local base. Measure
+        // variation around the mean detail so a constant bias adds no relief.
+        // Retain the original RMS for height normalization and legacy modes.
+        const float variance = max(0.0, (e - sum * sum / 25.0) / 25.0);
+        // On smooth bases require stronger variation to separate texture from a
+        // broad reflection. Fine grooves still qualify without a base gradient.
+        // Haze flattens base contrast. A nearly uniform bright veil or deep
+        // shadow needs stronger detail evidence than a resolved midtone.
+        const float dark = saturate((-gsBD[k0].x - 4.25) * 0.5);
+        const float haze = smoothstep(-2.1, -0.75, gsBD[k0].x) * (1.0 - smoothstep(0.02, 0.08, gmax));
+        const float variationMin = 0.008 + 0.030 * smoothBase + 0.020 * max(dark, haze);
+        const float variationMax = variationMin + 0.010;
+        const float textureSupport = smoothstep(variationMin * variationMin, variationMax * variationMax, variance);
+        const float texGate = smoothstep(low.x, low.y, sigma) *
+                              (1.0 - smoothstep(cTexGate.z, cTexGate.w, sigma)) * flatGate;
 
         // Change against the previous frame (frame statistics) and the static counter of this texel.
-        const uint k0 = t.y * SIDE + t.x;
         const float l = gsBD[k0].x + gsBD[k0].y;
-        // Bright peaks are weak evidence of raised material. Give locally bright detail
-        // less relief even if it passes the texture-energy test (e.g. a specular highlight).
+        // Legacy modes treat bright peaks as potential reflections. In POM, texture
+        // support decides eligibility, and Apply still softens offsets on highlights.
         const float peak = l + clamp(gsBD[k0].y, 0.0, 0.25);
-        const float materialGate = texGate * (1.0 - smoothstep(-0.55, -0.25, peak));
+        const float materialGate = texGate * ((cFlags & RELIEF_F_TEXTURE_POM) ? textureSupport
+                                                                           : 1.0 - smoothstep(-0.55, -0.25, peak));
         const float signedChange = gsBD[k0].z;
         const float lPrev = l - signedChange;
         const float dl = abs(signedChange);
@@ -145,7 +167,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         }
 #endif
         outEdge[p] = edgeGate;
-        outG[p] = float4(applyHudGate, edgeGate * materialGate, texelChanged ? 1.0 : 0.0, SigmaEnc(sigma));
+        // Material-gated history uses flow or the current frame. Its change
+        // channel is free, so combine the two warp gates once per 2x2 block.
+        // This avoids separate red and green gathers at every POM ray probe.
+        const float surface = edgeGate * materialGate;
+        // Ease ray support in over a wider interval so small contrast changes
+        // do not switch an entire footprint on and off.
+        const float path = smoothstep(0.75, 0.90, applyHudGate) *
+                           smoothstep((cFlags & RELIEF_F_TEXTURE_POM) ? 0.82 : 0.90, 0.98, surface);
+        const float aux = (cFlags & RELIEF_F_MATERIAL_GATES) ? path : (texelChanged ? 1.0 : 0.0);
+        outG[p] = float4(applyHudGate, surface, aux, SigmaEnc(sigma));
 
         const uint area = (uint)(min(2, int(cSize.x) - 2 * p.x) * min(2, int(cSize.y) - 2 * p.y)); // pixels covered
         counts.x = edgeGate * materialGate > 0.25 ? area : 0u; // eligible texture share, HUD-protected pixels included

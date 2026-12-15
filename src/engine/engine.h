@@ -179,6 +179,7 @@ struct EngineStats {
     // plus per real frame of Analyse (timestamp medians, lagged; 0 when off or not measured).
     bool reliefActive = false;
     ReliefTier reliefTier = ReliefTier::Off;
+    bool reliefOcclusionMapping = false; // POM shader bound by the latest Apply
     std::wstring reliefNote;
     double reliefGpuMs = 0.0;
     // Anti-aliasing. aaActive: the filter is changing the image. aaMode: the mode in effect (may be lower than

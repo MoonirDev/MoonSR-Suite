@@ -42,7 +42,7 @@ enum class ReliefDebugView : uint32_t { None = 0, Height, Normals, Protection, O
 // Every field is clamped by the implementation. Ranges and defaults: research note section 7.2.
 struct ReliefSettings {
     ReliefTier tier = ReliefTier::Off;
-    float strength = 0.5f;        // master 0..1; luminance change soft-capped at about +-15 %; parallaxMaxPx of offset at 1.0
+    float strength = 0.5f;        // master 0..1; luminance soft cap 15% (up to 24% with Motion depth)
     float shading = 1.0f;         // 0..1 share of directional relief shading within `strength`
     float cavity = 1.0f;          // 0..1 share of cavity darkening within `strength`
     float parallaxMaxPx = 2.0f;   // output pixels, 0..3; ignored below Parallax
@@ -53,6 +53,7 @@ struct ReliefSettings {
     bool protectHud = true, protectEdges = true, protectCharacters = true; // characters: MotionDepth only
     bool autoDisable = true;      // stylised / menu / dark-frame / low-confidence detection
     ReliefDebugView debugView = ReliefDebugView::None; // Split = left half off, right half on (owner A/B)
+    bool occlusionMapping = false; // trace nearby texture with a confidence-weighted distance fade
     bool operator==(const ReliefSettings&) const = default;
 };
 
@@ -62,6 +63,7 @@ struct ReliefStats {              // read with a lag; never stalls the CPU
     float texturedCoverage = 0.0f; // share of pixels passing the texture and edge gates, before HUD protection, 0..1
     float meanOffsetPx = 0.0f;     // Parallax and above
     bool autoDisabled = false;
+    bool occlusionMapping = false; // most recent Apply actually bound a POM shader
     std::wstring reason;           // plain-language reason when not active or reduced; empty otherwise
     double analyseGpuMs = 0.0, applyGpuMs = 0.0; // GPU timestamp medians over recent calls
 };
@@ -74,9 +76,9 @@ public:
     virtual void SetSettings(const ReliefSettings& settings) = 0;
 
     // Once per REAL frame, on the ORIGINAL capture at game resolution, before any other stage changes it. `motion`
-    // may be null or invalid: Shading and Parallax then run without it. Returns false on failure (logged); the engine
+    // may be null or invalid. Shading, Parallax and POM then use local texture. Returns false on failure (logged); the engine
     // then skips Apply for that frame.
-    // Supplying a depth view selects shared depth. An empty shared view uses Parallax.
+    // Supplying a depth view selects shared depth. Short capture gaps can use spatial relief without history.
     virtual bool Analyse(ID3D11Texture2D* capture, const RectI& rect, const MotionFieldView* motion, int64_t qpc,
                          const MotionDepthView* depth = nullptr) = 0;
 

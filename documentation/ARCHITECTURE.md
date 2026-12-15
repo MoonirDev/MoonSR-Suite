@@ -184,11 +184,39 @@ capture field across real and generated phases. Older bridges retain their origi
 Shared depth estimation runs when Motion depth or temporal upscaling is active. A robust projective fit
 removes the dominant plane's motion. The residual estimates scene-relative inverse depth and independent motion.
 The estimator reprojects reliable depth through turns, fades confidence when motion is unreliable, and clears
-depth on cuts. Smart parallax uses the depth for displacement. ALSR uses confident depth changes to reject
+depth on cuts. Motion depth uses the fourth channel to fade in shading and displacement on surfaces
+estimated to be closer than the fitted plane. Depth is relative to the scene. A static camera can preserve
+an existing estimate but cannot establish one. When both the fitted plane and local flow are nearly stationary
+and no measured depth is available, the shader favors detailed surfaces in the lower view and tapers the
+effect near the screen borders. This can misclassify distant textures. Measured far surfaces remain protected.
+For capture gaps over 250 ms and up to 750 ms without a motion pair, the same spatial estimate uses current
+height and the existing HUD and exposure counters. A longer interruption resets history.
+The material gate rejects faint ripples, and opposing height samples strengthen cavity shading in recesses.
+Shading and Parallax remain available without depth. ALSR uses confident depth changes to reject
 history when the previous sample is likely to belong to a nearer surface. The per-pixel motion pass writes
 this history confidence alongside the original field used for later reconstruction.
 
-Motion depth uses Parallax when compatible motion or depth is unavailable.
+Occlusion mapping uses the Motion depth tier's resources. The app saves it as mode 3 and the CLI
+accepts `--relief pom`. Local detail energy and variation across a 5 by 5 neighbourhood control both
+lighting and displacement, even before motion history exists. A small patch of texture can qualify in
+an otherwise smooth scene. Low contrast in bright haze and deep shadows requires stronger evidence
+of texture. Motion-aligned material masks smooth small changes in ray support. Strong boundaries,
+moving objects and HUD masks still block displacement.
+
+POM fades lighting and displacement with confidence in scene-relative inverse depth. It checks both
+ray ends in the current and generated source frames. Without reliable translation the lower view
+serves as a soft foreground estimate. This can miss close surfaces high in the view or include distant
+ground. Screen color alone cannot establish physical distance, fog density or material properties.
+Switching modes resets the stored material masks.
+
+Apply traces signed height from +1 through the captured plane
+at zero to -1. The screen position and estimated ground direction define a bounded ray in output pixels.
+The shader brackets the first crossing at game-texel intervals and refines it inside the bracket. Small
+projections blend into a centre-height estimate. Analysis stores the combined material and
+HUD path mask in the otherwise unused change channel. Generated phases follow the frame generator's
+aligned coordinates and colour weights, with protection at both source positions and in screen space.
+If the POM shader cannot be created, the existing Motion depth shader remains available. Screen capture
+provides no hidden colour, mesh, UVs, or true surface height. Fine ridges between probes may still be missed.
 
 When the relief GPU differs from the main device, the original capture and the stage's colour input travel over
 separate size-cached cross-adapter links. A return link supplies the relief result to the rest of the pipeline. The engine

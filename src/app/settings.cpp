@@ -216,7 +216,7 @@ AppSettings LoadSettings() {
     pic.sharpen = std::clamp(ReadSignedInt(path, L"Picture", L"Sharpen", 0), 0, 400);
     s.alsrHistoryPercent = std::clamp(ReadSignedInt(path, L"Alsr", L"HistoryPercent", 85), 50, 95);
     s.reliefEnabled = ReadSignedInt(path, L"Relief", L"Enabled", 0) != 0;
-    s.reliefMode = std::clamp(ReadSignedInt(path, L"Relief", L"Mode", 0), 0, 2);
+    s.reliefMode = std::clamp(ReadSignedInt(path, L"Relief", L"Mode", 0), 0, 3);
     s.reliefStrengthPercent = std::clamp(ReadSignedInt(path, L"Relief", L"StrengthPercent", 50), 0, 100);
     s.reliefParallaxHundredths = std::clamp(ReadSignedInt(path, L"Relief", L"ParallaxPx100", 200), 0, 300);
     s.reliefDetailHundredths = std::clamp(ReadSignedInt(path, L"Relief", L"DetailPx100", 200), 75, 400);

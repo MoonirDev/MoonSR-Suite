@@ -99,6 +99,8 @@ moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_motion_ap
 moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_parallax_filtered DEFINES RELIEF_PARALLAX=1 RELIEF_FILTERED=1)
 moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_parallax_pair_filtered DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_FILTERED=1)
 moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_motion_apply_filtered DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_MOTION_DEPTH=1 RELIEF_FILTERED=1)
+moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_pom DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_MOTION_DEPTH=1 RELIEF_POM=1)
+moonsr_add_shader(relief/relief_apply_ps.hlsl       ps_5_0 g_ps_relief_pom_filtered DEFINES RELIEF_PAIR=1 RELIEF_PARALLAX=1 RELIEF_MOTION_DEPTH=1 RELIEF_FILTERED=1 RELIEF_POM=1)
 
 # --- upscaling-engineer: anti-aliasing (src/aa) ---
 # T1 spatial tier: edge mask, run-length coverage weights, neighbourhood blend, hard-edge density.

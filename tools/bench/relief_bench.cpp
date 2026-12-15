@@ -979,13 +979,13 @@ bool TimeRelief(GpuDevice& dev, uint32_t gw, uint32_t gh, uint32_t ow, uint32_t 
 
 } // namespace
 
-int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
+static int RunReliefMotionVariant(const moonsr::AdapterInfo& adapter, bool pom) {
     constexpr uint32_t W = 640, H = 352, cellPx = 8;
     constexpr Size cells{W / cellPx, H / cellPx};
     std::wstring error;
     auto dev = GpuDevice::Create(&adapter.luid, error);
     if (!dev) { printf("error: %s\n", Narrow(error).c_str()); return 1; }
-    printf("Motion depth bench | adapter %s\n", Narrow(adapter.name).c_str());
+    printf("%s bench | adapter %s\n", pom ? "Occlusion mapping" : "Motion depth", Narrow(adapter.name).c_str());
     Harness hs;
     std::string err;
     if (!hs.Init(*dev, W, H, err)) { printf("error: %s\n", err.c_str()); return 1; }
@@ -1028,6 +1028,7 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     motion.stats = cutView.Get();
     ReliefSettings rs;
     rs.tier = ReliefTier::MotionDepth;
+    rs.occlusionMapping = pom;
     rs.strength = 1.0f;
     rs.debugView = ReliefDebugView::Depth;
     hs.pass->SetSettings(rs);
@@ -1090,14 +1091,55 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
         if (!ok) ++failures;
     };
 
+    rs.debugView = ReliefDebugView::None;
+    hs.pass->SetSettings(rs);
     if (!render(nullptr, 8)) return 1;
-    check(hs.pass->Stats().tierInEffect == ReliefTier::Parallax, "falls back to Parallax without a motion field");
+    if (pom)
+        check(hs.pass->Stats().occlusionMapping && out.px != frame.img.px, "POM can use textured input without motion");
+    else
+        check(!hs.pass->Stats().active && out.px == frame.img.px, "missing motion leaves the capture unchanged");
+    rs.debugView = ReliefDebugView::Depth;
+    hs.pass->SetSettings(rs);
     upload(true, 0);
     if (!render(&motion, 12)) return 1;
+    check(hs.pass->Stats().occlusionMapping == pom, "binds the requested displacement shader");
     check(hs.pass->Stats().tierInEffect == ReliefTier::MotionDepth, "uses a supplied matching motion field");
     const double rotationError = mean(out, foreground, neutralError);
     printf("  pure yaw: mean depth-code deviation %.3f\n", rotationError);
     check(rotationError <= 1.0, "pure yaw does not invent depth");
+    rs.debugView = ReliefDebugView::None;
+    hs.pass->SetSettings(rs);
+    if (!render(&motion, 4)) return 1;
+    check(pom ? out.px != frame.img.px : out.px == frame.img.px,
+          pom ? "rotation preserves texture without measured depth" : "rotation without prior depth cannot enhance texture");
+    // A stationary textured floor must not require a camera pan to become visible.
+    hs.pass->Reset();
+    upload(false, 0, true);
+    if (!render(&motion, 12)) return 1;
+    auto delta = [&](const Image& image, const RectI& area, const Image* source = nullptr) {
+        const Image& reference = source ? *source : frame.img;
+        double sum = 0.0;
+        for (int y = area.top; y < area.bottom; ++y)
+            for (int x = area.left; x < area.right; ++x)
+                for (int c = 0; c < 3; ++c)
+                    sum += std::abs(int(image.Row(static_cast<uint32_t>(y))[4 * x + c]) -
+                                    int(reference.Row(static_cast<uint32_t>(y))[4 * x + c]));
+        return sum / (3.0 * area.Width() * area.Height());
+    };
+    constexpr RectI floorArea{160, 240, 390, 306}, upperArea{160, 30, 390, 95};
+    const double staticFloor = delta(out, floorArea);
+    check(staticFloor > 1.0 && delta(out, upperArea) == 0.0,
+          "stationary startup reveals foreground texture without embossing the upper view");
+    const auto later = QpcNow() + QpcFrequency() / 3;
+    if (!hs.pass->Analyse(hs.inTex.Get(), {0, 0, W, H}, nullptr, later) || !hs.Apply() || !hs.Read(out)) return 1;
+    check(delta(out, floorArea) > 0.85 * staticFloor && delta(out, upperArea) == 0.0,
+          "a short capture stall retains relief on a stationary floor");
+    if (!hs.pass->Analyse(hs.inTex.Get(), {0, 0, W, H}, nullptr, later + QpcFrequency()) ||
+        !hs.Apply() || !hs.Read(out)) return 1;
+    check(out.px == frame.img.px, "a long capture interruption clears relief");
+    hs.pass->Reset();
+    rs.debugView = ReliefDebugView::Depth;
+    hs.pass->SetSettings(rs);
 
     upload(false, 0);
     if (!render(&motion, 84)) return 1;
@@ -1121,16 +1163,6 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     rs.tier = ReliefTier::Parallax;
     hs.pass->SetSettings(rs);
     if (!render(&motion, 84)) return 1;
-    auto delta = [&](const Image& image, const RectI& area, const Image* source = nullptr) {
-        const Image& reference = source ? *source : frame.img;
-        double sum = 0.0;
-        for (int y = area.top; y < area.bottom; ++y)
-            for (int x = area.left; x < area.right; ++x)
-                for (int c = 0; c < 3; ++c)
-                    sum += std::abs(int(image.Row(static_cast<uint32_t>(y))[4 * x + c]) -
-                                    int(reference.Row(static_cast<uint32_t>(y))[4 * x + c]));
-        return sum / (3.0 * area.Width() * area.Height());
-    };
     const double plainChange = delta(out, independentInterior);
     const double guardedChange = delta(depthOutput, independentInterior);
     printf("  independent region mean RGB change: Parallax %.3f, Motion depth %.3f code values\n",
@@ -1142,8 +1174,8 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     const double nearPlain = delta(out, foregroundInterior), farPlain = delta(out, background);
     printf("  relative-depth relief retained: near %.3f, far %.3f\n", nearChange / std::max(nearPlain, 1e-6),
            farChange / std::max(farPlain, 1e-6));
-    check(nearChange > 0.0 && farPlain > 0.0 && farChange < 0.30 * farPlain,
-          "retains nearby rough relief and attenuates the farther surface");
+    check(nearPlain > 0.0 && nearChange >= 0.95 * nearPlain && farPlain > 0.0 && farChange == 0.0,
+          "retains nearby rough relief and leaves the far interior unchanged");
     const ReliefStats base = hs.pass->Stats();
     printf("  %ux%u GPU timestamp medians: analyse %.4f ms, apply %.4f ms (Motion depth)\n",
            W, H, cost.analyseGpuMs, cost.applyGpuMs);
@@ -1244,15 +1276,55 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
 
     rs.tier = ReliefTier::MotionDepth;
     hs.pass->SetSettings(rs);
+    // Acquire depth before stopping. A cold stationary camera has no relative depth evidence.
+    upload(false, 0);
+    if (!render(&motion, 16)) return 1;
     upload(false, 0, true);
     if (!render(&motion, 24)) return 1;
     const Image real = out;
-    bool steady = true;
+    check(delta(real, {80, 240, 160, 306}) == 0.0, "measured far depth overrides the stationary foreground hint");
+    bool steady = delta(real, foregroundInterior) > 0.0 && delta(real, background) == 0.0;
     for (const float phase : {0.25f, 0.5f, 0.75f}) {
         if (!hs.Apply(phase) || !hs.Read(out)) return 1;
+        if (out.px != real.px)
+            printf("  stationary phase %.2f: mean difference %.7f codes\n", phase, delta(out, {0, 0, W, H}, &real));
         steady &= out.px == real.px;
     }
     check(steady, "stationary generated frames match the real frame at 2x and 4x phases");
+    if (!render(&motion, 96)) return 1;
+    check(out.px == real.px, "stationary matches preserve nearby relief without gradual drift");
+
+    // Exercise the actual motion-depth shader with generator selection.
+    // Compare displacement alone, so lighting cannot conceal a disabled ray.
+    {
+        ReliefSettings displacement = rs;
+        displacement.shading = displacement.cavity = 0.0f;
+        displacement.parallaxMaxPx = 3.0f;
+        hs.pass->SetSettings(displacement);
+        Image filteredReal;
+        if (!hs.Apply(1.0f, true) || !hs.Read(filteredReal)) return 1;
+        bool stationary = delta(filteredReal, foregroundInterior) > 0.0;
+        bool exact = true;
+        for (float phase : {0.25f, 0.5f, 0.75f}) {
+            setSelection(1.0f, 0.0f, phase);
+            if (!hs.Apply(phase, true, selectionView.Get()) || !hs.Read(out)) return 1;
+            stationary &= out.px == filteredReal.px && hs.pass->Stats().occlusionMapping == pom;
+            setSelection(0.0f);
+            if (!hs.Apply(phase, true, selectionView.Get()) || !hs.Read(out)) return 1;
+            exact &= out.px == filteredReal.px;
+        }
+        check(stationary, "filtered displacement is active and stable on stationary selected phases");
+        check(exact, "low-confidence selection leaves the stationary warp intact");
+        setSelection(1.0f);
+        if (!hs.Apply(0.5f, true, selectionView.Get()) || !hs.Read(out)) return 1;
+        check(out.px != filteredReal.px && delta(out, background) == 0.0,
+              "selected displacement follows aligned height and preserves distant colour");
+        displacement.strength = 0.0f;
+        hs.pass->SetSettings(displacement);
+        if (!hs.Apply(0.5f, true, selectionView.Get()) || !hs.Read(out)) return 1;
+        check(out.px == frame.img.px, "zero strength preserves selected generated colour bit for bit");
+        hs.pass->SetSettings(rs);
+    }
 
     // Keep the analysed height and depth fixed and only vary the colour passed to Apply.
     rs.debugView = ReliefDebugView::Offset;
@@ -1284,6 +1356,13 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     check(out.px != darkened.px, "large luminance change with a valid motion pair keeps relief active");
     hs.Upload(frame.img);
 
+    upload(false, 0, true, 1.0f, 1.0f);
+    if (!render(&motion, 1)) return 1;
+    check(out.px == frame.img.px, "unreliable motion immediately suppresses stale near detail");
+    upload(false, 0);
+    if (!render(&motion, 12)) return 1;
+    check(delta(out, foregroundInterior) > 0.0, "nearby relief recovers with reliable motion");
+
     upload(false, 1);
     if (!render(&motion, 1)) return 1;
     bool noFlash = out.px == frame.img.px;
@@ -1298,7 +1377,7 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     check(mean(out, foreground, neutralError) <= 1.0, "scene cut clears depth immediately");
 
     hs.pass->Reset();
-    rs.tier = ReliefTier::Parallax;
+    rs.tier = pom ? ReliefTier::MotionDepth : ReliefTier::Parallax;
     rs.debugView = ReliefDebugView::None;
     hs.pass->SetSettings(rs);
     upload(false, 0, true);
@@ -1345,6 +1424,19 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     if (!render(&motion, 1)) return 1;
     check(delta(out, foregroundInterior) > 0.0, "borrowed HUD protection follows the relief setting");
 
+    if (pom) {
+        // Resize the capture rectangle independently of the output. A stale
+        // near mask must never be applied to the first frame at the new size.
+        if (!hs.pass->Analyse(hs.inTex.Get(), {0, 0, int(W / 2), int(H / 2)}, nullptr, QpcNow()) ||
+            !hs.Apply() || !hs.Read(out)) return 1;
+        check(out.px == frame.img.px && !hs.pass->Stats().active,
+              "a size change drops stale height and depth");
+        if (!render(&motion, 10)) return 1;
+        check(hs.pass->Stats().occlusionMapping && delta(out, foregroundInterior) > 0.0,
+              "occlusion mapping recovers when the original size returns");
+    }
+    rs.tier = ReliefTier::Parallax;
+    hs.pass->SetSettings(rs);
     // Give both inputs the same relative contrast so both present measurable texture detail.
     const auto renderMaterial = [&](float level, double& change) {
         Image input;
@@ -1370,8 +1462,173 @@ int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
     check(roughChange > 0.5 && highlightChange < 0.25 * roughChange,
           "highlight-like texture gets less relief than rough midtones without motion");
 
-    printf("Motion depth checks: %d failures\n", failures);
+    // Identical surfaces at two depths. Isolate the cavity contribution from shading and UV shifts.
+    motion.staticMask = nullptr;
+    rs.tier = ReliefTier::MotionDepth;
+    rs.autoDisable = false;
+    rs.shading = rs.parallaxMaxPx = 0.0f;
+    rs.cavity = 1.0f;
+    hs.pass->SetSettings(rs);
+    upload(false, 0);
+    Image grooves = frame.img;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            const float grain = 5.0f * std::sin(0.75f * x + 0.55f * y) + 6.0f * std::cos(0.47f * y);
+            const float trough = std::max(0.0f, std::cos(0.39f * x));
+            const auto code = static_cast<uint8_t>(std::lround(143.0f + grain - 36.0f * trough * trough));
+            std::fill_n(grooves.Row(y) + 4 * x, 3, code);
+        }
+    hs.Upload(grooves);
+    if (!render(&motion, 16)) return 1;
+    upload(false, 0, true);
+    if (!render(&motion, 16)) return 1;
+    double dip = 0.0, crest = 0.0;
+    int dips = 0, crests = 0;
+    for (int y = foregroundInterior.top; y < foregroundInterior.bottom; ++y)
+        for (int x = foregroundInterior.left; x < foregroundInterior.right; ++x) {
+            const int darkening = int(grooves.Row(y)[4 * x]) - int(out.Row(y)[4 * x]);
+            const float wave = std::cos(0.39f * x);
+            if (wave > 0.92f) { dip += darkening; ++dips; }
+            if (wave < -0.92f) { crest += darkening; ++crests; }
+        }
+    dip /= dips;
+    crest /= crests;
+    printf("  cavity darkening: groove %.3f, crest %.3f, distant %.3f codes\n", dip, crest, delta(out, background, &grooves));
+
+    check(dip > 2.3 && dip > 8.0 * crest && delta(out, background, &grooves) == 0.0,
+          "cavity enhancement concentrates in nearby grooves");
+
+    // Measure temporal error in the added signal, so the moving reflection itself is not counted as flicker.
+    rs.shading = 1.0f;
+    rs.parallaxMaxPx = 2.0f;
+    hs.pass->SetSettings(rs);
+    upload(false, 0);
+    Image smooth = frame.img;
+    std::vector<int> last(W * H);
+    // Compare a shadow, a midtone and a highlight under the same low-amplitude ripple.
+    constexpr int levels[] = {48, 118, 222};
+    double flicker[3]{}, response[3]{};
+    int samples[3]{};
+    hs.pass->Reset();
+    for (int k = 0; k < 24; ++k) {
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const float ripple = 3.0f * std::sin(0.42f * x + 0.23f * y + 0.24f * k);
+                const float noise = std::sin(1.41f * x - 0.85f * y + 1.9f * k);
+                const int band = (y < 165) ? 0 : (y < 195 ? 1 : 2);
+                const auto code = static_cast<uint8_t>(std::lround(levels[band] + ripple + noise));
+                std::fill_n(smooth.Row(y) + 4 * x, 3, code);
+            }
+        hs.Upload(smooth);
+        if (!render(&motion, 1)) return 1;
+        for (int y = foregroundInterior.top; y < foregroundInterior.bottom; ++y)
+            for (int x = foregroundInterior.left; x < foregroundInterior.right; ++x) {
+                const int added = int(out.Row(y)[4 * x]) - int(smooth.Row(y)[4 * x]);
+                int& previous = last[y * W + x];
+                if (k >= 8 && std::abs(y - 165) > 9 && std::abs(y - 195) > 9) {
+                    const int band = (y < 165) ? 0 : (y < 195 ? 1 : 2);
+                    flicker[band] += std::abs(added - previous);
+                    response[band] += std::abs(added);
+                    ++samples[band];
+                }
+                previous = added;
+            }
+    }
+    for (int b = 0; b < 3; ++b) {
+        printf("  smooth moving detail at %d: change %.4f, flicker %.4f codes\n",
+               levels[b], response[b] / samples[b], flicker[b] / samples[b]);
+        check(response[b] / samples[b] < 0.10 && flicker[b] / samples[b] < 0.10, "faint moving detail stays smooth");
+    }
+
+    if (pom) {
+        // A small textured island in a mostly smooth image must survive auto-disable.
+        // Keep the inputs identical and change only the depth metadata, including the
+        // near weight at each end of the projected ray and on the previous frame.
+        rs = ReliefSettings{};
+        rs.tier = ReliefTier::MotionDepth;
+        rs.occlusionMapping = true;
+        rs.parallaxMaxPx = rs.detailScalePx = 3.0f;
+        rs.strength = 1.0f;
+        rs.shading = rs.cavity = 0.0f;
+        hs.pass->SetSettings(rs);
+        Image island = grooves;
+        for (int y = 0; y < int(H); ++y)
+            for (int x = 0; x < int(W); ++x)
+                if (!within(float(x), float(y), background))
+                    std::fill_n(island.Row(y) + 4 * x, 3, uint8_t{126});
+        hs.Upload(island);
+        upload(false, 0, true);
+        D3D11_TEXTURE2D_DESC planeDesc = td;
+        planeDesc.ArraySize = 1;
+        ComPtr<ID3D11Texture2D> plane;
+        ComPtr<ID3D11ShaderResourceView> planeView;
+        if (FAILED(dev->Device()->CreateTexture2D(&planeDesc, nullptr, &plane)) ||
+            FAILED(dev->Device()->CreateShaderResourceView(plane.Get(), nullptr, &planeView))) return 1;
+        const MotionDepthView shared{planeView.Get(), planeView.Get(), {1.0f, 1.0f}};
+        auto surface = [&](float distance, float nearWeight, Image& result) {
+            std::vector<std::array<float, 4>> values(cells.width * cells.height, {distance, 1.0f, 0.0f, nearWeight});
+            dev->Context()->UpdateSubresource(plane.Get(), 0, nullptr, values.data(), cells.width * 16, 0);
+            hs.pass->Reset();
+            for (int i = 0; i < 12; ++i)
+                if (!hs.pass->Analyse(hs.inTex.Get(), {0, 0, W, H}, &motion, QpcNow(), &shared)) return false;
+            return hs.Apply(0.5f, true) && hs.Read(result);
+        };
+        Image closeSurface, distantSurface;
+        if (!surface(0.8f, 1.0f, closeSurface) || !surface(-0.8f, 0.0f, distantSurface)) return 1;
+        const double warp = delta(closeSurface, background, &island);
+        printf("  isolated texture warp %.4f, smooth %.4f codes\n", warp, delta(closeSurface, foreground, &island));
+        check(warp > 0.01 && island.px == distantSurface.px, "near displacement stays active and distant pixels remain exact");
+        check(delta(closeSurface, foreground, &island) == 0.0, "flat pixels beside nearby texture stay exact");
+
+        Image middle;
+        if (!surface(0.085f, 0.0f, middle)) return 1;
+        const double partial = delta(middle, background, &island);
+        check(partial > 0.0 && partial < warp, "intermediate distance fades rather than snapping");
+
+        // Lighting can emboss a broad reflection even when there is too little
+        // structure for displacement. Keep a genuine textured patch in view.
+        rs.shading = rs.cavity = 1.0f;
+        hs.pass->SetSettings(rs);
+        for (int y = 0; y < int(H); ++y)
+            for (int x = 0; x < int(W); ++x) {
+                if (within(float(x), float(y), background)) continue;
+                const float u = (x - 288.0f) / 8.0f, v = (y - 180.0f) / 16.0f;
+                const auto code = static_cast<uint8_t>(std::lround(105.0f + 8.0f * std::exp(-0.5f * (u * u + v * v))));
+                std::fill_n(island.Row(y) + 4 * x, 3, code);
+            }
+        hs.Upload(island);
+        if (!surface(0.8f, 1.0f, closeSurface)) return 1;
+        check(delta(closeSurface, foreground, &island) == 0.0 && delta(closeSurface, background, &island) > 0.5,
+              "a smooth reflection stays exact beside illuminated nearby grooves");
+
+        // Compare washed-out detail, shadow noise and visible grooves at the
+        // same known near depth. A far image must also bypass lighting.
+        if (!surface(-0.8f, 0.0f, distantSurface)) return 1;
+        check(distantSurface.px == island.px, "distant pixels bypass lighting and warp");
+        auto contrast = [&](float base, float gain) {
+            Image sample = grooves;
+            for (int y = 0; y < int(H); ++y)
+                for (int x = 0; x < int(W); ++x) {
+                    const auto code = std::clamp(std::lround(base + gain * (int(grooves.Row(y)[4*x]) - 125)), 0L, 255L);
+                    std::fill_n(sample.Row(y) + 4*x, 3, static_cast<uint8_t>(code));
+                }
+            hs.Upload(sample);
+            if (!surface(0.8f, 1.0f, closeSurface)) return -1.0;
+            return delta(closeSurface, foregroundInterior, &sample);
+        };
+        const double fog = contrast(195, 0.12f), shadow = contrast(27, 0.04f), dim = contrast(58, 0.45f);
+        printf("  near fog %.4f, deep shadow %.4f, dark grooves %.4f codes\n", fog, shadow, dim);
+        check(fog >= 0 && fog < 0.05 && shadow >= 0 && shadow < 0.05 && dim > 0.5,
+              "low-contrast haze and shadow noise stay quiet while dark grooves remain visible");
+    }
+
+    printf("%s checks: %d failures\n", pom ? "Occlusion mapping" : "Motion depth", failures);
     return failures == 0 ? 0 : 1;
+}
+
+int RunReliefMotionBench(const moonsr::AdapterInfo& adapter) {
+    const int baseline = RunReliefMotionVariant(adapter, false);
+    return baseline | RunReliefMotionVariant(adapter, true);
 }
 
 // Real-content check: one image (e.g. an owner screenshot) through the real ReliefPass. 24 identical frames (a static

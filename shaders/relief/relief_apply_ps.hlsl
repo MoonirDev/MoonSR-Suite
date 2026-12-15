@@ -38,11 +38,13 @@ cbuffer ReliefApplyCB : register(b0)
     uint   aHasHistory;
     uint   aHasDepthHistory;
     uint   aHasSelection;
+    uint   aProtectHud;
+    uint   aHasDepth;
 };
 
 Texture2D<float4>      srcTex   : register(t0);
 Texture2D<float>       hTex     : register(t1);
-Texture2D<float4>      pTex     : register(t2); // half-size gates (hud, edge * tex, changed, SigmaEnc(sigma))
+Texture2D<float4>      pTex     : register(t2); // half-size gates (hud, edge * tex, change or path mask, SigmaEnc(sigma))
 ByteAddressBuffer      state    : register(t3);
 Texture2DArray<float4> flowTex  : register(t4);
 #ifdef RELIEF_MOTION_DEPTH
@@ -106,7 +108,11 @@ float FlowProtection(int2 cell, float4 backward)
 #endif
 
 #ifdef RELIEF_PARALLAX
+#ifdef RELIEF_POM
+static const float kWarpSurfaceMin = 0.84;
+#else
 static const float kWarpSurfaceMin = 0.9;
+#endif
 
 // Fetch towards the point from which a raised texel would have projected. For an assumed facing wall
 // that is towards the centre, and for an assumed floor it is down, away from the estimated horizon.
@@ -115,6 +121,88 @@ bool WarpStopped(Texture2D<float4> gates, float2 uv)
     return any(gates.GatherRed(linClamp, uv) < 0.75) || any(gates.GatherGreen(linClamp, uv) < kWarpSurfaceMin);
 }
 
+#ifdef RELIEF_POM
+#include "relief_pom.hlsli"
+
+// Check both sides of the ray including the final bilinear support. Each
+// half-size gate spans two game pixels. The centre gather bridges the outer
+// gathers when a long ray crosses three half-size texels.
+float PomPath(Texture2D<float4> gates, float2 centre, float2 extent)
+{
+    const float4 nearEnd = gates.GatherBlue(linClamp, centre + extent);
+    const float4 farEnd = gates.GatherBlue(linClamp, centre - extent);
+    float4 cover = min(min(nearEnd, farEnd), gates.GatherBlue(linClamp, centre));
+    // Include intermediate support on oblique rays. Vertical floor rays
+    // already cover every intervening column with the three gathers.
+    [branch] if (extent.x != 0.0 && extent.y != 0.0) {
+        cover = min(cover, gates.GatherBlue(linClamp, centre + 0.5 * extent));
+        cover = min(cover, gates.GatherBlue(linClamp, centre - 0.5 * extent));
+    }
+    return min(min(cover.x, cover.y), min(cover.z, cover.w));
+}
+
+float2 PomOffset(float2 local, float2 current, float2 previous, bool generated, float share,
+                 float h, float2 gradient, float protection, float depthGain, float groundHint)
+{
+    const float2 halfSize = 0.5 * aContent.zw;
+    const float2 fromCentre = local - halfSize;
+    const float groundY = saturate(fromCentre.y / halfSize.y);
+    const float groundBlend = saturate(smoothstep(0.0, 0.35, groundY) + groundHint);
+    const float2 view = lerp(-fromCentre / length(halfSize), float2(0.0, groundY), groundBlend);
+    const float detail = smoothstep(0.10, 0.40, length(gradient));
+    float2 ray = view * (1.44 * depthGain * (1.0 - 0.40 * detail));
+    ray *= (aParallaxPx * protection) * rsqrt(max(1.0, dot(ray, ray)));
+    const float2 extent = ray / aContent.zw;
+    const float2 pixels = abs(extent * aGameSize);
+    const float travel = max(pixels.x, pixels.y);
+    if (!(travel > 0.01 && travel <= 3.01 && abs(h) <= 1.0)) return 0.0;
+    const float2 pad = abs(extent) + 0.5 * max(aGameTexel, rcp(aContent.zw));
+    if (any(min(current, 1.0 - current) < pad)) return 0.0;
+    float mask = PomPath(pTex, current, extent);
+    [branch] if (generated) {
+        const float2 screen = local / aContent.zw;
+        // Both frames use the POM path mask even without measured depth.
+        if (any(min(previous, 1.0 - previous) < pad) ||
+            any(min(screen, 1.0 - screen) < pad)) return 0.0;
+        mask = min(mask, PomPath(prevP, previous, extent));
+        // Reuse the aligned guards if the phase stayed at the same texel.
+        [branch] if (any(abs(current - screen) > 1e-7) || any(abs(previous - screen) > 1e-7))
+            mask = min(mask, min(PomPath(pTex, screen, extent), PomPath(prevP, screen, extent)));
+    }
+    // Protect discontinuities and moving occluders, independent of whether
+    // the surface lies in front of or behind the fitted plane.
+    [branch] if (aHasDepth != 0 && mask > 0.0) {
+        const float2 scale = aGameSize * aCellInv / float2(aCells);
+        const float4 high = motionDepth.SampleLevel(linClamp, (current + extent) * scale, 0);
+        const float4 low = motionDepth.SampleLevel(linClamp, (current - extent) * scale, 0);
+        float jump = abs(high.x - low.x) * min(high.y, low.y);
+        float moving = max(high.z, low.z);
+        float farTip = max((1.0 - smoothstep(0.0, 0.08, high.x)) * high.y,
+                           (1.0 - smoothstep(0.0, 0.08, low.x)) * low.y);
+        if (generated && aHasDepthHistory != 0) {
+            const float4 oldHigh = prevDepth.SampleLevel(linClamp, (previous + extent) * scale, 0);
+            const float4 oldLow = prevDepth.SampleLevel(linClamp, (previous - extent) * scale, 0);
+            jump = max(jump, abs(oldHigh.x - oldLow.x) * min(oldHigh.y, oldLow.y));
+            // Stop a generated ray if either source ends on a reliable far cell.
+            farTip = max(farTip, max((1.0 - smoothstep(0.0, 0.08, oldHigh.x)) * oldHigh.y,
+                                     (1.0 - smoothstep(0.0, 0.08, oldLow.x)) * oldLow.y));
+            moving = max(moving, max(oldHigh.z, oldLow.z));
+        }
+        mask *= (1.0 - smoothstep(0.15, 0.65, jump)) * (1.0 - smoothstep(0.25, 0.65, farTip));
+        if (aProtectCharacters != 0) mask *= 1.0 - smoothstep(0.10, 0.55, moving);
+    }
+    [branch] if (mask <= 0.0) return 0.0;
+    const float span = travel * mask;
+    // The centre estimate is enough below a fraction of a game pixel.
+    float z = h;
+    [branch] if (span > 0.25) {
+        const uint steps = span > 2.0 ? 3u : (span > 1.0 ? 2u : 1u);
+        const float hit = PomFirstHit(current, previous, extent * mask, generated, share, h, steps, span);
+        z = lerp(h, hit, smoothstep(0.25, 0.60, span));
+    }
+    return ray * (mask * z);
+}
+#else
 float2 ParallaxOffset(float2 local, float2 uv, float2 prevUv, bool generated, float h, float2 gradient,
                       float protection, float depthGain, float groundHint, float curvature, float2 tapScale)
 {
@@ -191,6 +279,7 @@ float2 ParallaxOffset(float2 local, float2 uv, float2 prevUv, bool generated, fl
     }
     return accepted;
 }
+#endif
 
 float3 SampleParallax(float3 source, float2 pixel, float2 offset)
 {
@@ -202,7 +291,13 @@ float3 SampleParallax(float3 source, float2 pixel, float2 offset)
     const float blend = 0.55 - 0.14 * saturate(footprint - 0.5);
     return lerp(source, shifted, blend);
 #else
+#ifdef RELIEF_POM
+    // Partial coverage at steep lips prevents isolated first-hit changes
+    // from swapping a dark recess for a full bright texel in one frame.
+    return lerp(source, shifted, 1.0 - 0.19 * smoothstep(0.45, 1.6, length(offset)));
+#else
     return shifted;
+#endif
 #endif
 }
 #if defined(RELIEF_PAIR) && defined(RELIEF_FILTERED)
@@ -287,10 +382,22 @@ float4 main(VsOut i) : SV_Target
     const float2 prevUv = previous * aGameTexel;
     const float2 t = aGameTexel * aTapPx;
     float4 prot = ReadProtection(pTex, uv);
+    const float fade = asfloat(state.Load(RST_FADE));
+#ifdef RELIEF_MOTION_DEPTH
+    // Pair recovery can only reduce the current mask. Skip history and depth
+    // gathers on protected pixels before the more expensive per-phase work.
+    [branch] if ((aDebug == DBG_NONE || aDebug == DBG_SPLIT) &&
+                 (prot.y <= 0.10 || prot.x * motionProtection * fade <= 0.0)) return src;
+#endif
 #ifdef RELIEF_PAIR
     if (generated || (aHasHistory != 0 && aHasMotion != 0 && motionProtection > 0.0)) {
         const float2 old = ReadProtection(prevP, prevUv).xy;
-        const float2 recovering = min(prot.xy, lerp(prot.xy, old, 0.35 * motionProtection));
+        float2 recovering = min(prot.xy, lerp(prot.xy, old, 0.35 * motionProtection));
+#ifdef RELIEF_POM
+        // Average only matching material support. HUD and edge rejection
+        // remain conservative when one side loses the surface.
+        recovering.y = lerp(prot.y, min(old.y, prot.y + 0.12), 0.5 * motionProtection);
+#endif
         if (generated) {
             // Keep the stricter HUD mask. Let the surface strength approach the newest frame's strength.
             prot.x = min(old.x, prot.x);
@@ -305,36 +412,78 @@ float4 main(VsOut i) : SV_Target
     }
 #endif
     prot.w = prot.x * prot.y * motionProtection;
-    const float fade = asfloat(state.Load(RST_FADE));
     float depthGain = 1.0, groundHint = 0.0, depthProtection = 1.0;
 #ifdef RELIEF_MOTION_DEPTH
     // Small sampling shifts are particularly visible on highlights. Roll off the depth boost and
     // displacement across bright tones so changing flow does not make shiny detail shimmer.
     const float luminance = dot(src.rgb, kRec709);
     const float bright = aSrcLinear ? smoothstep(0.45, 0.85, luminance) : smoothstep(0.70, 0.93, luminance);
-    const float2 cellUv = g * aCellInv / float2(aCells);
-    float4 depth = motionDepth.SampleLevel(linClamp, cellUv, 0);
-    if (generated && aHasDepthHistory != 0) {
-        const float4 old = prevDepth.SampleLevel(linClamp, previous * aCellInv / float2(aCells), 0);
-        depth.xy = lerp(old.xy, depth.xy, aPhase);
-        depth.z = max(old.z, depth.z);
-        depth.w = lerp(old.w, depth.w, aPhase);
+    float4 depth = float4(0.0, 0.0, 0.0, 1.0);
+    [branch] if (aHasDepth != 0) {
+        const float2 cellUv = g * aCellInv / float2(aCells);
+        depth = motionDepth.SampleLevel(linClamp, cellUv, 0);
+        if (generated && aHasDepthHistory != 0) {
+            const float4 old = prevDepth.SampleLevel(linClamp, previous * aCellInv / float2(aCells), 0);
+            depth.xy = lerp(old.xy, depth.xy, aPhase);
+            depth.z = max(old.z, depth.z);
+            depth.w = lerp(old.w, depth.w, aPhase);
+        }
+        const float4 nearby = motionDepth.GatherRed(linClamp, cellUv);
+        const float boundary = max(max(nearby.x, nearby.y), max(nearby.z, nearby.w)) -
+                               min(min(nearby.x, nearby.y), min(nearby.z, nearby.w));
+        depthProtection = 1.0 - depth.y * smoothstep(0.15, 0.65, boundary);
+        if (aProtectCharacters != 0) {
+            const float4 moving = motionDepth.GatherBlue(linClamp, cellUv);
+            depthProtection *= 1.0 - max(depth.z, max(max(moving.x, moving.y), max(moving.z, moving.w)));
+        }
+        const float gx = 0.5 * (nearby.y + nearby.z - nearby.x - nearby.w);
+        const float gy = 0.5 * (nearby.x + nearby.y - nearby.z - nearby.w);
+        groundHint = 0.3 * (1.0 - bright) * depth.y * smoothstep(0.025, 0.2, abs(gy) - abs(gx)) *
+                     smoothstep(0.0, 0.2, local.y / aContent.w - 0.5);
     }
-    const float4 nearby = motionDepth.GatherRed(linClamp, cellUv);
-    const float boundary = max(max(nearby.x, nearby.y), max(nearby.z, nearby.w)) -
-                           min(min(nearby.x, nearby.y), min(nearby.z, nearby.w));
-    depthProtection = (1.0 - depth.w) * (1.0 - depth.y * smoothstep(0.15, 0.65, boundary));
-    if (aProtectCharacters != 0) {
-        const float4 moving = motionDepth.GatherBlue(linClamp, cellUv);
-        depthProtection *= 1.0 - max(depth.z, max(max(moving.x, moving.y), max(moving.z, moving.w)));
-    }
-    const float gx = 0.5 * (nearby.y + nearby.z - nearby.x - nearby.w);
-    const float gy = 0.5 * (nearby.x + nearby.y - nearby.z - nearby.w);
-    groundHint = 0.3 * (1.0 - bright) * depth.y * smoothstep(0.025, 0.2, abs(gy) - abs(gx)) *
-                 smoothstep(0.0, 0.2, local.y / aContent.w - 0.5);
-    depthGain = (1.0 + 0.35 * depth.x * depth.y * (1.0 - bright)) * (1.0 - 0.5 * bright);
     if (aDebug == DBG_DEPTH)
         return float4(lerp((0.5 + 0.5 * depth.x * depth.y).xxx, float3(1.0, 0.0, 0.0), 1.0 - depthProtection), src.a);
+#ifndef RELIEF_POM
+    // With no translational baseline, use perspective only as a foreground hint.
+    // Avoid the screen margins where fixed controls are common. Measured depth
+    // retains priority, including a measured far surface after the camera stops.
+    const float2 margin = min(uv, 1.0 - uv);
+    const float foreground = smoothstep(0.38, 0.66, uv.y) *
+                             smoothstep(0.025, 0.105, min(margin.x, margin.y));
+    depth.w *= lerp(foreground, 1.0, saturate(4.0 * depth.y));
+    depthGain = (1.0 + 0.35 * depth.x * depth.y * (1.0 - bright)) * (1.0 - 0.5 * bright);
+    depthProtection *= depth.w;
+#else
+    // A reliable fit can reject distant detail anywhere on screen. With no
+    // translation, use a soft perspective prior, never a stale near weight.
+    const float spatial = smoothstep(0.37, 0.60, uv.y);
+    const float measured = smoothstep(0.015, 0.145, depth.x);
+    depthProtection *= lerp(spatial, measured, smoothstep(0.08, 0.55, depth.y));
+    depthGain = 1.0 - 0.5 * bright;
+    // At the margins static overlays are hard to distinguish from a floor
+    // when the camera stops. Require support on both sides of a possible
+    // glyph or panel. Use screen coordinates even on generated frames.
+    [branch] if (aProtectHud != 0) {
+        const float2 screen = local / aContent.zw;
+        const float2 edge = min(screen, 1.0 - screen);
+        const float room = min(edge.x, edge.y);
+        const float corner = max(edge.x, screen.y * 0.6);
+        const float safe = smoothstep(0.04, 0.075, room) * smoothstep(0.12, 0.17, corner);
+        float support = 1.0;
+        // Dense toolbars generally occupy the top or bottom, not the
+        // entire side of the image. Preserve broad textured side walls.
+        [branch] if (edge.y < 0.155) {
+            const float2 r = 4.0 * aGameTexel;
+            const float left = pTex.SampleLevel(linClamp, screen - float2(r.x, 0.0), 0).z;
+            const float right = pTex.SampleLevel(linClamp, screen + float2(r.x, 0.0), 0).z;
+            const float top = pTex.SampleLevel(linClamp, screen - float2(0.0, r.y), 0).z;
+            const float bottom = pTex.SampleLevel(linClamp, screen + float2(0.0, r.y), 0).z;
+            support = lerp(smoothstep(0.25, 0.80, min(min(left, right), min(top, bottom))),
+                           1.0, smoothstep(0.140, 0.155, edge.y));
+        }
+        depthProtection *= safe * support;
+    }
+#endif
 #else
     if (aDebug == DBG_DEPTH) return float4(0.5, 0.5, 0.5, src.a);
 #endif
@@ -362,7 +511,14 @@ float4 main(VsOut i) : SV_Target
     // shadow on the opposite edge.
     const float shade = ReliefTanh(-aBump * dot(float2(dhx, dhy), aLight.xy));
     const float neighbourHeight = 0.25 * (hA + hB + hC + hD);
-    const float cavity = max(0.0, neighbourHeight - h0);
+    float cavity = max(0.0, neighbourHeight - h0);
+#ifdef RELIEF_MOTION_DEPTH
+    // A dark local minimum with support on opposite sides is a better recess cue
+    // than a single bright neighbour. Reuse the lighting taps and keep the same soft cap.
+    const float basin = max(min(hA, hD), min(hB, hC)) - h0;
+    const float recess = smoothstep(0.02, 0.24, min(-h0, basin));
+    cavity *= 1.0 + 0.85 * recess;
+#endif
 
     if (aDebug == DBG_HEIGHT) return float4((0.5 + 0.5 * h0).xxx, src.a);
     if (aDebug == DBG_NORMALS) return float4(0.5 + 0.5 * n, src.a);
@@ -376,6 +532,10 @@ float4 main(VsOut i) : SV_Target
         const float2 tapScale = aGameSize / (aTapPx * aContent.zw);
         const float2 gradient = float2(dhx, dhy) * tapScale;
         const float warpProtection = prot.x * smoothstep(kWarpSurfaceMin, 1.0, prot.y) * depthProtection * motionProtection * fade;
+#ifdef RELIEF_POM
+        offset = PomOffset(local, heightUv, prevHeightUv, generated, currentShare, h0, gradient,
+                           warpProtection, depthGain, groundHint);
+#else
         // The generator already interpolated fine detail. Use the local height average for most of the
         // displacement after generation, while retaining the centre estimate for lighting and cavity.
 #ifdef RELIEF_FILTERED
@@ -385,6 +545,7 @@ float4 main(VsOut i) : SV_Target
 #endif
         offset = ParallaxOffset(local, uv, prevUv, generated, warpHeight, gradient, warpProtection, depthGain,
                                 groundHint, neighbourHeight - h0, tapScale);
+#endif
         if (any(offset != 0.0) && aDebug != DBG_OFFSET)
             colour.rgb = SampleParallax(src.rgb, i.pos.xy, offset);
     }
