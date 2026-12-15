@@ -164,7 +164,7 @@ struct Engine::Impl {
             antialiasing.mode != AaMode::Off || parallax.tier != ReliefTier::Off ||
             (gen.mode == FrameGenMode::Auto ? gen.targetFps != 0 : gen.multiplier > 1)) return false;
         if (!scaling.enabled) return true;
-        if (scaling.scaler == ScalerKind::MoonALSR) return false;
+        if (IsTemporalScaler(scaling.scaler)) return false;
         return std::find(order.stages.begin(), order.stages.end(), PipelineStage::NeuralRendering) <
                std::find(order.stages.begin(), order.stages.end(), PipelineStage::Upscaling);
     }
@@ -1927,7 +1927,10 @@ struct Engine::Impl {
         }
         bool haveAppliedOrder = false, lastUpscaleFirst = false;
         bool haveFgInputMode = false, lastFgPreScaled = false;
-        ScaleSettings lastUpscaleSettings;
+        bool nativeV3 = false;
+        ScaleSettings lastUpscaleSettings, scheduledScale;
+        AlsrSettings scheduledAlsr;
+        FrameGenConfig scheduledFg;
         PipelineOrder appliedOrder;
         ScreenShaderStack screenShaderSettings;
 
@@ -1965,6 +1968,13 @@ struct Engine::Impl {
                 overlayEnabled = liveFrameCounter;
             }
 
+            // A deferred real frame and all generated slots use the same scaler.
+            if (pendingIndex < pendingCount) {
+                settings = scheduledScale;
+                alsrSettings = scheduledAlsr;
+                fgCfg = scheduledFg;
+            }
+            alsrSettings.v3 = settings.enabled && settings.scaler == ScalerKind::MoonSRV3;
             ApplyScreenShaderSettings(screenShaderSettings);
 
             // The generator's lifetime follows the REQUESTED multiplier. The effective multiplier is decided once
@@ -1993,7 +2003,7 @@ struct Engine::Impl {
                 raiseStreak = 0;
                 fgRunningLate = false;
             }
-            const bool wantAlsr = settings.enabled && settings.scaler == ScalerKind::MoonALSR && !alsrFailed;
+            const bool wantAlsr = settings.enabled && IsTemporalScaler(settings.scaler) && !alsrFailed;
             alsrSettings.sharpness = settings.sharpness;
             alsrProtectHud = fgCfg.settings.hudProtection;
             if (fgWanted && !fg && !fgCreateFailed) {
@@ -2012,19 +2022,22 @@ struct Engine::Impl {
                 !wantAlsr && reliefSettings.tier == ReliefTier::Off && !(aaSettings.mode == AaMode::Temporal) &&
                 !(neural && neural->SupportsSharedMotion());
             if (fg) fg->SetSettings(runtimeFgSettings);
+            if (alsr && pendingIndex >= pendingCount && haveAppliedOrder &&
+                lastUpscaleSettings.scaler != settings.scaler) ReleaseAlsr();
             if (wantAlsr && !alsr) {
                 std::wstring alsrError;
                 alsr = AlsrUpscaler::Create(*device, alsrError);
                 if (!alsr) {
                     alsrFailed = true;
-                    MSR_LOG_ERROR(L"MoonSR v2 (temporal upscaler) unavailable ({}); using Lanczos-3 instead", alsrError);
+                    MSR_LOG_ERROR(L"MoonSR temporal upscaler unavailable ({}); using Lanczos-3 instead", alsrError);
                 } else {
-                    MSR_LOG_INFO(L"MoonSR v2 (temporal upscaler) active");
+                    MSR_LOG_INFO(L"MoonSR temporal upscaler active");
                 }
             } else if (!wantAlsr && alsr && pendingIndex >= pendingCount) {
                 ReleaseAlsr();
             }
-            const bool useAlsr = wantAlsr && alsr;
+            if (!alsrSettings.v3) nativeV3 = false;
+            bool useAlsr = wantAlsr && alsr && !nativeV3;
             if (!fg) activeMultiplier = 1;
             // Load order: is upscaling placed before frame generation?
             order = Engine::NormalizeOrder(order);
@@ -2092,6 +2105,7 @@ struct Engine::Impl {
             const bool upscaleFirst = orderUpscaleFirst && settings.enabled;
             // Finish the old schedule first, then discard history before changing the generator's input.
             if (pendingIndex >= pendingCount && (!haveAppliedOrder || lastUpscaleFirst != upscaleFirst ||
+                                                 lastUpscaleSettings.scaler != settings.scaler ||
                                                  (upscaleFirst && lastUpscaleSettings != settings))) {
                 if (haveAppliedOrder && fg) { fg->Reset(); fgHasHistory = false; }
                 if (haveAppliedOrder && alsr) alsr->Reset();
@@ -2335,7 +2349,8 @@ struct Engine::Impl {
                     if (!p.real) stats.generatedPresented++;
                 }
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
-                                  : (settings.scaler == ScalerKind::MoonALSR && !pendingAlsr && !pendingAlsrAfterNeural && !(useAlsr && pendingPreScaled)) ? L"Lanczos-3 (MoonSR v2 not active)"
+                                  : nativeV3 ? L"MoonSR v3 (native 1:1)"
+                                  : (IsTemporalScaler(settings.scaler) && !pendingAlsr && !pendingAlsrAfterNeural && !(useAlsr && pendingPreScaled)) ? L"Lanczos-3 (temporal upscaler not active)"
                                   : ScalePass::ScalerName(settings.scaler);
             } else {
             {
@@ -2401,6 +2416,16 @@ struct Engine::Impl {
                 aaRealFrame = true;
                 aaFrameQpc = frame.captureQpc;
                 lastInputSize = {static_cast<uint32_t>(frame.contentRect.Width()), static_cast<uint32_t>(frame.contentRect.Height())};
+                if (alsrSettings.v3) {
+                    const auto dest = ScalePass::ComputeDestRect(lastInputSize, presenter->BackBufferSize(), settings.fit);
+                    const bool native = dest.Width() == frame.contentRect.Width() && dest.Height() == frame.contentRect.Height();
+                    if (native != nativeV3) {
+                        if (alsr) alsr->Reset();
+                        if (alsrMotion) alsrMotion->Reset();
+                        nativeV3 = native;
+                    }
+                    useAlsr = wantAlsr && alsr && !nativeV3;
+                }
                 ID3D11Texture2D* pipelineTexture = frame.texture;
                 RectI pipelineRect = frame.contentRect;
                 if (splitView) RenderSplitRaw(frame.texture, frame.contentRect);
@@ -2557,6 +2582,14 @@ struct Engine::Impl {
                         pendingNeuralDone = captureNeuralDone;
                         pendingReliefDone = reliefDone;
                         pendingAaDone = aaDone;
+                        scheduledScale = settings;
+                        scheduledAlsr = alsrSettings;
+                        scheduledFg = fgCfg;
+                    } else if (alsrSettings.v3 && preScaledNow) {
+                        // Reuse the reconstruction if generation rejected this capture.
+                        pipelineTexture = fgInput;
+                        pipelineRect = fgRect;
+                        capturePreScaled = true;
                     } else if (aaDone && !aaDoneBeforePush && WantsAaMotion() &&
                                (capturePreScaled || (!preScaledNow && aaBeforeUp)) && aa->Stats().historyFrames > 0) {
                         // This AA output also fits the direct path. Keep the real frame and its Temporal history
@@ -2765,7 +2798,8 @@ struct Engine::Impl {
                 stats.framesDropped += frame.droppedBefore;
                 if (ps == PresentStatus::Ok) stats.framesPresented++;
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
-                                  : (settings.scaler == ScalerKind::MoonALSR && !directAlsr) ? L"Lanczos-3 (MoonSR v2 not active)"
+                                  : nativeV3 ? L"MoonSR v3 (native 1:1)"
+                                  : (IsTemporalScaler(settings.scaler) && !directAlsr) ? L"Lanczos-3 (temporal upscaler not active)"
                                   : ScalePass::ScalerName(settings.scaler);
             } else if (cs == CaptureStatus::TargetLost) {
                 exitError = L"The captured window was closed or can no longer be captured.";
@@ -2861,8 +2895,8 @@ struct Engine::Impl {
                 stats.frameGenAcceleration = fg && fgWanted ? fg->Acceleration() : FrameGenAcceleration::None;
                 stats.alsrActive = directAlsr || pendingAlsr || pendingAlsrAfterNeural || (useAlsr && pendingPreScaled);
                 stats.alsrNote.clear();
-                if (settings.enabled && settings.scaler == ScalerKind::MoonALSR && alsrFailed)
-                    stats.alsrNote = L"MoonSR v2 could not start on this GPU (see the log). Lanczos-3 is used instead.";
+                if (settings.enabled && IsTemporalScaler(settings.scaler) && alsrFailed && !nativeV3)
+                    stats.alsrNote = L"MoonSR temporal upscaler could not start on this GPU (see the log). Lanczos-3 is used instead.";
                 if (relief) {
                     const ReliefStats rs = relief->Stats();
                     stats.reliefActive = rs.active;
@@ -3010,7 +3044,7 @@ std::vector<ScalerDesc> Engine::ListScalers() {
     auto list = ScalePass::ListScalers();
     // Moon ALSR is not a ScalePass shader; the engine provides it.
     for (auto& s : list)
-        if (s.kind == ScalerKind::MoonALSR) s.available = true;
+        if (IsTemporalScaler(s.kind)) s.available = true;
     return list;
 }
 

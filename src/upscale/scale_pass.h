@@ -21,8 +21,13 @@ enum class ScalerKind : uint32_t {
     MoonSRSpatial, // MoonSR custom spatial upscaler
     MoonALSR,      // "MoonSR v2" in the UI: image-based temporal reconstruction (internal name Moon ALSR). Not a
                    // ScalePass shader: the engine runs AlsrUpscaler for it; ScalePass itself falls back to Lanczos-3.
+    MoonSRV3, // Temporal reconstruction handled by AlsrUpscaler.
     Count
 };
+
+constexpr bool IsTemporalScaler(ScalerKind kind) {
+    return kind == ScalerKind::MoonALSR || kind == ScalerKind::MoonSRV3;
+}
 
 enum class FitMode : uint32_t {
     Fit = 0, // preserve aspect ratio, letterbox / pillarbox

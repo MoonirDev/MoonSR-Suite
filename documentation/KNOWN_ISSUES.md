@@ -7,6 +7,12 @@ Version 1.1.3 remembers closed messages across restarts; 1.1.4 provides a Restor
 
 ## MoonSR temporal upscaling (experimental)
 
+- On two 720p to 1080p test sequences (House and Forest), V3 Delta lowered perceptual error
+  (LPIPS) by 2.24% against native and 2.10% against supersampled frames compared with Harbor.
+  Motion-compensated error rose by 0.36% and 0.39% respectively. Results vary by scene.
+  In separate Bistro and Metro replay tests on RTX 5060 and 3050, Delta required 22–26% more GPU
+  time than Harbor. Manual sharpening disables Delta's finishing passes.
+
 - The capture path receives composited frames without engine depth, motion vectors or camera jitter.
   Still scenes supply no new subpixel samples. Rotation, zoom, thin geometry and HUD elements remain
   weak points in the synthetic baseline.
@@ -20,7 +26,7 @@ Version 1.1.3 remembers closed messages across restarts; 1.1.4 provides a Restor
 - HUD edges can still show faint dark halos while the camera moves (reduced 2026-11-28; still-camera case fixed).
 - On 720p TAA input MoonSR trails bicubic by 0.15-0.25 dB with more error flicker (three scenes).
 
-## Smart parallax (experimental)
+## Smart parallax
 
 - The effect estimates surface detail from SDR colour and can read differently by game or material. Static shots
   can show almost no difference between Shading and Parallax.
@@ -197,7 +203,7 @@ Still open:
   run on AMD or Intel matrix hardware. Builds without the Vulkan SDK do not contain it. The first use in a session can hitch briefly.
 - Frame generation on another GPU above 50% flow scale uses a faster motion search. Repeating patterns and HUD areas can be slightly
   worse than at 50% or on a single GPU (synthetic tests; held-out real frames are equal on average).
-- On a single GPU, frame generation's hardware acceleration is not used while MoonSR v2, temporal anti-aliasing or Smart parallax
+- On a single GPU, frame generation's hardware acceleration is not used while MoonSR v2 or v3, temporal anti-aliasing or Smart parallax
   is on, because they read the same motion. No bar is shown then.
 - If MoonSR is killed while the lock screen or a UAC prompt is up, its cursor guard (a second MoonSR.exe) can stay for a while and
   hold up an update until the desktop is back.

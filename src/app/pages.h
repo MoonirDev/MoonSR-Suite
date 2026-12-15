@@ -102,7 +102,7 @@ struct AppUi {
     ui::ToggleSwitch *aa = nullptr, *aaProtectText = nullptr, *aaProtectHud = nullptr;
     ui::ComboBox *aaMode = nullptr, *aaQuality = nullptr;
     ui::Slider *aaStrength = nullptr;
-    // Smart parallax (experimental)
+    // Smart parallax
     ui::InfoBar *reliefDev = nullptr, *reliefNote = nullptr, *reliefModeNote = nullptr;
     ui::ToggleSwitch *relief = nullptr, *reliefSplit = nullptr;
     ui::ComboBox* reliefMode = nullptr;  // item data: 0 Shading, 1 Parallax, 2 Motion depth, 3 Occlusion mapping

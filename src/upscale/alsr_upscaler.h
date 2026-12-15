@@ -69,6 +69,7 @@ struct AlsrSettings {
     bool persistentHud = false;
     bool robustHistory = false; // experimental thin-feature locks and instability weighting
     AlsrSeed seed = AlsrSeed::Spatial;
+    bool v3 = false;
     bool operator==(const AlsrSettings&) const = default;
 };
 

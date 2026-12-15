@@ -8,10 +8,9 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**New in [v1.4.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.4.2)** — Smart Parallax adds
-**Occlusion mapping**. Nearby grooves and tile edges stand out while distant detail fades.
-Open **Smart parallax (experimental)**, turn it on, and set **Mode** to **Occlusion mapping**.
-Start at 50% strength and press **Home** to compare the result with the original capture.
+**New in [v1.5.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.0)** — [MoonSR v3](#using-moonsr-v3)
+uses a trained filter to reconstruct fine detail from recent frames. Select it under **Upscaling → Scaler**.
+The update keeps your current scaler and saved settings.
 
 ## Getting started
 
@@ -30,6 +29,21 @@ game window** under **Upscaling**.
 **Screenshots and recording** — Capture the display to include MoonSR effects. Capturing just the game
 window records the original image.
 
+### Using MoonSR v3
+
+For a 1080p display, try a 1280 × 720 game window. For a 4K display, try 2560 × 1440.
+Choose **MoonSR v3**, use **Fit**, and leave **Sharpness** at **0%**. When the fitted image
+is exactly 1.5× the captured width and height, V3 runs **Delta**. It refines edges and adds
+a small amount of sharpening after reconstruction. These adjustments stay out of the frame history.
+
+At other enlargement ratios V3 uses **Harbor**. Raising **Sharpness** also selects Harbor and applies
+your chosen sharpening instead of Delta's finish. At 1:1, V3 skips temporal reconstruction.
+Both paths use Direct3D 11 and need no model download. The CLI accepts `--scaler moonsr-v3`.
+
+Delta recovered more fine detail in our 720p to 1080p tests against native and supersampled images.
+It also took more GPU time and showed slightly higher motion error than Harbor. Use **Home** while
+panning across foliage or railings to judge stability. Check **Benchmark → Upscaling** for GPU cost.
+
 ### Updates, privacy, and removal
 
 MoonSR works offline. It has no telemetry, accounts, automatic downloads, or update checks. Links open in your
@@ -45,7 +59,7 @@ browser. Third-party runtimes you import operate independently of MoonSR.
 
 | Stage | What you can adjust |
 | --- | --- |
-| Upscaling | Choose Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial, or MoonSR v2 temporal reconstruction. Adjust sharpening separately. |
+| Upscaling | Choose Nearest, Bilinear, Catmull-Rom, Lanczos-3, MoonSR Spatial, or temporal reconstruction with MoonSR v2 or v3. Adjust sharpening separately. |
 | Frame generation | Set a fixed multiplier from 2× to 20× or use Auto to target a frame rate. Generated frames include HUD protection. With V-Sync off, output can exceed the display refresh rate. |
 | Neural rendering | Use MoonNR for lighting and detail, or load your own compatible model under DLSS 5. |
 | [Anti-aliasing](documentation/research/anti_aliasing.md) | Enable Spatial, Directional, or experimental Temporal AA. Temporal AA tracks real frames and uses Spatial AA on generated frames. |
@@ -82,7 +96,16 @@ Choose Windows 11 Light, Windows 11 Dark, Retro, or Retro Amber, or [import a cu
 
 Each version links to its full GitHub release notes and installer. Dates use UTC.
 
-[1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
+[1.5](#15-series) · [1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
+
+### 1.5 series
+
+#### [v1.5.0](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.0) — MoonSR v3 (2026-12-15)
+
+- Added MoonSR v3 to the scaler list, command line and GPU benchmark. V2 remains available.
+- Added Delta edge refinement at 1.5× with zero manual sharpening. V3 uses estimated motion and
+  relative depth to decide where earlier frames can contribute detail.
+- Removed the experimental label from Smart parallax and updated its help text. The effect is unchanged.
 
 ### 1.4 series
 
@@ -263,10 +286,6 @@ Binaries are written to `build\main\bin`:
 - `moonsr_cli.exe`: a scriptable driver.
 - Test and benchmark tools: `moonsr_bench`, `moonsr_fgbench`, `moonsr_testpattern`, `moonsr_gpuload` and the smoke
   tests in `tests/`.
-
-<!-- Development branch notes for the unreleased v3 upscaler
-- **[MoonSR v3 (experimental)](documentation/v3.md)** uses a trained filter with shared motion and depth to scale automatically to the fitted display size. Auto uses universal shaders. The optional Vulkan build can run the Catmull-Rom portion on cooperative matrices. Matrix mode measures cost and returns to shaders when needed. See the [engine comparisons](documentation/v3_engine_eval.md), [DLSS study](documentation/v3_dlss.md) and [standalone timings](documentation/v3_standalone.md).
--->
 
 ## Layout
 

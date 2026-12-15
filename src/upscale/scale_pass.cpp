@@ -56,6 +56,7 @@ const std::array<ScalerEntry, static_cast<size_t>(ScalerKind::Count)> kScalers =
     {ScalerKind::Lanczos, L"Lanczos-3", MSR_BLOB(g_ps_lanczos)},
     {ScalerKind::MoonSRSpatial, L"MoonSR Spatial", MSR_BLOB(g_ps_moonsr_spatial)},
     {ScalerKind::MoonALSR, L"MoonSR v2", {}},
+    {ScalerKind::MoonSRV3, L"MoonSR v3", {}},
 }};
 
 const ScalerEntry& Entry(ScalerKind kind) {
@@ -135,6 +136,10 @@ public:
         if (outDestRect) *outDestRect = dstRect;
         const Size dstRectSize{static_cast<uint32_t>(dstRect.Width()), static_cast<uint32_t>(dstRect.Height())};
 
+        // At native size V3 bypasses temporal reconstruction. Preserve texels
+        // exactly, or sample their centers before manual sharpening.
+        if (settings.scaler == ScalerKind::MoonSRV3 && srcSize == dstRectSize)
+            settings.scaler = settings.sharpness > 0.0f ? ScalerKind::Bilinear : ScalerKind::Nearest;
         size_t scaler = static_cast<size_t>(settings.scaler);
         if (scaler >= ps_.size() || !ps_[scaler]) {
             // No shader for this kind (MoonSR temporal runs outside ScalePass, or an unknown value): best plain scaler.

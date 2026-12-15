@@ -160,8 +160,8 @@ void BuildPages(ui::View& view, AppUi& u) {
 
         u.alsrInfo = p->Make<ui::InfoBar>();
         u.alsrInfo->Set(ui::InfoBar::Severity::Info,
-                        L"MoonSR v2 rebuilds detail from several frames using estimated motion. It uses more GPU time than the "
-                        L"other scalers.");
+                        L"Temporal upscaling uses estimated motion and can leave trails during rapid movement. For lower GPU cost, try "
+                        L"MoonSR Spatial.");
         u.alsrHistory = p->Make<Slider>();
         u.alsrHistory->Setup(50, 95, 5, L"%");
         u.alsrNote = p->Make<ui::InfoBar>();
@@ -483,16 +483,16 @@ void BuildPages(ui::View& view, AppUi& u) {
                   {{u.aaProtectHud, kToggleW}});
     }
 
-    // ---------------------------------------------------------------- Smart parallax (experimental)
+    // ---------------------------------------------------------------- Smart parallax
     {
-        ui::Page* p = view.AddPage(L"Smart parallax (experimental)", kIconReliefNav, L"Smart parallax");
+        ui::Page* p = view.AddPage(L"Smart parallax", kIconReliefNav, L"Smart parallax");
         u.reliefDev = p->Make<ui::InfoBar>();
         u.reliefDev->Set(ui::InfoBar::Severity::Info,
                          L"Smart parallax favours rough textures and softens the effect on smooth surfaces and strong highlights. "
                          L"Parallax also shifts surface detail by up to a few pixels.");
         ui::InfoBar* about = p->Make<ui::InfoBar>();
         about->Set(ui::InfoBar::Severity::Info,
-                   L"Experimental. Smart parallax is designed to estimate surface relief from the captured picture and "
+                   L"Smart parallax is designed to estimate surface relief from the captured picture and "
                    L"add subtle relief shading and a small parallax that follows camera motion. It is an approximation: "
                    L"the game's depth is not available to MoonSR.");
         u.reliefNote = p->Make<ui::InfoBar>();

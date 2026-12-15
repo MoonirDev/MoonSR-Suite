@@ -12,7 +12,7 @@
 //              [--nr-quality balanced|quality|performance]
 //              [--order <nr,fg,up,aa,relief in any order>] (load order; overrides --upscale-first)
 //              [--gpu-nr|--gpu-fg|--gpu-up|--gpu-aa|--gpu-relief <adapter name substring>] (--adapter sets all stages)
-//              [--relief off|shading|parallax|motion|pom] [--relief-strength 0..1] (Smart parallax, experimental)
+//              [--relief off|shading|parallax|motion|pom] [--relief-strength 0..1] (Smart parallax)
 //              [--relief-parallax-px 0..3] [--relief-view none|split|height|normals|protection|offset|depth]
 //              [--aa off|spatial|directional|temporal] [--aa-strength 0..1] [--aa-quality performance|balanced|quality]
 //              [--aa-edge-threshold 0.02..0.5] [--aa-edge-floor 0..0.2] [--aa-no-protect]
@@ -23,7 +23,7 @@
 //               prints the measured Analyse and Apply GPU times)
 //
 // --scaler takes a scaler name substring (case-insensitive), or one of the short names nearest, bilinear, bicubic,
-// lanczos, spatial, moonsr (the MoonSR temporal upscaler; `alsr` is accepted as an alias).
+// lanczos, spatial, moonsr-v3, moonsr (the MoonSR temporal upscaler; `alsr` is accepted as an alias).
 // --cycle switches through every available scaler during the run (exercises live setting changes).
 #include "core/log.h"
 #include "engine/engine.h"
@@ -53,7 +53,8 @@ bool Contains(const std::wstring& hay, const std::wstring& needle) { return Lowe
 // "alsr" is its former name, kept as an alias.
 bool ShortScalerName(const std::wstring& name, ScalerKind& kind) {
     const std::wstring n = Lower(name);
-    if (n == L"moonsr" || n == L"moonsr-v2" || n == L"moonsr v2" || n == L"alsr" || n == L"moonalsr") kind = ScalerKind::MoonALSR;
+    if (n == L"moonsr-v3" || n == L"moonsr v3") kind = ScalerKind::MoonSRV3;
+    else if (n == L"moonsr" || n == L"moonsr-v2" || n == L"moonsr v2" || n == L"alsr" || n == L"moonalsr") kind = ScalerKind::MoonALSR;
     else if (n == L"spatial" || n == L"moonsr-spatial") kind = ScalerKind::MoonSRSpatial;
     else if (n == L"nearest") kind = ScalerKind::Nearest;
     else if (n == L"bilinear") kind = ScalerKind::Bilinear;
@@ -88,7 +89,7 @@ void List() {
                 m.desktopRect.right - m.desktopRect.left, m.desktopRect.bottom - m.desktopRect.top, m.refreshHz,
                 m.primary ? L" primary" : L"", m.hdrEnabled ? L" HDR" : L"");
     }
-    wprintf(L"Scalers (--scaler takes a name substring or nearest, bilinear, bicubic, lanczos, spatial, moonsr):\n");
+    wprintf(L"Scalers (--scaler takes a name substring or nearest, bilinear, bicubic, lanczos, spatial, moonsr, moonsr-v3):\n");
     for (const auto& s : Engine::ListScalers()) wprintf(L"  %s%s\n", s.name, s.available ? L"" : L"  (not in this build)");
     wprintf(L"Windows:\n");
     for (const auto& w : Engine::ListWindows())
@@ -526,7 +527,7 @@ int wmain(int argc, wchar_t** argv) {
                              s.presentCallMs, s.swapchainWaitMs, s.presentIntervalMedianMs, s.presentIntervalP95Ms);
         if (fgDiag && s.displayIntervalSamples) wprintf(L"     DXGI display intervals median %.2f ms p95 %.2f ms (%u samples)\n",
                              s.displayIntervalMedianMs, s.displayIntervalP95Ms, s.displayIntervalSamples);
-        if (cfg.scale.scaler == ScalerKind::MoonALSR)
+        if (IsTemporalScaler(cfg.scale.scaler))
             wprintf(L"     MoonSR %s%s%s\n", s.alsrActive ? L"active" : L"NOT active", s.alsrNote.empty() ? L"" : L" | ",
                     s.alsrNote.c_str());
         if (reliefTier != ReliefTier::Off)

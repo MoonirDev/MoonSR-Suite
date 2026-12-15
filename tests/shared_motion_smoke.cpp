@@ -3,6 +3,7 @@
 #include "engine/remote_stages.h"
 #include "engine/shared_motion.h"
 #include "framegen/frame_generator.h"
+#include "upscale/alsr_upscaler.h"
 
 #include <wrl/client.h>
 #include <DirectXPackedVector.h>
@@ -149,6 +150,34 @@ int wmain(int argc, wchar_t** argv) {
             Check(remote && !LuidEqual(gpu->Info().luid, remote->Info().luid), "open distinct adapters for remote NR");
             TestRemoteNr(*gpu, *remote, argv[3], argc > 4 && std::wstring_view(argv[4]) == L"legacy");
             return 0;
+        }
+        // Delta runs only at exactly 3:2. Check the final pass, including
+        // generated frames and a one-pixel change to the destination width.
+        {
+            auto scaler = AlsrUpscaler::Create(*gpu, error);
+            auto source = MotionEstimator::CreateFrameHistory(*gpu, error);
+            constexpr Size input{196, 116};
+            auto image = MakeFrame(*gpu, input, 0);
+            Check(scaler && source && source->PushFrameWithMotion(image.Get(), {0, 0, 196, 116}, QpcNow(), {}),
+                  "prepare v3 input");
+            AlsrSettings v3;
+            v3.v3 = true;
+            for (const Size size : {Size{294, 174}, Size{293, 174}}) {
+                auto target = MakeFrame(*gpu, size, 0, true);
+                ComPtr<ID3D11RenderTargetView> view;
+                Check(SUCCEEDED(gpu->Device()->CreateRenderTargetView(target.Get(), nullptr, &view)), "create v3 target");
+                bool finished = false;
+                auto observe = [](void* state, AlsrPass pass, bool begin) {
+                    if (!begin && pass == AlsrPass::Final) *static_cast<bool*>(state) = true;
+                };
+                Check(scaler->Render(*source, view.Get(), size, v3, observe, &finished) && finished == (size.width == 294),
+                      "select Delta at 3:2 and Harbor at neighboring scales");
+                auto sample = [&] { return Read<uint32_t>(*gpu, target.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, 122, 87) & 255u; };
+                const auto first = sample();
+                Check(first < 255 && scaler->RenderSingle(image.Get(), view.Get(), size, v3) &&
+                      std::abs(int(first) - int(sample())) <= 1, "consistent v3 bootstrap and single-frame reconstruction");
+                scaler->Reset();
+            }
         }
         SharedMotion motion(*gpu);
         auto fg = FrameGenerator::Create(*gpu, error, true);

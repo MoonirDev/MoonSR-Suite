@@ -4025,7 +4025,7 @@ bool MainWindow::AlsrSelected() const {
     const int sc = ui_.scaler->Selected();
     if (sc < 0) return false;
     const long long idx = ui_.scaler->ItemData(sc);
-    return idx >= 0 && static_cast<size_t>(idx) < scalers_.size() && scalers_[static_cast<size_t>(idx)].kind == ScalerKind::MoonALSR;
+    return idx >= 0 && static_cast<size_t>(idx) < scalers_.size() && IsTemporalScaler(scalers_[static_cast<size_t>(idx)].kind);
 }
 
 AlsrSettings MainWindow::CurrentAlsr() const {
@@ -4034,7 +4034,7 @@ AlsrSettings MainWindow::CurrentAlsr() const {
     return a;
 }
 
-// The MoonSR v2 card is shown only while the scaler is MoonSR v2.
+// Both temporal scalers share the motion and fallback notes.
 void MainWindow::UpdateAlsrUi() {
     // Short description of the selected scaler under the "Scaler" row.
     if (ui_.scalerRow) {
@@ -4048,8 +4048,10 @@ void MainWindow::UpdateAlsrUi() {
             case ScalerKind::Bicubic: d = L"Catmull-Rom over 16 pixels. Sharper than bilinear with slight halos. Cheap."; break;
             case ScalerKind::Lanczos: d = L"Lanczos-3 over 36 pixels. The sharpest classic filter; can ring on hard edges. Cheap."; break;
             case ScalerKind::MoonSRSpatial: d = L"MoonSR's edge-aware single-frame upscaler. Works on any game, no motion needed."; break;
+            case ScalerKind::MoonSRV3: d = L"Reconstructs fine detail using motion and previous frames. For Delta, scale by 1.5x "
+                                           L"on both axes and leave Sharpness at 0%."; break;
             case ScalerKind::MoonALSR: d = L"Temporal: rebuilds detail from several frames using estimated motion. Best on steady "
-                                           L"camera movement; heaviest (about 0.6 ms at 1080p on an RTX 5060, plus motion estimation)."; break;
+                                           L"camera movement (about 0.6 ms at 1080p on an RTX 5060, plus motion estimation)."; break;
             default: break;
             }
         }
@@ -4069,7 +4071,7 @@ void MainWindow::UpdateAlsrUi() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Smart parallax (experimental)
+// Smart parallax
 // ---------------------------------------------------------------------------------------------------------------------
 
 ReliefSettings MainWindow::CurrentRelief() const {

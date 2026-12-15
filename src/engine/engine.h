@@ -109,7 +109,7 @@ struct EngineConfig {
     NeuralSettings neuralSettings;
     PictureSettings pictureSettings;
     bool showFrameCounter = false; // draw "game fps / displayed fps" in the top-left corner of the output
-    // Smart parallax (experimental, relief/relief_pass.h). With tier Off (the default) nothing is created and the frame
+    // Smart parallax (relief/relief_pass.h). With tier Off (the default) nothing is created and the frame
     // path is unchanged. Otherwise Analyse runs on the original capture on the selected relief GPU and Apply
     // consumes the image at the position given by the load order, before presentation overlays.
     ReliefSettings relief;

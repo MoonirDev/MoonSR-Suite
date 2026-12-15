@@ -76,6 +76,11 @@
 #include "g_ps_alsr_update_gated.h"
 #include "g_ps_alsr_update_gated_direct.h"
 #include "g_ps_alsr_final.h"
+#include "g_cs_v3_weft.h"
+#include "g_ps_v3.h"
+#include "g_ps_v3_delta.h"
+#include "g_ps_v3_delta_aa.h"
+#include "g_ps_v3_delta_sharp.h"
 #include "g_ps_alsr_lite.h"
 #include "g_ps_alsr_lite_seed.h"
 #include "g_cs_alsr_area_tile.h"
@@ -294,6 +299,10 @@ public:
             {g_ps_alsr_area_resolve, sizeof(g_ps_alsr_area_resolve), &psAreaResolve_, L"tiled area resolve"},
             {g_ps_alsr_lite_seed, sizeof(g_ps_alsr_lite_seed), &psLiteSeed_, L"Lite seed and stabilizer"},
             {g_ps_alsr_lite, sizeof(g_ps_alsr_lite), &psLite_, L"Lite stabilizer"},
+            {g_ps_v3, sizeof(g_ps_v3), &psV3_, L"v3"},
+            {g_ps_v3_delta, sizeof(g_ps_v3_delta), &psDelta_, L"v3 delta phase"},
+            {g_ps_v3_delta_aa, sizeof(g_ps_v3_delta_aa), &psDeltaAa_, L"v3 delta AA"},
+            {g_ps_v3_delta_sharp, sizeof(g_ps_v3_delta_sharp), &psDeltaSharp_, L"v3 delta detail"},
             {g_ps_alsr_final, sizeof(g_ps_alsr_final), &psFinal_, L"final"},
             {g_ps_alsr_refluma, sizeof(g_ps_alsr_refluma), &psRef_, L"reference luma"},
             {g_ps_alsr_refy, sizeof(g_ps_alsr_refy), &psRefY_, L"reference luma (Y)"},
@@ -306,6 +315,8 @@ public:
             hr = dev_->CreatePixelShader(p.data, p.size, nullptr, p.out->GetAddressOf());
             if (FAILED(hr)) return Fail(error, std::wstring(L"CreatePixelShader ") + p.name, hr);
         }
+        hr = dev_->CreateComputeShader(g_cs_v3_weft, sizeof(g_cs_v3_weft), nullptr, &csV3Weft_);
+        if (FAILED(hr)) return Fail(error, L"CreateComputeShader v3 capture softness", hr);
         hr = dev_->CreateComputeShader(g_cs_alsr_cellrefine, sizeof(g_cs_alsr_cellrefine), nullptr, &csCellRefine_);
         if (FAILED(hr)) return Fail(error, L"CreateComputeShader cell refine", hr);
         hr = dev_->CreateComputeShader(g_cs_alsr_reference, sizeof(g_cs_alsr_reference), nullptr, &csReference_);
@@ -392,6 +403,8 @@ public:
             warnedNoFrame_ = true;
             return false;
         }
+        if (settings.v3) return RenderV3(*curr, frame, dst, outputSize, settings, &motion, depth, observer, user);
+        v3Valid_ = false;
         const bool direct = !(settings.sharpness > 0.0f) && debugView_ == AlsrDebugView::None;
         const bool depthReady = depth && depth->current && depth->previous;
         const bool adaptivePadded = settings.accumulation == AlsrAccumulation::AdaptivePadded && !settings.robustHistory;
@@ -686,6 +699,7 @@ public:
         frame->GetDesc(&fd);
         const Size fs{fd.Width, fd.Height};
         if (fs.Empty()) return false;
+        if (settings.v3) return RenderV3(*frame, fs, dst, outputSize, settings);
         ID3D11ShaderResourceView* srv = SourceView(frame);
         if (!srv) return false;
         const bool adaptive = UsesAdaptiveSeed(settings.accumulation) &&
@@ -775,6 +789,7 @@ public:
     ID3D11Texture2D* RefinedMotion() const override { return histValid_ ? motion_.tex.Get() : nullptr; }
 
     void Reset() override {
+        v3Valid_ = false;
         liteValid_ = false;
         samplingValid_ = false;
         seedArgsValid_ = false;
@@ -794,6 +809,114 @@ public:
     AlsrSeed ActiveSeed() const override { return activeSeed_; }
 
 private:
+    ComPtr<ID3D11PixelShader> psV3_;
+    RtTex v3History_[2], v3Scratch_;
+    ComPtr<ID3D11PixelShader> psDelta_, psDeltaAa_, psDeltaSharp_;
+    RtTex deltaPhase_, deltaAa_;
+    Size deltaSize_{};
+    ComPtr<ID3D11ComputeShader> csV3Weft_;
+    RtTex v3Softness_;
+    Size v3Input_{}, v3Output_{}, v3ScratchSize_{};
+    int64_t v3Qpc_ = 0;
+    uint32_t v3Index_ = 0;
+    bool v3Valid_ = false;
+
+    // No v2 working set, per-stage re-estimation or CPU image access on this path.
+    // Intermediates use the same trained spatial kernel without changing either history.
+    bool RenderV3(ID3D11Texture2D& frame, Size input, ID3D11RenderTargetView* dst, Size out,
+                  const AlsrSettings& settings, const MotionEstimator* motion = nullptr,
+                  const AlsrDepthInput* depth = nullptr, AlsrPassObserver observer = nullptr, void* user = nullptr) {
+        auto* source = motion ? motion->RealFrameSrv(0) : nullptr;
+        if (!source) source = SourceView(&frame);
+        if (!source) return false;
+        const auto pair = motion ? motion->PairInfo() : FramePairInfo{};
+        const auto field = motion ? motion->MotionField() : MotionFieldView{};
+        if (motion && (input != v3Input_ || out != v3Output_)) {
+            v3Valid_ = false;
+            v3Output_ = {};
+            for (auto& t : v3History_)
+                if (!CreateRt(t, out, DXGI_FORMAT_R16G16B16A16_FLOAT, L"v3 history")) return false;
+            v3Input_ = input;
+            v3Output_ = out;
+        }
+        const bool consecutive = v3Valid_ && pair.valid && pair.prevQpc == v3Qpc_ &&
+                                 pair.currQpc > pair.prevQpc && !pair.sceneCut;
+        const bool valid = consecutive && field.valid && field.flow && !field.cells.Empty() && field.cellSizePx > 0;
+        const bool useDepth = valid && depth && depth->relativeInverseDepth && depth->current && depth->previous;
+        const bool measure = valid && input.width >= 3 && input.height >= 3;
+        if (measure && !v3Softness_.tex &&
+            !CreateRt(v3Softness_, Size{1, 1}, DXGI_FORMAT_R32_FLOAT, L"v3 capture softness", true)) return false;
+        auto* prior = valid ? motion->RealFrameSrv(1) : nullptr;
+        if (valid && !prior && motion->RealFrame(1)) prior = SourceView(motion->RealFrame(1));
+        const bool sharpen = settings.sharpness > 0 && debugView_ == AlsrDebugView::None;
+        // Exact training ratio only. Explicit sharpening keeps the user's
+        // original final pass, without stacking a second detail filter.
+        const bool delta = !sharpen && debugView_ == AlsrDebugView::None &&
+                out.width * 2 == input.width * 3 && out.height * 2 == input.height * 3;
+        if (delta && out != deltaSize_) {
+            deltaSize_ = {};
+            if (!CreateRt(deltaPhase_, out, DXGI_FORMAT_R8G8B8A8_UNORM, L"v3 delta phase") ||
+                !CreateRt(deltaAa_, out, DXGI_FORMAT_R16G16B16A16_FLOAT, L"v3 delta AA")) return false;
+            deltaSize_ = out;
+        }
+        if (!motion && sharpen && out != v3ScratchSize_) {
+            v3ScratchSize_ = {};
+            if (!CreateRt(v3Scratch_, out, DXGI_FORMAT_R8G8B8A8_UNORM, L"v3 generated frame")) return false;
+            v3ScratchSize_ = out;
+        }
+        if (!WriteConstants(settings, &field, valid, false, input, out, useDepth ? depth : nullptr, -1.0f, prior != nullptr)) {
+            return false;
+        }
+        const auto next = v3Index_ ^ 1u;
+        ID3D11ShaderResourceView* sources[] = {
+            source, valid ? v3History_[v3Index_].srv.Get() : nullptr,
+            valid ? field.flow : nullptr, valid ? field.staticMask : nullptr, valid ? field.stats : nullptr,
+            useDepth ? depth->current : nullptr, useDepth ? depth->previous : nullptr, nullptr, prior,
+            measure ? v3Softness_.srv.Get() : nullptr,
+        };
+        auto* display = sharpen ? (motion ? nullptr : v3Scratch_.rtv.Get()) : dst;
+        // Use the same FP16 precision on the first frame and its repeats.
+        // Single-frame rendering can reuse the AA target until the phase pass ends.
+        if (delta) display = motion ? nullptr : deltaAa_.rtv.Get();
+        ID3D11RenderTargetView* targets[] = {
+            display,
+            motion ? v3History_[next].rtv.Get() : nullptr
+        };
+        BeginPasses();
+        if (observer) observer(user, AlsrPass::Reproject, true);
+        if (measure) Dispatch(csV3Weft_.Get(), sources, 1, v3Softness_.uav.Get(), 1, 1);
+        Draw(psV3_.Get(), cb_.Get(), targets, motion ? 2 : 1,
+             sources, static_cast<UINT>(std::size(sources)), out);
+        if (observer) observer(user, AlsrPass::Reproject, false);
+        if (delta) {
+            // Keep the unmodified FP16 Harbor history for the next frame.
+            if (observer) observer(user, AlsrPass::Final, true);
+            auto* original = motion ? v3History_[next].srv.Get() : deltaAa_.srv.Get();
+            ID3D11ShaderResourceView* inputs[] = {original, source};
+            auto* phase = deltaPhase_.rtv.Get();
+            Draw(psDelta_.Get(), cb_.Get(), &phase, 1, inputs, 2, out);
+            auto* phaseInput = deltaPhase_.srv.Get();
+            auto* aa = deltaAa_.rtv.Get();
+            Draw(psDeltaAa_.Get(), cb_.Get(), &aa, 1, &phaseInput, 1, out);
+            auto* aaInput = deltaAa_.srv.Get();
+            Draw(psDeltaSharp_.Get(), cb_.Get(), &dst, 1, &aaInput, 1, out);
+            if (observer) observer(user, AlsrPass::Final, false);
+        }
+        if (sharpen) {
+            if (observer) observer(user, AlsrPass::Final, true);
+            auto* image = motion ? v3History_[next].srv.Get() : v3Scratch_.srv.Get();
+            Draw(psFinal_.Get(), cb_.Get(), &dst, 1, &image, 1, out);
+            if (observer) observer(user, AlsrPass::Final, false);
+        }
+        EndPasses();
+        if (motion) {
+            v3Index_ = next;
+            v3Qpc_ = pair.currQpc;
+            v3Valid_ = true;
+        }
+        return true;
+    }
+
     ID3D11PixelShader* SeedShader(AlsrSeed seed, bool blend) {
         if (seed == AlsrSeed::Spatial) return blend ? psSeedBlend_.Get() : psSeed_.Get();
 
@@ -1040,7 +1163,7 @@ private:
     }
 
     bool WriteConstants(const AlsrSettings& s, const MotionFieldView* mv, bool historyValid, bool inputGamma, Size in,
-                        Size out, const AlsrDepthInput* depth = nullptr, float frameMeanMotion = -1.0f) {
+                        Size out, const AlsrDepthInput* depth = nullptr, float frameMeanMotion = -1.0f, bool hasPriorSource = false) {
         D3D11_MAPPED_SUBRESOURCE map;
         const HRESULT hr = ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
         if (FAILED(hr)) {
@@ -1107,7 +1230,7 @@ private:
         c.u2[0] = (historyValid && prevCellsValid_) ? 1u : 0u;
         c.u2[1] = prevWorkValid_ ? 1u : 0u;
         c.u2[2] = (mv && mv->valid && mv->staticMask) ? 1u : 0u;
-        c.u2[3] = tune_.lkIters;
+        c.u2[3] = s.v3 ? (hasPriorSource ? 1u : 0u) : tune_.lkIters;
         float detailStrength = tune_.detailTrust;
         if (detailStrength > 0.0f && tune_.detailSceneMotion > 0.0f) {
             if (frameMeanMotion < 0.0f) {

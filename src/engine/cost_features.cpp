@@ -82,8 +82,8 @@ void RunScaler(CostRun& run, const ScalerDesc& scaler) {
     run.Add(scaler.name, t.empty() ? CostTiming{} : t[0]);
 }
 
-void RunMoonSrV2(CostRun& run) {
-    const std::wstring name = ScalePass::ScalerName(ScalerKind::MoonALSR);
+void RunTemporalScaler(CostRun& run, ScalerKind kind) {
+    const std::wstring name = ScalePass::ScalerName(kind);
     std::wstring error;
     Motion motion;
     const auto alsr = AlsrUpscaler::Create(run.Device(), error);
@@ -92,7 +92,8 @@ void RunMoonSrV2(CostRun& run) {
     ID3D11RenderTargetView* rtv = run.Target(out);
     if (!alsr || !motion.Create(run, FgSettings(run.Request())) || !rtv)
         return run.AddReason(name, !alsr ? error : !motion.error.empty() ? motion.error : run.Fail());
-    const AlsrSettings s;
+    AlsrSettings s;
+    s.v3 = kind == ScalerKind::MoonSRV3;
     const auto t = run.Time({[&] { return motion.Push(run); }, [&] { return alsr->Render(*motion.fg, rtv, out, s); }});
     if (t.empty()) return run.Add(name, {});
     run.Add(name, Plus(t[0], t[1]),
@@ -512,7 +513,7 @@ std::vector<CostFeature> Build() {
     for (const ScalerDesc& d : Engine::ListScalers()) { // every scaler of the build, also future ones
         if (!d.available) continue;
         const std::wstring id = std::format(L"upscale.{}", static_cast<uint32_t>(d.kind));
-        if (d.kind == ScalerKind::MoonALSR) add(id, d.name, up, RunMoonSrV2, UpscaleUnavailable);
+        if (IsTemporalScaler(d.kind)) add(id, d.name, up, [d](CostRun& run) { RunTemporalScaler(run, d.kind); }, UpscaleUnavailable);
         else add(id, d.name, up, [d](CostRun& run) { RunScaler(run, d); }, UpscaleUnavailable);
     }
     add(L"upscale.sharpen", L"Sharpening", up, RunSharpening, UpscaleUnavailable);

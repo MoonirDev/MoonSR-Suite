@@ -57,7 +57,7 @@ struct AppSettings {
     // MoonSR temporal upscaler. Keys that older versions wrote and this one no longer uses stay in the file and
     // are ignored when loading.
     int alsrHistoryPercent = 85;  // 50..95
-    // Smart parallax ([Relief], experimental). Files without the section load these defaults (off).
+    // Smart parallax ([Relief]). Files without the section load these defaults (off).
     bool reliefEnabled = false;
     int reliefMode = 0;                // 0 = Shading, 1 = Parallax, 2 = Motion depth, 3 = Occlusion mapping
     int reliefStrengthPercent = 50;    // 0..100
