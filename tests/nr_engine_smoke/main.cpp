@@ -27,7 +27,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--shader-fixture") return RunShaderFixture();
     if (argc != 2 && argc != 3 && argc != 4 && argc != 5 && argc != 6) {
-        fwprintf(stderr, L"Usage: moonsr_nr_engine_smoke <model id | --amd | --shader> [order index [live | multipass-live | superlite | no-fg | superlite-no-fg | gaps] | passes resolution preset]\n"); return 2;
+        fwprintf(stderr, L"Usage: moonsr_nr_engine_smoke <model id | --amd | --shader | --moonnr-v2> [order index [live | multipass-live | superlite | no-fg | superlite-no-fg | gaps] | passes resolution preset]\n"); return 2;
     }
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"MoonSrNrEngineSmoke"; RegisterClassW(&wc);
@@ -40,7 +40,12 @@ int wmain(int argc, wchar_t** argv) {
     cfg.cursor = moonsr::CursorMode::None;
     cfg.neuralRendering = true;
     const bool amd = std::wstring(argv[1]) == L"--amd";
-    const bool shader = std::wstring_view(argv[1]) == L"--moonnr" || std::wstring_view(argv[1]) == L"--shader";
+    const bool v2 = std::wstring_view(argv[1]) == L"--moonnr-v2";
+    const bool shader = v2 || std::wstring_view(argv[1]) == L"--moonnr" || std::wstring_view(argv[1]) == L"--shader";
+    if (v2) {
+        cfg.neuralSettings.moonModel = 2;
+        cfg.neuralSettings.neuralTextureUpscaling = true;
+    }
     if (!shader) cfg.neuralSettings.runtime = moonsr::NeuralRuntime::Vendor;
     if (!amd && !shader) cfg.neuralModelId = argv[1];
     if (cfg.neuralModelId.find(L'\\') != std::wstring::npos || cfg.neuralModelId.find(L'/') != std::wstring::npos) {

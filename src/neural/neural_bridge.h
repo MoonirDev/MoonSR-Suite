@@ -11,6 +11,17 @@ namespace moonsr {
 
 class GpuDevice;
 
+struct NeuralSurfaceGuide {
+    ID3D11ShaderResourceView* flow = nullptr;
+    ID3D11ShaderResourceView* depth = nullptr;
+    ID3D11ShaderResourceView* stats = nullptr;
+    uint32_t cutIndex = 0;
+    float uvScale[2]{};
+    float inverseFrame[2]{};
+    bool skipHistory = false; // The current frame must disregard previous neural surface history.
+    bool interpolated = false; // Temporary estimate. The next real capture still follows the last real one.
+};
+
 class NeuralBridge {
 public:
     // The folder the bridge loads a vendor runtime from: amd-nr or intel-nr beside MoonSR.exe (empty for other vendors).
@@ -25,6 +36,8 @@ public:
     virtual ~NeuralBridge() = default;
     virtual bool SupportsLiveSettings() const = 0;
     virtual bool SupportsSharedMotion() const { return false; }
+    // The SRVs are borrowed for the immediately following ProcessWithGuide call.
+    virtual void SetSurfaceGuide(const NeuralSurfaceGuide&) {}
     virtual bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) = 0;
 
     // Processes an original capture. The returned texture is borrowed and remains valid until the next call.

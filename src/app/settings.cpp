@@ -182,6 +182,8 @@ AppSettings LoadSettings() {
     // Pre-1.4 releases had no selector. Preserve their DLSS preset independently.
     const int runtime = ReadSignedInt(path, L"Neural", L"Runtime", -1, true);
     nr.runtime = runtime == 1 ? NeuralRuntime::Vendor : NeuralRuntime::Shader;
+    nr.moonModel = ReadSignedInt(path, L"Neural", L"MoonModel", 1, true) == 2 ? 2u : 1u;
+    nr.neuralTextureUpscaling = ReadSignedInt(path, L"Neural", L"NeuralTextureUpscaling", 0, true) != 0;
     nr.passes = std::clamp(ReadSignedInt(path, L"Neural", L"Passes", 1), 1, 20);
     nr.resolutionPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Resolution", 100), 25, 100);
     nr.preset = std::clamp(ReadSignedInt(path, L"Neural", L"Preset", 0), 0, 2);
@@ -199,6 +201,7 @@ AppSettings LoadSettings() {
     nr.skinPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Skin", 80), 0, 200);
     nr.detailPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Detail", 100), 0, 400);
     nr.colourPercent = std::clamp(ReadSignedInt(path, L"Neural", L"Colour", 100), 0, 400);
+    nr.enhanceFaces = ReadSignedInt(path, L"Neural", L"EnhanceFaces", 1) != 0;
     nr.autoMask = ReadSignedInt(path, L"Neural", L"AutoSkin", 1) != 0;
     nr.superlite = ReadInt(path, L"Neural", L"Superlite", 0) != 0;
     nr.superliteQuality = std::clamp(ReadSignedInt(path, L"Neural", L"SuperliteQuality", 0), 0, 3);
@@ -311,6 +314,8 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteString(path, L"Neural", L"ModelId", s.neuralModelId);
     const auto& nr = s.neuralSettings;
     ok &= WriteInt(path, L"Neural", L"Runtime", static_cast<int>(nr.runtime));
+    ok &= WriteInt(path, L"Neural", L"MoonModel", nr.moonModel);
+    ok &= WriteInt(path, L"Neural", L"NeuralTextureUpscaling", nr.neuralTextureUpscaling ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"ShaderPreset", nr.shaderPreset);
     ok &= WriteInt(path, L"Neural", L"Passes", nr.passes);
     ok &= WriteInt(path, L"Neural", L"Resolution", nr.resolutionPercent);
@@ -322,6 +327,7 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"Neural", L"Skin", nr.skinPercent);
     ok &= WriteInt(path, L"Neural", L"Detail", nr.detailPercent);
     ok &= WriteInt(path, L"Neural", L"Colour", nr.colourPercent);
+    ok &= WriteInt(path, L"Neural", L"EnhanceFaces", nr.enhanceFaces ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"AutoSkin", nr.autoMask ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"Superlite", nr.superlite ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"SuperliteQuality", nr.superliteQuality);

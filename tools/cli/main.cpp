@@ -9,7 +9,7 @@
 //              [--fg-diag] (prints presentation timing diagnostics every second)
 //              [--vsync-switch-at <second>] (toggles V-Sync live at that second of the run)
 //              [--neural <moonnr | shader | installed model id>] [--nr-passes 1..20]
-//              [--nr-quality balanced|quality|performance]
+//              [--nr-quality balanced|quality|performance] [--nr-model v1|v2] [--nr-texture]
 //              [--order <nr,fg,up,aa,relief in any order>] (load order; overrides --upscale-first)
 //              [--gpu-nr|--gpu-fg|--gpu-up|--gpu-aa|--gpu-relief <adapter name substring>] (--adapter sets all stages)
 //              [--relief off|shading|parallax|motion|pom] [--relief-strength 0..1] (Smart parallax)
@@ -227,6 +227,8 @@ int wmain(int argc, wchar_t** argv) {
     int recordFrames = 0;
     std::wstring recordDir, neuralModel, gpuNr, gpuFg, gpuUp, gpuAa, gpuRelief, orderText;
     uint32_t nrPasses = 1, nrQuality = 0;
+    uint32_t moonModel = 0;
+    bool nrTexture = false;
     std::wstring reliefMode = L"off";
     float reliefStrength = -1.0f; // < 0: the ReliefSettings default
     float reliefParallaxPx = -1.0f;
@@ -257,6 +259,16 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--order-switch-at") orderSwitchAt = _wtoi(next().c_str());
         else if (a == L"--vsync-switch-at") vsyncSwitchAt = _wtoi(next().c_str());
         else if (a == L"--neural") neuralModel = next();
+        else if (a == L"--nr-model") {
+            const auto value = Lower(next());
+            if (value == L"v1") moonModel = 1;
+            else if (value == L"v2") moonModel = 2;
+            else {
+                fwprintf(stderr, L"--nr-model expects v1 or v2.\n");
+                return 2;
+            }
+        }
+        else if (a == L"--nr-texture") nrTexture = true;
         else if (a == L"--nr-passes") {
             const auto value = next();
             const int passes = _wtoi(value.c_str());
@@ -313,6 +325,14 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
 
+    if ((moonModel || nrTexture) && Lower(neuralModel) != L"moonnr" && Lower(neuralModel) != L"shader") {
+        fwprintf(stderr, L"--nr-model and --nr-texture require --neural moonnr.\n");
+        return 2;
+    }
+    if (nrTexture && moonModel == 1) {
+        fwprintf(stderr, L"--nr-texture requires MoonNR v2.\n");
+        return 2;
+    }
     InitLog(L"moonsr_cli.log");
 
     if (reliefSelfTest) return ReliefSelfTest(adapterName);
@@ -408,6 +428,8 @@ int wmain(int argc, wchar_t** argv) {
         if (Lower(neuralModel) == L"moonnr" || Lower(neuralModel) == L"shader") {
             cfg.neuralSettings.runtime = NeuralRuntime::Shader;
             cfg.neuralSettings.shaderPreset = nrQuality;
+            cfg.neuralSettings.moonModel = moonModel ? moonModel : (nrTexture ? 2u : 1u);
+            cfg.neuralSettings.neuralTextureUpscaling = nrTexture;
         } else {
             cfg.neuralSettings.runtime = NeuralRuntime::Vendor;
             cfg.neuralModelId = neuralModel;

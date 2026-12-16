@@ -17,13 +17,126 @@ Choose the Neural rendering GPU in Load order before starting scaling. Auto foll
 The main GPU handles capture, upscaling and presentation. Home and Neural rendering show the active neural GPU
 once it has processed a frame. Keep MoonSR_NrHost.exe and MoonSR_NrBridge.dll beside MoonSR.exe for the **DLSS 5** option.
 
-The built-in model reads captured color and predicts two luminance residuals for local detail and tone. A full-size
-composition pass bounds the gain, attenuates it near high-contrast edges and flat areas, and preserves color ratios
-and alpha. A capture can contain overlays with low-contrast edges, so edge protection is approximate. The SDR
+**Model** switches between **MoonNR v1** and **MoonNR v2** during scaling. Existing profiles and
+Restore defaults use v1. MoonSR saves the choice in `Neural/MoonModel` separately from the DLSS 5
+model. Start with Balanced and one pass. A second pass refines the first result. V2 reduces the
+strength of later corrections to limit excessive contrast and sharpening.
+
+**MoonNR v1** reads the current frame and predicts two luminance residuals for local detail and tone.
+V1 samples surrounding light at 1 and 4.5 pixels. A wider 11.5-pixel sample on bright areas helps
+roll off the center and edges of broad reflections together. Warm midtones get local contrast while darker
+faces receive less correction. There is no geometry synthesis.
+
+**MoonNR v2** estimates indirect light, tint and surface reflectance from three neighborhoods
+around each sample. A 24 → 24 → 12 → 4 network trained on paired Cycles renders predicts the
+change in diffuse lighting and the strength of the glossy contribution. The shader also checks
+for bright ridges, samples nearby visible color along the local slope, and uses depth confidence
+for contact shading. One estimate and one face mask serve every pass on the frame. The face
+mask guides contour shading around existing features. No landmarks are moved.
+
+A 36 → 32 → 24 → 3 network estimates highlight recovery, confidence and falloff.
+It measures color, brightness and the direction of the brightness gradient in
+three rings around the original pixel. Opposing samples guard against false
+shadows beside silhouettes. Darkening requires evidence of nearby shade or
+occlusion on the receiving surface. A separate estimate uses the location of bright areas and the
+extent of a material, with relative depth where available, to shade curved surfaces.
+All passes reuse the original estimates. This is a screen-space approximation. A lamp
+outside the frame cannot be reconstructed reliably, and bright paint or lettering can
+resemble a reflection. Neural Texture Upscaling still controls only texture detail.
+
+For gameplay, v2 also measures the average color and variation in small regions of the
+original frame. It uses those measurements to lift neutral surfaces in shade and deepen
+warm, directly lit materials. The shading fades near black, bright skies and high-contrast
+edges. Isolated skin-colored patches receive less facial shading.
+
+Low-resolution draws measure lighting once per frame. At 1920 × 1080 the first
+produces a 160 × 90 light grid. The second reads this grid at two radii to estimate
+the ambient color, brightness, coverage of cool lights and wider lighting contrast.
+It also measures the prevailing color cast and the share of smooth surfaces with
+samples spread over a wider field. Both estimates use 40 × 23 RGBA16F grids.
+All three grids are shared by all passes and contain no history.
+The wider estimate helps separate sunlit pavement from warm metal in shadow.
+Around a cool strip light, v2 brightens the core and reduces the surrounding glow.
+In SDR a saturated channel can stay at its limit while other channels brighten.
+
+The next draw estimates illumination at the receiving surface. It groups samples
+with similar chromaticity and reduces the weight across reliable depth changes.
+It also checks how much of the neighborhood is already dark before deepening folds.
+When the same yellow cast appears on widely separated surfaces, the shader treats it
+as diffuse illumination. This avoids darkening a whole landscape like isolated metal.
+Two local sampling radii guide the transfer of light from a ridge to a nearby recess.
+A 40 → 28 → 20 → 4 network uses 25 samples of the original light grid to estimate
+diffuse RGB changes and a separate specular contribution. Training used independent
+Cycles renders. The response falls off outside the training range and along silhouettes.
+Every pass uses the same original estimates. The model works offline.
+
+These are screen-space estimates. The stage has no access to game materials or
+off-screen light sources.
+
+**Neural Texture Upscaling** is optional and defaults to off for v2. An extra draw reads
+8 × 8 neighborhoods and estimates three filter coefficients and a confidence value per
+output pixel. The first pass uses these values to recover directional texture and checks
+the original light grid for shallow detail on shadowed surfaces. Later passes refine
+the lighting without applying the texture filter again. Turn the switch off if fine details
+shimmer or compressed footage looks too sharp.
+
+V2 tracks recent illumination changes on compatible surfaces. A moving shadow can
+reduce the direct light while nearby points on the same surface keep their exposure.
+The filter checks local color, depth confidence and motion, and discards history at cuts.
+Moving occluders and painted details can still lead to incorrect shading.
+
+The output size stays the same. Use the Upscaling page to change frame dimensions.
+The switch persists as `Neural/NeuralTextureUpscaling` and has no effect on v1 or DLSS 5.
+
+V2 requests motion and depth for real frames, even with frame generation off. It uses
+the existing shared estimator and its settings when another stage already runs it.
+For standalone v2, the estimator works at 25% flow scale. On a separate neural GPU,
+the motion field, cut flag and current depth use the existing cross-adapter transport.
+
+When depth is available, an extra draw on the light grid checks bright regions against
+their surroundings. For each likely lamp, it samples relative inverse depth at the
+light, at the receiving surface and at three points between them. Greater depth separation
+weakens the reflected light. A nearer object in between can block it. The shader
+adds a bounded amount of the visible light's color and reuses the result for all
+passes. Camera motion supplies relative depth, so these distances have no physical
+units. Stationary cameras, independent motion and scene cuts can leave no reliable
+depth. The color-based estimate remains available in those cases and in split view.
+
+V2 retains two small RGBA16F surfaces on the selected GPU, normally at one quarter of
+the width and height. The illumination estimates also use paired light grids.
+At the selected inference resolution two RG16F targets retain the original
+luminance and first-pass tone estimate. At Balanced 1080p the pair uses about
+8.9 MiB. Only the first pass updates this history. Later passes refine the
+current frame without accumulating new history or sharpening previous frames.
+Backward reprojection uses flow confidence, local lighting and
+reflectance agreement to reject stale data. Without compatible flow, reuse is limited
+to nearly unchanged samples in place. No future frame is needed. Generated frames
+use a temporary estimate and leave the previous real capture available. Settings changes,
+capture gaps, crop or format changes and explicit resets invalidate history. Shared scene cuts
+disallow temporal blending. Only estimates are reused across frames, never final image pixels.
+
+Lighting and reflections are screen-space approximations. Captured color cannot reveal hidden
+objects, physical material parameters or off-screen lights. Bright paint can resemble a
+reflection. Lower **Local tone** or select v1 if the simulated lighting is too strong.
+
+**Enhance faces** under Appearance defaults to on. Turn it off to protect estimated faces while
+enhancing the rest of the scene. This switch is independent of the DLSS 5 skin controls. MoonSR saves it
+as `EnhanceFaces` in the Neural section and applies changes during scaling. Picture controls still apply.
+Small, occluded or unusually lit faces can be missed. Similar colors and shapes can also be protected.
+
+V2 always runs the face classifier. V1 runs it when face enhancement is off.
+One small embedded network (87 inputs, 24 and 12 hidden units) examines
+29 samples per mask cell. The classifier runs on the original crop once per frame. A filtered mask
+attenuates both tone and detail in each pass. The grid uses one cell per 8 to 16 pixels on each axis.
+No additional model, vendor runtime, CPU readback or temporal history is needed. The weights were trained
+using labelled procedural heads and negative material renders. The optional training script
+`tools/benchmarks/train_face_mask.py` expects those local NPZ datasets and PyTorch.
+
+Composition adds bounded native-resolution detail, protects hard edges and preserves alpha.
+V2 can also apply a small color shift in SDR. The SDR gain limit leaves one code of headroom for
+colors below full scale. Low-contrast overlays can still change. The SDR
 path accepts BGRA8 and RGBA8. The HDR path uses scRGB float, preserves signed RGB channels and keeps highlights above
-SDR white. Picture adjustments apply when enabled. The model uses only the current frame, so its output has no history
-to reset after resizes, scene cuts, or load-order changes. The input provides no scene depth, material IDs, or light
-geometry. Enhancement follows visible structures in the captured image.
+SDR white. Picture adjustments apply when enabled.
 
 **Balanced** uses up to 75% of the frame per axis for inference, **Quality** uses 100%, and **Performance** uses 50%.
 Working resolution and NR Superlite multiply that scale. The inference texture is capped at 3840 × 2160 while
@@ -36,15 +149,48 @@ the checked-in weights with Python 3 and NumPy, run `python tools/benchmarks/tra
 runtime from a local build, run `moonsr_nr_engine_smoke --shader-fixture` for readback and GPU timings, or
 `moonsr_nr_engine_smoke --shader 0 live` for window capture and presentation. `MOONSR_NR_SMOKE_ADAPTER` selects an adapter
 by name. Set `MOONSR_NR_SMOKE_STAGE_ADAPTER` to exercise a separate Neural rendering GPU in the window test.
-In the CLI use `--neural moonnr --nr-quality balanced --nr-passes 2`. The earlier `--neural shader` name still works.
+For v2 window tests run `moonsr_nr_engine_smoke --moonnr-v2 0 gaps` or
+`moonsr_nr_engine_smoke --moonnr-v2 2 live`. In the CLI use
+`--neural moonnr --nr-model v2 --nr-quality balanced --nr-passes 2 --nr-texture`.
+Omit `--nr-texture` to disable texture reconstruction. The earlier `--neural shader` name still works.
+The preview includes the v2 weights. The active texture model uses four high-resolution
+CC0 scans from Poly Haven plus simulated changes in sampling, compression and lighting.
+The [source manifest](../tools/benchmarks/moonnr_optics/expected.csv) identifies the
+training, selection and validation maps and their SHA-256 hashes. To reproduce the texture
+weights from the repository root, run the following commands with Python, PyTorch,
+NumPy, Pillow and SciPy installed. Only the training data download needs a connection.
 
-On an RTX 5060, a single MoonNR iteration (inference and composition) measured a median of 0.087 ms at 1920 × 1080 and 0.446 ms at
-3840 × 2160 with Balanced. These are GPU timestamp measurements on a synthetic texture, excluding capture,
-presentation, frame generation and adapter transfers. The held-out procedural material pairs measured 11.688
-8-bit levels of source luminance RMSE and 10.712 after the model's bounded prediction. The readback fixture
-also verified scRGB highlights, signed color values and alpha, and measured a peak difference of two 8-bit levels
-after aligning a three-pixel translation at Balanced. Hardware compatibility and visual results in games require
-separate measurement.
+~~~powershell
+.\tools\benchmarks\moonnr_optics\sources.ps1
+python tools/benchmarks/train_moonnr_optics.py --data tools/benchmarks/moonnr_optics/data --output detail-retrained.hlsli
+~~~
+
+The scripts in `tools/benchmarks` can train them separately.
+`train_moonnr_surface.py` and `train_moonnr_radiance.py` use independent paired Cycles NPZ files.
+The latter expects two folders of numbered files containing `seed`, display-space `rgb`,
+`diffuse`, `reference` and `material` arrays. It partitions by seed and skips evaluation-only
+files. `train_shader_nr_texture.py` generates procedural data. Training requires NumPy,
+PyTorch, Pillow and SciPy. Neither gameplay nor DLSS 5 output is used for training.
+
+`train_moonnr_gloss.py` generates synthetic material patches with an attenuated or
+broadened reflection, along with matte controls and occluding surfaces. The exported
+weights are compiled into the pixel shader. Training tools are unnecessary at runtime.
+
+```powershell
+python tools/benchmarks/train_moonnr_radiance.py <closeups> <scenes> --output build/radiance
+python tools/benchmarks/train_shader_nr_texture.py --output build/texture
+python tools/benchmarks/train_moonnr_gloss.py --output build/shader_nr_gloss.hlsli
+```
+
+For v1 at 1080p Balanced on an RTX 5060, one and two passes measured 0.105 and 0.213 ms with
+Enhance faces on. With protection enabled, they measured 0.134 and 0.245 ms. These median GPU
+timestamps on a synthetic texture exclude capture, presentation, frame generation and adapter transfers.
+Start with one pass. Additional passes can deepen shadows and emphasize fine texture. The GPU fixture
+tests live face switching through three passes, background processing, alpha, gradients, motion, crop,
+serial output, picture adjustments and scRGB. The v2 fixture also checks for clipping
+on a cool strip light, then holds the image fixed while changing only the source depth,
+occlusion, motion confidence and cut flag. Standalone v2 timings include the cost of
+computing shared motion and depth when no other stage needs them.
 
 ## DLSS 5
 

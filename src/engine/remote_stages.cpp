@@ -341,7 +341,11 @@ public:
 
     bool SupportsLiveSettings() const override { return inner_->SupportsLiveSettings(); }
     bool SupportsSharedMotion() const override { return inner_->SupportsSharedMotion(); }
+    // SharedMotion supplies device-local SRVs for this adapter. Consume
+    // the views once, even if the color transfer fails.
+    void SetSurfaceGuide(const NeuralSurfaceGuide& guide) override { surface_ = guide; }
     bool UpdateSettings(const NeuralSettings& settings, std::wstring& error) override {
+        surface_ = {};
         return inner_->UpdateSettings(settings, error);
     }
 
@@ -356,6 +360,8 @@ public:
                           RectI& enhancedRect, std::wstring& error) override {
         enhanced = nullptr;
         enhancedRect = {};
+        const auto surface = surface_;
+        surface_ = {};
         const bool localInput = OnDevice(texture, remote_);
         ID3D11Texture2D* remoteInput = localInput ? texture : up_->Transfer(texture, rect, error);
         if (!remoteInput) return false;
@@ -371,6 +377,7 @@ public:
         ID3D11Texture2D* remoteOut = nullptr;
         RectI remoteRect;
         const RectI inputRect = localInput ? rect : RectI{0, 0, rect.Width(), rect.Height()};
+        inner_->SetSurfaceGuide(surface);
         if (!inner_->ProcessWithGuide(remoteInput, inputRect, remoteGuide, captureQpc,
                                       sequence, reset, picture, remoteOut, remoteRect, error)) return false;
         ID3D11Texture2D* back = down_->Transfer(remoteOut, remoteRect, error);
@@ -384,6 +391,7 @@ private:
     GpuDevice& main_;
     GpuDevice& remote_;
     std::unique_ptr<NeuralBridge> inner_;
+    NeuralSurfaceGuide surface_{};
     std::unique_ptr<CrossAdapterLink> up_, guideUp_, down_;
 };
 

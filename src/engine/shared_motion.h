@@ -5,6 +5,7 @@
 namespace moonsr {
 
 struct CapturedFrame;
+struct NeuralSurfaceGuide;
 
 // Owns the capture-domain analysis and materializes device-local views for the pending real pair.
 class SharedMotion {
@@ -18,6 +19,7 @@ public:
     Size CaptureSize() const;
     MotionSample ForStage(GpuDevice& device, Size contentSize, bool protectHud);
     MotionDepthView DepthForStage(GpuDevice& device);
+    NeuralSurfaceGuide SurfaceGuide(GpuDevice& device, int64_t captureQpc);
     ID3D11Texture2D* NeuralGuide(float phase, float previousPhase, bool compatible);
 
     FramePairInfo Pair() const;

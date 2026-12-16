@@ -255,6 +255,10 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.nrRuntime = p->Make<ComboBox>();
         u.nrRuntime->AddItem(L"MoonNR", static_cast<int>(NeuralRuntime::Shader));
         u.nrRuntime->AddItem(L"DLSS 5", static_cast<int>(NeuralRuntime::Vendor));
+        u.nrMoonModel = p->Make<ComboBox>();
+        u.nrMoonModel->AddItem(L"MoonNR v1", 1);
+        u.nrMoonModel->AddItem(L"MoonNR v2", 2);
+        u.nrTextureUpscaling = p->Make<ToggleSwitch>();
         u.nrShaderPreset = p->Make<ComboBox>();
         u.nrShaderPreset->AddItem(L"Balanced (75%)", 0);
         u.nrShaderPreset->AddItem(L"Quality (100%)", 1);
@@ -280,6 +284,7 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.nrSkin = p->Make<Slider>(); u.nrSkin->Setup(0, 200, 5, L"%");
         u.nrDetail = p->Make<Slider>(); u.nrDetail->Setup(0, 400, 5, L"%");
         u.nrColour = p->Make<Slider>(); u.nrColour->Setup(0, 400, 5, L"%");
+        u.nrEnhanceFaces = p->Make<ToggleSwitch>();
         u.nrAutoSkin = p->Make<ToggleSwitch>();
         u.nrReset = p->Make<ui::Button>(); u.nrReset->text = L"Restore defaults";
         u.pictureEnabled = p->Make<ToggleSwitch>();
@@ -296,6 +301,11 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Card& use = p->AddCard();
         p->AddRow(use, kIconModel, L"Neural rendering runtime", L"Choose which runtime processes the captured frames",
                   {{u.nrRuntime, 230.0f}});
+        u.nrMoonModelRow = &p->AddRow(use, kIconModel, L"Model", L"Choose the built-in MoonNR model",
+                                      {{u.nrMoonModel, 230.0f}});
+        u.nrTextureUpscalingRow = &p->AddRow(use, kIconDetail, L"Neural Texture Upscaling",
+                                              L"Reconstructs fine texture detail at the current output size. Uses extra GPU time.",
+                                              {{u.nrTextureUpscaling, kToggleW}});
         u.neuralRow = &p->AddRow(use, kIconNeuralNav, L"Neural rendering", L"Enhances lighting and local detail",
                                  {{u.neural, kToggleW}});
         p->AddInfo(u.neuralNote);
@@ -378,6 +388,9 @@ void BuildPages(ui::View& view, AppUi& u) {
         p->AddRow(appearance, kIconIntensity, L"Intensity", L"Strength requested from the model", {{u.nrIntensity, 300.0f}});
         p->AddRow(appearance, kIconStructure, L"Local structure", L"Controls local detail", {{u.nrStructure, 300.0f}});
         p->AddRow(appearance, kIconContrast, L"Local tone", L"Controls local lighting and tone", {{u.nrTone, 300.0f}});
+        u.nrEnhanceFacesRow = &p->AddRow(appearance, kIconFace, L"Enhance faces",
+                                        L"Turn off to protect estimated face regions. Some faces may be missed, "
+                                        L"and similarly colored areas may be protected.", {{u.nrEnhanceFaces, kToggleW}});
         u.nrAutoSkinRow = &p->AddRow(appearance, kIconSkinDetection, L"Automatic skin detection", L"Apply separate skin structure settings", {{u.nrAutoSkin, kToggleW}});
         u.nrSkinRow = &p->AddRow(appearance, kIconFace, L"Skin structure", L"Detail strength for detected skin", {{u.nrSkin, 300.0f}});
         p->AddRow(appearance, kIconDetail, L"Detail transfer", L"How much of the model's detail is applied", {{u.nrDetail, 300.0f}});

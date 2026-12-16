@@ -3,6 +3,7 @@
 #include "capture/capture_source.h"
 #include "core/log.h"
 #include "gpu/cross_adapter.h"
+#include "neural/neural_bridge.h"
 #include "g_cs_motion_adapt.h"
 #include "g_cs_motion_adapt_local.h"
 #include "g_cs_motion_pack.h"
@@ -21,6 +22,11 @@ using Microsoft::WRL::ComPtr;
 
 Size RectSize(const RectI& rect) {
     return rect.Empty() ? Size{} : Size{static_cast<uint32_t>(rect.Width()), static_cast<uint32_t>(rect.Height())};
+}
+
+void SetCellUvScale(Size frame, const MotionFieldView& field, float (&uvScale)[2]) {
+    uvScale[0] = frame.width / (field.cellSizePx * field.cells.width);
+    uvScale[1] = frame.height / (field.cellSizePx * field.cells.height);
 }
 
 struct Texture {
@@ -414,11 +420,37 @@ MotionDepthView SharedMotion::DepthForStage(GpuDevice& gpu) {
             v.previous = dst.Upload(m.gpu, previous.texture.Get(), m.depthEpoch[index ^ 1u], slots[index ^ 1u]);
         else v.previous = nullptr;
     }
-    const auto& field = m.sample.field;
-    const auto size = CaptureSize();
-    v.uvScale[0] = size.width / (field.cellSizePx * field.cells.width);
-    v.uvScale[1] = size.height / (field.cellSizePx * field.cells.height);
+    SetCellUvScale(CaptureSize(), m.sample.field, v.uvScale);
     return v;
+}
+
+NeuralSurfaceGuide SharedMotion::SurfaceGuide(GpuDevice& gpu, int64_t captureQpc) {
+    auto& m = *impl_;
+    const auto& pair = m.sample.pair;
+    if (pair.currQpc != captureQpc || !pair.valid) return {};
+
+    NeuralSurfaceGuide guide;
+    guide.skipHistory = pair.sceneCut;
+    if (guide.skipHistory) return guide;
+
+    const Size size = CaptureSize();
+    // ForStage reuses the packed motion and cut flag on a separate NR
+    // adapter. Only the current depth is needed here, even after a resize.
+    const auto field = ForStage(gpu, size, false).field;
+    if (!field.valid || !field.flow || !field.stats) return guide;
+    guide.flow = field.flow;
+    if (m.depthValid) {
+        const auto& current = m.depth[m.depthCurrent];
+        guide.depth = &gpu == &m.gpu ? current.srv.Get() :
+            m.Views(gpu).Upload(m.gpu, current.texture.Get(), m.depthEpoch[m.depthCurrent],
+                                m.depthCurrent ? AdapterViews::Depth1 : AdapterViews::Depth0);
+    }
+    guide.stats = field.stats;
+    guide.cutIndex = field.sceneCutIndex;
+    SetCellUvScale(size, field, guide.uvScale);
+    guide.inverseFrame[0] = 1.0f / size.width;
+    guide.inverseFrame[1] = 1.0f / size.height;
+    return guide;
 }
 
 } // namespace moonsr

@@ -24,9 +24,12 @@ struct NeuralSettings {
     uint32_t skinPercent = 80;
     uint32_t detailPercent = 100;
     uint32_t colourPercent = 100;
+    bool enhanceFaces = true;
     bool autoMask = true;
     bool superlite = false;
     uint32_t superliteQuality = 0; // Quality, Balanced, Performance, Ultra Performance
+    uint32_t moonModel = 1; // 1 = MoonNR v1, 2 = MoonNR v2
+    bool neuralTextureUpscaling = false;
     bool operator==(const NeuralSettings&) const = default;
 };
 }

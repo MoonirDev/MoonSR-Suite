@@ -9,10 +9,10 @@ set(MOONSR_SHADER_GEN_DIR ${CMAKE_BINARY_DIR}/shaders_gen)
 file(MAKE_DIRECTORY ${MOONSR_SHADER_GEN_DIR})
 set_property(GLOBAL PROPERTY MOONSR_SHADER_OUTPUTS "")
 
-# moonsr_add_shader(<file relative to shaders/> <profile> <variable name> [ENTRY <entry>] [DEFINES A=1 B ...])
+# moonsr_add_shader(<file relative to shaders/> <profile> <variable name> [ENTRY <entry>] [DEFINES A=1 B ...] [DEPENDS ...])
 # Produces ${MOONSR_SHADER_GEN_DIR}/<variable name>.h
 function(moonsr_add_shader FILE PROFILE VARNAME)
-    cmake_parse_arguments(ARG "" "ENTRY" "DEFINES" ${ARGN})
+    cmake_parse_arguments(ARG "" "ENTRY" "DEFINES;DEPENDS" ${ARGN})
     if(NOT ARG_ENTRY)
         set(ARG_ENTRY main)
     endif()
@@ -28,7 +28,7 @@ function(moonsr_add_shader FILE PROFILE VARNAME)
         COMMAND ${MOONSR_FXC} /nologo /T ${PROFILE} /E ${ARG_ENTRY} /O3 /WX
                 /I ${CMAKE_SOURCE_DIR}/shaders ${defs}
                 /Vn ${VARNAME} /Fh ${out} ${src}
-        DEPENDS ${src} ${includes}
+        DEPENDS ${src} ${includes} ${ARG_DEPENDS}
         COMMENT "fxc ${FILE} -> ${VARNAME}.h"
         VERBATIM)
     set_property(GLOBAL APPEND PROPERTY MOONSR_SHADER_OUTPUTS ${out})

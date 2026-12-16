@@ -217,6 +217,10 @@ struct Engine::Impl {
         return config.neuralSettings.runtime == NeuralRuntime::Vendor && NrDevice().Info().vendor == Vendor::Nvidia;
     }
 
+    bool UsesShaderMoonNrV2() const {
+        return config.neuralSettings.runtime == NeuralRuntime::Shader && config.neuralSettings.moonModel == 2;
+    }
+
     bool StartNeural(std::wstring& error) {
         GpuDevice& nr = NrDevice();
         std::unique_ptr<NeuralBridge> bridge;
@@ -333,7 +337,7 @@ struct Engine::Impl {
     enum class NeuralGuide { InputCapture, PreservedCapture, ScheduledFrame };
 
     bool NeuralProcess(ID3D11Texture2D*& tex, RectI& rect, int64_t qpc, const PictureSettings& picture,
-                       std::wstring& error, NeuralGuide guideSource, float phase = 1.0f) {
+                       std::wstring& error, NeuralGuide guideSource, float phase = 1.0f, bool realFrame = true) {
         ID3D11Texture2D* guide = nullptr;
         const bool nvidia = UsesNvidiaNeuralRuntime();
         const bool scheduledGuide = guideSource == NeuralGuide::ScheduledFrame;
@@ -368,6 +372,19 @@ struct Engine::Impl {
                 if (!PrepareNeuralGuide(size, error)) return false;
                 guide = neuralGuide.Get();
             }
+        }
+        if (UsesShaderMoonNrV2()) {
+            NeuralSurfaceGuide surface;
+            const int64_t captureQpc = scheduledGuide ? pendingRealArrivalQpc : qpc;
+            if (realFrame && !neuralReset && sharedMotion && !splitView && (!scheduledGuide || !fgIsRemote)) {
+                surface = sharedMotion->SurfaceGuide(NrDevice(), captureQpc);
+                // A late presentation can skip a real frame. Its predecessor
+                // must be the capture that produced our retained estimates.
+                if (surface.flow && neuralMotionPairQpc != sharedMotion->Pair().prevQpc) neuralReset = true;
+            }
+            surface.interpolated = !realFrame;
+            if (realFrame) neuralMotionPairQpc = captureQpc;
+            neural->SetSurfaceGuide(surface);
         }
         ID3D11Texture2D* result = nullptr; RectI resultRect;
         const int64_t start = QpcNow();
@@ -2240,7 +2257,7 @@ struct Engine::Impl {
                     ApplyFiltersBefore(aaBeforeNeural, reliefBeforeNeural, aaBeforeRelief, aaDone, reliefDone, tex, currentRect, phase);
                     const Size neuralInputSize{static_cast<uint32_t>(currentRect.Width()), static_cast<uint32_t>(currentRect.Height())};
                     std::wstring neuralError;
-                    if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError, NeuralGuide::ScheduledFrame, phase)) {
+                    if (!NeuralProcess(tex, currentRect, p.dueQpc, pictureSettings, neuralError, NeuralGuide::ScheduledFrame, phase, p.real)) {
                         if (!neuralChangedLive && config.neuralSettings.runtime == NeuralRuntime::Vendor) {
                             exitError = L"Neural rendering stopped: " + neuralError; exitState = EngineState::Failed; break;
                         }
@@ -2430,8 +2447,11 @@ struct Engine::Impl {
                 RectI pipelineRect = frame.contentRect;
                 if (splitView) RenderSplitRaw(frame.texture, frame.contentRect);
                 else if (splitTex) { splitTex.Reset(); splitRtv.Reset(); splitValid = false; splitSize = {}; }
-                if (neural && UsesNvidiaNeuralRuntime()) {
-                    // Optical flow compares the frames that reach it. WGC can skip an intermediate capture.
+                const bool neuralSurface = neural && UsesShaderMoonNrV2();
+                if (neuralSurface || (neural && UsesNvidiaNeuralRuntime())) {
+                    // The capture can skip frames even when the content rectangle has not changed.
+                    if (neuralSurface && neuralSequence && frame.sequence > neuralSequence &&
+                        frame.sequence - neuralSequence > 1) neuralReset = true;
                     neuralReset = neuralReset || frame.contentRect != neuralRect ||
                         (neuralSequence && frame.sequence <= neuralSequence) ||
                         (neuralQpc && (frame.captureQpc <= neuralQpc || QpcToMs(frame.captureQpc - neuralQpc) > 250.0));
@@ -2449,6 +2469,7 @@ struct Engine::Impl {
                     scale->ResetSourceCache();
                     ResetReliefHistory();
                     lastTextureSize = frame.textureSize;
+                    if (neuralSurface) neuralReset = true;
                 }
                 // Real frame time estimate; maintained with and without generation.
                 const bool stable = UpdatePeriod(frame);
@@ -2461,9 +2482,18 @@ struct Engine::Impl {
                 bool aaDone = false;
                 const bool depthMotion = relief && appliedRelief.tier == ReliefTier::MotionDepth;
                 const bool neuralMotion = neural && UsesNvidiaNeuralRuntime() && neural->SupportsSharedMotion();
-                if (willGenerate || useAlsr || WantsAaMotion() || depthMotion || neuralMotion) {
+                const bool neuralDepth = neuralSurface && !splitView &&
+                    (neuralBeforeFg || !willGenerate || !fgIsRemote);
+                const bool otherMotion = willGenerate || useAlsr || WantsAaMotion() || depthMotion || neuralMotion;
+                if (otherMotion || neuralDepth) {
                     if (!sharedMotion) sharedMotion = std::make_unique<SharedMotion>(captureOnNeural ? NrDevice() : *device);
                     auto motionSettings = willGenerate ? runtimeFgSettings : fgCfg.settings;
+                    if (!otherMotion) {
+                        // Standalone lighting only needs coarse parallax. Keep
+                        // the existing flow settings for any other consumer.
+                        motionSettings = FrameGenSettings{};
+                        motionSettings.flowScale = .25f;
+                    }
                     if (WantsAaMotion()) {
                         const auto aaMotionSettings = AaMotionSettings();
                         if (!willGenerate && !useAlsr && !neuralMotion) motionSettings = aaMotionSettings;
@@ -2473,7 +2503,7 @@ struct Engine::Impl {
                     }
                     motionSettings.hardwareAcceleration = willGenerate && runtimeFgSettings.hardwareAcceleration;
                     motionSettings.hudProtection |= relief && appliedRelief.protectHud;
-                    sharedMotion->Push(frame, motionSettings, depthMotion || useAlsr);
+                    sharedMotion->Push(frame, motionSettings, depthMotion || useAlsr || neuralDepth);
                 } else if (sharedMotion) {
                     sharedMotion->Reset();
                 }

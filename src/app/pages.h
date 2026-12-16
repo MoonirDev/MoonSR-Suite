@@ -62,17 +62,19 @@ struct AppUi {
     ui::Row* modelEmptyRow = nullptr;
     ui::ComboBox* activeModel = nullptr;
     ui::ComboBox *nrRuntime = nullptr, *nrPreset = nullptr, *nrShaderPreset = nullptr,
-                 *nrStyle = nullptr, *nrSuperliteQuality = nullptr;
+                 *nrStyle = nullptr, *nrSuperliteQuality = nullptr, *nrMoonModel = nullptr;
     ui::Row *nrActiveModelRow = nullptr, *nrVendorPresetRow = nullptr, *nrShaderPresetRow = nullptr,
-            *nrPassesRow = nullptr, *nrStyleRow = nullptr, *nrAutoSkinRow = nullptr,
+            *nrPassesRow = nullptr, *nrStyleRow = nullptr, *nrEnhanceFacesRow = nullptr, *nrAutoSkinRow = nullptr,
             *nrSkinRow = nullptr, *nrColourRow = nullptr;
+    ui::Row *nrMoonModelRow = nullptr, *nrTextureUpscalingRow = nullptr;
     ui::Row *nrAddModelRow = nullptr, *nrFolderRow = nullptr;
     bool* nrModelsSection = nullptr;
     ui::InfoBar* nrActiveGpu = nullptr;
     ui::Slider* nrPasses = nullptr;
     ui::Slider *nrResolution = nullptr, *nrIntensity = nullptr, *nrStructure = nullptr, *nrTone = nullptr,
                *nrSkin = nullptr, *nrDetail = nullptr, *nrColour = nullptr;
-    ui::ToggleSwitch *nrAutoSkin = nullptr, *nrSuperlite = nullptr;
+    ui::ToggleSwitch *nrEnhanceFaces = nullptr, *nrAutoSkin = nullptr, *nrSuperlite = nullptr;
+    ui::ToggleSwitch* nrTextureUpscaling = nullptr;
     ui::Button* nrReset = nullptr;
     static constexpr int kPictureControls = 10;
     ui::ToggleSwitch* pictureEnabled = nullptr;

@@ -74,6 +74,11 @@ See [benchmarks](documentation/BENCHMARKS.md) for test hardware, settings, and r
 
 ### Neural rendering
 
+- **MoonNR v2 preview (R240)** is available in this branch. Build from source, then open
+  **Neural rendering** and choose **MoonNR** → **MoonNR v2**. Start with one pass and
+  try **Neural Texture Upscaling** for finer detail. Turn off **Enhance faces** to protect
+  detected faces. Existing profiles keep v1. Fine patterns can shimmer and shadows may
+  shift during camera motion. See the [preview guide](documentation/NR_BRIDGE.md#moonnr).
 - **MoonNR** is the default when you enable neural rendering. Choose Balanced, Quality, or Performance
   and run 1–20 passes. Each pass processes the previous result.
 - **DLSS 5** is MoonSR's selector for imported runtimes. Supported options include NVIDIA `nvngx_dlssnr.dll`,

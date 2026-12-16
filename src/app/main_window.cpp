@@ -1046,8 +1046,12 @@ void MainWindow::WireHandlers() {
         neuralWanted_ = ui_.neural->checked();
         OnNeuralChange();
     };
-    ui_.nrRuntime->onChange = [this] {
+    ui_.nrRuntime->onChange = ui_.nrMoonModel->onChange = [this] {
         OnNeuralChange();
+        SaveNow();
+    };
+    ui_.nrEnhanceFaces->onChange = ui_.nrTextureUpscaling->onChange = [this] {
+        SubmitNeuralSettings();
         SaveNow();
     };
     ui_.nrAutoSkin->onChange = [this] { OnNeuralChange(); };
@@ -1074,6 +1078,8 @@ void MainWindow::WireHandlers() {
     };
     ui_.nrReset->onChange = [this] {
         const NeuralSettings s;
+        ui_.nrMoonModel->SetSelected(s.moonModel == 2 ? 1 : 0);
+        ui_.nrTextureUpscaling->SetChecked(s.neuralTextureUpscaling);
         ui_.nrPreset->SetSelected(static_cast<int>(s.preset));
         ui_.nrShaderPreset->SetSelected(static_cast<int>(s.shaderPreset));
         ui_.nrStyle->SetSelected(static_cast<int>(s.style));
@@ -1085,10 +1091,12 @@ void MainWindow::WireHandlers() {
         ui_.nrSkin->SetValue(static_cast<int>(s.skinPercent));
         ui_.nrDetail->SetValue(static_cast<int>(s.detailPercent));
         ui_.nrColour->SetValue(static_cast<int>(s.colourPercent));
+        ui_.nrEnhanceFaces->SetChecked(s.enhanceFaces);
         ui_.nrAutoSkin->SetChecked(s.autoMask);
         ui_.nrSuperlite->SetChecked(s.superlite);
         ui_.nrSuperliteQuality->SetSelected(static_cast<int>(s.superliteQuality));
         OnNeuralChange();
+        SaveNow();
     };
     ui_.orderList->onChange = [this] { OnOrderChanged(); };
     ui_.orderReset->onChange = [this] {
@@ -2029,6 +2037,8 @@ void MainWindow::ApplySettingsToUi() {
     selectedModelId_ = settings_.neuralModelId;
     const auto& nr = settings_.neuralSettings;
     ui_.nrRuntime->SetSelected(static_cast<int>(nr.runtime));
+    ui_.nrMoonModel->SetSelected(nr.moonModel == 2 ? 1 : 0);
+    ui_.nrTextureUpscaling->SetChecked(nr.neuralTextureUpscaling);
     ui_.nrPreset->SetSelected(static_cast<int>(nr.preset));
     ui_.nrShaderPreset->SetSelected(static_cast<int>(nr.shaderPreset));
     ui_.nrStyle->SetSelected(static_cast<int>(nr.style));
@@ -2040,6 +2050,7 @@ void MainWindow::ApplySettingsToUi() {
     ui_.nrSkin->SetValue(static_cast<int>(nr.skinPercent));
     ui_.nrDetail->SetValue(static_cast<int>(nr.detailPercent));
     ui_.nrColour->SetValue(static_cast<int>(nr.colourPercent));
+    ui_.nrEnhanceFaces->SetChecked(nr.enhanceFaces);
     ui_.nrAutoSkin->SetChecked(nr.autoMask);
     ui_.nrSuperlite->SetChecked(nr.superlite);
     ui_.nrSuperliteQuality->SetSelected(static_cast<int>(nr.superliteQuality));
@@ -2988,7 +2999,10 @@ void MainWindow::ApplyTestOptionsLate() {
                          : EqualNoCase(test_.focus, L"fgmultiplier") ? static_cast<ui::Control*>(ui_.fgMultiplier)
                          : EqualNoCase(test_.focus, L"fgtarget")     ? static_cast<ui::Control*>(ui_.fgTarget)
                          : EqualNoCase(test_.focus, L"nrruntime")    ? static_cast<ui::Control*>(ui_.nrRuntime)
+                         : EqualNoCase(test_.focus, L"nrmodel")      ? static_cast<ui::Control*>(ui_.nrMoonModel)
                          : EqualNoCase(test_.focus, L"nrquality")    ? static_cast<ui::Control*>(ui_.nrShaderPreset)
+                         : EqualNoCase(test_.focus, L"nrintensity")  ? static_cast<ui::Control*>(ui_.nrIntensity)
+                         : EqualNoCase(test_.focus, L"nrreset")      ? static_cast<ui::Control*>(ui_.nrReset)
                          : EqualNoCase(test_.focus, L"shaderpreset") ? static_cast<ui::Control*>(ui_.shaderPreset)
                                                                      : nullptr;
         if (f) view_.FocusControl(f, true);
@@ -3053,10 +3067,15 @@ void MainWindow::WriteTestStatus() {
         const auto nr = CurrentNeuralSettings();
         text += std::format(L"nrRuntimes={}\r\nnrRuntime={}\r\nnrQuality={}\r\nnrVendorPreset={}\r\nnrPasses={}\r\n"
                             L"nrQualityHit={}\r\nnrNetworkHit={}\r\nnrPassesHit={}\r\nnrModels={}\r\n"
+                            L"nrEnhanceFaces={}\r\nnrEnhanceFacesHit={}\r\n"
+                            L"nrMoonModel={}\r\nnrMoonModelHit={}\r\nnrTextureUpscaling={}\r\nnrTextureUpscalingHit={}\r\n"
                             L"nrGpu={}\r\nnrFrames={}\r\nmainGpu={}\r\n",
                             ui_.nrRuntime->Count(), ui_.nrRuntime->Selected(), nr.shaderPreset, nr.preset, nr.passes,
                             view_.TestControlHit(ui_.nrShaderPreset), view_.TestControlHit(ui_.nrPreset),
                             view_.TestControlHit(ui_.nrPasses), ui_.addModel->visible,
+                            nr.enhanceFaces, view_.TestControlHit(ui_.nrEnhanceFaces),
+                            nr.moonModel, view_.TestControlHit(ui_.nrMoonModel),
+                            nr.neuralTextureUpscaling, view_.TestControlHit(ui_.nrTextureUpscaling),
                             st.neuralRenderingActive ? st.neuralAdapterName : L"", st.neuralProcessedFrames, st.adapterName);
     }
     const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
@@ -3118,6 +3137,8 @@ Vendor MainWindow::NeuralAdapterVendor() const {
 NeuralSettings MainWindow::CurrentNeuralSettings() const {
     NeuralSettings s;
     s.runtime = static_cast<NeuralRuntime>(ui_.nrRuntime->ItemData(ui_.nrRuntime->Selected()));
+    s.moonModel = static_cast<uint32_t>(ui_.nrMoonModel->ItemData(ui_.nrMoonModel->Selected()));
+    s.neuralTextureUpscaling = ui_.nrTextureUpscaling->checked();
     s.shaderPreset = static_cast<uint32_t>(std::max(0, ui_.nrShaderPreset->Selected()));
     s.preset = static_cast<uint32_t>(std::max(0, ui_.nrPreset->Selected()));
     s.style = static_cast<uint32_t>(std::max(0, ui_.nrStyle->Selected()));
@@ -3129,6 +3150,7 @@ NeuralSettings MainWindow::CurrentNeuralSettings() const {
     s.skinPercent = static_cast<uint32_t>(ui_.nrSkin->value());
     s.detailPercent = static_cast<uint32_t>(ui_.nrDetail->value());
     s.colourPercent = static_cast<uint32_t>(ui_.nrColour->value());
+    s.enhanceFaces = ui_.nrEnhanceFaces->checked();
     s.autoMask = ui_.nrAutoSkin->checked();
     s.superlite = ui_.nrSuperlite->checked();
     s.superliteQuality = static_cast<uint32_t>(std::max(0, ui_.nrSuperliteQuality->Selected()));
@@ -3236,7 +3258,10 @@ void MainWindow::UpdateNeuralState() {
         row->visible = visible;
         for (const auto& entry : row->ctrls) entry.first->SetVisible(visible);
     };
+    show(ui_.nrMoonModelRow, shader);
+    show(ui_.nrTextureUpscalingRow, shader && ui_.nrMoonModel->ItemData(ui_.nrMoonModel->Selected()) == 2);
     show(ui_.nrShaderPresetRow, shader);
+    show(ui_.nrEnhanceFacesRow, shader);
     show(ui_.nrActiveModelRow, !shader && canUseNvidia);
     ui_.activeModel->SetEnabled(!shader && canUseNvidia && !models_.empty());
     for (auto* row : {ui_.nrVendorPresetRow, ui_.nrStyleRow, ui_.nrAutoSkinRow, ui_.nrSkinRow,

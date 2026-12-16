@@ -10,8 +10,21 @@ moonsr_add_shader(screen/emulation_ps.hlsl ps_5_0 g_ps_screen_shader)
 moonsr_add_shader(scale/nearest_ps.hlsl     ps_5_0 g_ps_nearest)
 
 # MoonNR
+moonsr_add_shader(neural/shader_nr.hlsl ps_5_0 g_ps_nr_faces ENTRY ClassifyFace)
+moonsr_add_shader(neural/shader_nr.hlsl ps_5_0 g_ps_nr_smooth ENTRY SmoothFace)
 moonsr_add_shader(neural/shader_nr.hlsl ps_5_0 g_ps_nr_infer ENTRY Infer)
 moonsr_add_shader(neural/shader_nr.hlsl ps_5_0 g_ps_nr_compose ENTRY Compose)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_survey ENTRY SurveySurface DEPENDS neural/shader_nr.hlsl neural/shader_nr_gloss.hlsli neural/shader_nr_sheen.hlsli)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_light ENTRY GatherLight DEPENDS neural/shader_nr.hlsl)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_light_texture ENTRY GatherLightAndTexture DEPENDS neural/shader_nr.hlsl neural/shader_nr_detail.hlsli)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_surround ENTRY GatherSurround DEPENDS neural/shader_nr.hlsl)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_irradiance ENTRY GatherIrradiance DEPENDS neural/shader_nr.hlsl neural/shader_nr_visibility.hlsli neural/shader_nr_transfer.hlsli)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_filter_diffuse ENTRY FilterDiffuse DEPENDS neural/shader_nr.hlsl)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_project_lights ENTRY ProjectLights DEPENDS neural/shader_nr.hlsl)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_infer_v2 ENTRY InferV2 DEPENDS neural/shader_nr.hlsl)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_refine_v2 ENTRY RefineV2 DEPENDS neural/shader_nr.hlsl)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_compose_v2 ENTRY ComposeV2 DEPENDS neural/shader_nr.hlsl neural/shader_nr_facet.hlsli)
+moonsr_add_shader(neural/shader_nr_v2.hlsl ps_5_0 g_ps_nr_texture ENTRY ComposeTexture DEPENDS neural/shader_nr.hlsl neural/shader_nr_facet.hlsli)
 
 # --- shader-engineer: conventional scalers and filters ---
 moonsr_add_shader(scale/bicubic_ps.hlsl     ps_5_0 g_ps_bicubic)

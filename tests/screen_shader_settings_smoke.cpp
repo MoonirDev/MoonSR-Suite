@@ -29,21 +29,28 @@ int wmain(int argc, wchar_t** argv) {
     vignette.pattern = 73;
     const ScreenShaderStack stack{vignette, expected};
     if (verify) {
-        if (LoadSettings().screenShaders != stack || LoadSettings().reliefMode != 3) return 1;
-        std::puts("A new process read the saved shader stack in order.");
+        const auto settings = LoadSettings();
+        const auto& nr = settings.neuralSettings;
+        if (settings.screenShaders != stack || settings.reliefMode != 3 || nr.enhanceFaces || !nr.autoMask ||
+            nr.moonModel != 2 || !nr.neuralTextureUpscaling) return 1;
+        std::puts("A new process read the shader stack and MoonNR settings.");
         return 0;
     }
 
-    if (!LoadSettings().screenShaders.empty()) return 1;
+    const auto fresh = LoadSettings();
+    if (!fresh.screenShaders.empty() || fresh.neuralSettings.moonModel != 1 ||
+        fresh.neuralSettings.neuralTextureUpscaling) return 1;
     const auto path = AppDataDirectory() + L"\\settings.ini";
     if (!WritePrivateProfileStringW(L"FrameGeneration", L"Enabled", L"1", path.c_str()) ||
         !LoadSettings().screenShaders.empty()) return 1;
 
     // Profiles without a runtime key used Preset for DLSS. Early MoonNR previews
     // used the same key for shader quality only when Runtime was explicitly zero.
-    if (!WritePrivateProfileStringW(L"Neural", L"Preset", L"2", path.c_str())) return 1;
+    if (!WritePrivateProfileStringW(L"Neural", L"Preset", L"2", path.c_str()) ||
+        !WritePrivateProfileStringW(L"Neural", L"AutoSkin", L"0", path.c_str())) return 1;
     auto nr = LoadSettings().neuralSettings;
-    if (nr.runtime != NeuralRuntime::Shader || nr.preset != 2 || nr.shaderPreset != 0) return 1;
+    if (nr.runtime != NeuralRuntime::Shader || nr.preset != 2 || nr.shaderPreset != 0 ||
+        !nr.enhanceFaces || nr.autoMask || nr.moonModel != 1 || nr.neuralTextureUpscaling) return 1;
     if (!WritePrivateProfileStringW(L"Neural", L"Runtime", L"0", path.c_str())) return 1;
     nr = LoadSettings().neuralSettings;
     if (nr.preset != 0 || nr.shaderPreset != 2) return 1;
@@ -51,6 +58,10 @@ int wmain(int argc, wchar_t** argv) {
         !WritePrivateProfileStringW(L"Neural", L"ShaderPreset", L"1", path.c_str())) return 1;
     nr = LoadSettings().neuralSettings;
     if (nr.runtime != NeuralRuntime::Vendor || nr.preset != 2 || nr.shaderPreset != 1) return 1;
+    if (!WritePrivateProfileStringW(L"Neural", L"MoonModel", L"41", path.c_str()) ||
+        !WritePrivateProfileStringW(L"Neural", L"NeuralTextureUpscaling", L"1x", path.c_str())) return 1;
+    nr = LoadSettings().neuralSettings;
+    if (nr.moonModel != 1 || nr.neuralTextureUpscaling) return 1;
 
     if (!WritePrivateProfileStringW(L"Shaders", L"Preset", L"71", path.c_str()) ||
         !LoadSettings().screenShaders.empty() ||
@@ -76,6 +87,11 @@ int wmain(int argc, wchar_t** argv) {
         settings.reliefMode = mode;
         if (!SaveSettings(settings) || LoadSettings().reliefMode != mode) return 1;
     }
-    std::puts("Shader stack order, per-effect settings, empty stack, and legacy migration passed.");
+    settings.neuralSettings.enhanceFaces = false;
+    settings.neuralSettings.autoMask = true;
+    settings.neuralSettings.moonModel = 2;
+    settings.neuralSettings.neuralTextureUpscaling = true;
+    if (!SaveSettings(settings) || LoadSettings().neuralSettings != settings.neuralSettings) return 1;
+    std::puts("Shader stack settings, legacy migration, and MoonNR preferences passed.");
     return 0;
 }
