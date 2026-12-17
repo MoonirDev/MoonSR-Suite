@@ -131,6 +131,9 @@ struct AppUi {
     ui::Button *importTheme = nullptr, *exportTheme = nullptr;
     ui::InfoBar* themeMsg = nullptr;
     // Settings: recording, hotkeys
+    ui::NumberBox* recordSeconds = nullptr;
+    ui::ComboBox* recordingGpu = nullptr;
+    ui::ComboBox* recordingFormat = nullptr;
     ui::Button *record = nullptr, *openRecordings = nullptr, *openLog = nullptr;
     ui::InfoBar* hotkeyNote = nullptr;
     ui::Row *hotkeyToggleRow = nullptr, *hotkeyRecordRow = nullptr;

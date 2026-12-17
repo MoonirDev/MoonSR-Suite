@@ -99,6 +99,9 @@ Source: "..\LICENSE";                                DestDir: "{app}"; Flags: ig
 Source: "..\THIRD_PARTY_NOTICES.md";                 DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md";                              DestDir: "{app}"; Flags: ignoreversion
 ; GPL-3.0 text that applies to MoonSR_NrBridge.dll (and the third-party notices that go with it).
+Source: "..\src\diag\third_party\NVENC-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\src\diag\third_party\amf\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "AMD-AMF.txt"; Flags: ignoreversion
+Source: "..\src\diag\third_party\vpl\LICENSE"; DestDir: "{app}\licenses"; DestName: "Intel-oneVPL-MIT.txt"; Flags: ignoreversion
 Source: "..\addons\moonsr_nr_bridge\LICENSE";                                         DestDir: "{app}\licenses"; DestName: "GPL-3.0.txt"; Flags: ignoreversion
 Source: "..\addons\moonsr_nr_bridge\neural_rendering\NOTICE.md";                      DestDir: "{app}\licenses"; DestName: "NeuralRendering-NOTICE.md"; Flags: ignoreversion
 Source: "..\addons\moonsr_nr_bridge\neural_rendering\licenses\OptiScaler-GPL-3.0.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion

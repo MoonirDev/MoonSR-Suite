@@ -818,8 +818,16 @@ void BuildPages(ui::View& view, AppUi& u) {
     // ---------------------------------------------------------------- Settings (formerly Diagnostics)
     {
         ui::Page* p = view.AddPage(L"Settings", kIconDiag, L"Settings");
+        u.recordSeconds = p->Make<ui::NumberBox>();
+        u.recordSeconds->Setup(1, kMaxRecordingSeconds, L" s");
+        u.recordSeconds->SetValue(10);
+        u.recordingGpu = p->Make<ui::ComboBox>();
+        u.recordingFormat = p->Make<ui::ComboBox>();
+        u.recordingFormat->AddItem(L"Lossless frames (PNG)");
+        u.recordingFormat->AddItem(L"Lossless video (MOV)");
+        u.recordingFormat->AddItem(L"Compressed MP4 (H.264)");
         u.record = p->Make<ui::Button>();
-        u.record->text = L"Record 120 frames for diagnostics";
+        u.record->text = L"Start recording";
         u.openRecordings = p->Make<ui::Button>();
         u.openRecordings->text = L"Open recordings folder";
         u.openLog = p->Make<ui::Button>();
@@ -876,15 +884,21 @@ void BuildPages(ui::View& view, AppUi& u) {
 
         p->AddSection(L"Recording");
         ui::Card& rec = p->AddCard();
+        p->AddRow(rec, kIconRecord, L"Recording format",
+                  L"MP4 uses lossy compression at up to 30 fps to reduce load.", {{u.recordingFormat, 224.0f}});
+        p->AddRow(rec, kIconRecord, L"Encoding GPU",
+                  L"AMD and Intel encode MP4 only. Lossless MOV uses NVIDIA or CPU.", {{u.recordingGpu, 292.0f}});
+        p->AddRow(rec, kIconRecord, L"Recording duration",
+                  L"Choose 1 to 600 seconds for any format.", {{u.recordSeconds, 110.0f}});
         p->AddRow(rec, kIconRecord, L"Frame recording",
-                  L"Saves the output and the captured frames as PNG files. Scaling must be running.", {{u.record, 0.0f}});
+                  L"Records the final output while scaling is running.", {{u.record, 0.0f}});
         p->AddRow(rec, kIconFolder, L"Recordings", L"Where diagnostic recordings are saved", {{u.openRecordings, 0.0f}});
 
         p->AddSection(L"Hotkeys");
         ui::Card& hk = p->AddCard();
         u.hotkeyToggleRow = &p->AddRow(hk, kIconKeyboard, L"Start or stop scaling",
                                        L"Starts on the foreground window with no countdown", {{k1, 0.0f}});
-        u.hotkeyRecordRow = &p->AddRow(hk, kIconRecord, L"Record frames", L"Records 120 output frames while scaling",
+        u.hotkeyRecordRow = &p->AddRow(hk, kIconRecord, L"Record frames", L"Uses the selected format and duration",
                                        {{k2, 0.0f}});
         p->AddInfo(u.hotkeyNote);
 

@@ -79,7 +79,10 @@ struct Engine::Impl {
         NeuralSettings settings;
     };
     std::optional<NeuralChange> pendingNeuralChange; // guarded by mutex
-    uint32_t recordRequestFrames = 0; // guarded by mutex; non-zero = start a recording
+    RecordingEncoder recordEncoder;
+    int recordSeconds = 10;
+    RecordingMode recordMode = RecordingMode::Diagnostic;
+    uint32_t recordRequestFrames = 0;
     std::wstring recordRequestDir;
 
     // Pipeline-thread state.
@@ -2354,10 +2357,16 @@ struct Engine::Impl {
                                   : ScalePass::ScalerName(settings.scaler);
             } else {
             {
+                RecordingEncoder encoder;
+                RecordingMode mode;
+                int seconds;
                 uint32_t wantFrames = 0;
                 std::wstring wantDir;
                 {
                     std::lock_guard lock(mutex);
+                    encoder = recordEncoder;
+                    seconds = recordSeconds;
+                    mode = recordMode;
                     wantFrames = recordRequestFrames;
                     wantDir = recordRequestDir;
                     recordRequestFrames = 0;
@@ -2369,17 +2378,19 @@ struct Engine::Impl {
                         L"scaler '{}', sharpness {:.2f}, frame generation requested x{} effective x{}, input {}x{}, output {}x{}",
                         ScalePass::ScalerName(settings.scaler), settings.sharpness, fgRequested, activeMultiplier,
                         stats.inputSize.width, stats.inputSize.height, stats.outputSize.width, stats.outputSize.height);
-                    if (!recorder || !recorder->Begin(wantDir, wantFrames, description))
+                    if (!recorder || !recorder->Begin(wantDir, wantFrames, description, mode, seconds, encoder))
                         MSR_LOG_WARN(L"Could not start a recording in '{}': {}", wantDir, recError);
                     else
-                        MSR_LOG_INFO(L"Recording {} frames to '{}'", wantFrames, wantDir);
+                        MSR_LOG_INFO(L"Recording to '{}'", wantDir);
                 }
                 std::wstring doneDir;
                 const bool finished = recorder && recorder->PollFinished(doneDir);
                 const bool active = recorder && recorder->Active();
                 if (finished) MSR_LOG_INFO(L"Recording finished: '{}'", doneDir);
                 std::lock_guard lock(mutex);
-                stats.recording = active;
+                if (wantFrames) stats.recordingFailed = !active && !finished;
+                if (finished) stats.recordingFailed = doneDir.empty();
+                stats.recording = active || (!finished && stats.recording && !stats.recordingFailed);
                 if (finished) stats.lastRecordingDir = doneDir;
             }
 
@@ -3141,11 +3152,15 @@ void Engine::SetVsync(bool vsync) {
     impl_->liveVsync = vsync;
 }
 
-bool Engine::RecordFrames(uint32_t outputFrames, const std::wstring& directory) {
-    if (!impl_->alive || outputFrames == 0 || directory.empty()) return false;
+bool Engine::RecordFrames(uint32_t outputFrames, const std::wstring& directory, RecordingMode mode, int seconds, RecordingEncoder encoder) {
+    if (!impl_->alive || (mode == RecordingMode::Diagnostic && outputFrames == 0) || directory.empty()) return false;
     std::lock_guard lock(impl_->mutex);
     if (impl_->stats.recording || impl_->recordRequestFrames != 0) return false;
-    impl_->recordRequestFrames = outputFrames;
+    impl_->stats.recording = true;
+    impl_->recordEncoder = encoder;
+    impl_->recordSeconds = seconds;
+    impl_->recordMode = mode;
+    impl_->recordRequestFrames = mode == RecordingMode::Diagnostic ? outputFrames : 1;
     impl_->recordRequestDir = directory;
     return true;
 }

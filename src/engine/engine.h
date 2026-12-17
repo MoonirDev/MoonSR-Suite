@@ -193,6 +193,7 @@ struct EngineStats {
     std::wstring aaNote;
     double aaGpuMs = 0.0;
     // Diagnostic recording (see Engine::RecordFrames).
+    bool recordingFailed = false;
     bool recording = false;            // a recording is in progress
     std::wstring lastRecordingDir;     // folder of the most recently finished recording
     double frameGenCoverage = 0.0;     // share of real frames (0..1) that got generated frames in the last interval
@@ -248,7 +249,8 @@ public:
     // as PNG files into `directory`. This provides exact paired frames so the real
     // output can be inspected. Recording stalls the pipeline on every frame: the images are exact, the timing is
     // not representative. Returns false if the engine is not running or a recording is already in progress.
-    bool RecordFrames(uint32_t outputFrames, const std::wstring& directory);
+    bool RecordFrames(uint32_t outputFrames, const std::wstring& directory, RecordingMode mode = RecordingMode::Diagnostic,
+                      int seconds = 10, RecordingEncoder encoder = {});
 
     EngineStats GetStats() const;
 

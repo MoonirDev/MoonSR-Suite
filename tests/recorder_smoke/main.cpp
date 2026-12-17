@@ -137,7 +137,27 @@ struct Expect {
 
 } // namespace
 
-int main() {
+static double ProcessCpuMs() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+    return static_cast<double>(ticks(kernel) + ticks(user)) / 10000.0;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    bool software = false, requireNv = false, requireFallback = false, motion = false;
+    std::wstring adapter, encoderName;
+    std::string mp4Encoder;
+    for (int i = 1; i < argc; ++i) {
+        if (std::wstring_view(argv[i]) == L"--software") software = true;
+        else if (std::wstring_view(argv[i]) == L"--require-fallback") requireFallback = true;
+        else if (std::wstring_view(argv[i]) == L"--motion") motion = true;
+        else if (std::wstring_view(argv[i]) == L"--require-amf") mp4Encoder = "AMD AMF H.264";
+        else if (std::wstring_view(argv[i]) == L"--require-qsv") mp4Encoder = "Intel Quick Sync H.264";
+        else if (std::wstring_view(argv[i]) == L"--require-nvenc") requireNv = true;
+        else if (std::wstring_view(argv[i]) == L"--encoder" && i + 1 < argc) encoderName = argv[++i];
+        else adapter = argv[i];
+    }
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(co)) { printf("CoInitializeEx failed\n"); return 1; }
     int rc = 0;
@@ -150,9 +170,29 @@ int main() {
         const fs::path run2 = root / (L"run_" + std::to_wstring(GetTickCount64()) + L"_b");
 
         std::wstring err;
-        auto gpu = GpuDevice::Create(nullptr, err);
+        LUID luid{};
+        if (!adapter.empty()) {
+            const auto adapters = GpuDevice::EnumerateAdapters();
+            auto it = std::find_if(adapters.begin(), adapters.end(), [&](const auto& a) {
+                return a.name.find(adapter) != std::wstring::npos;
+            });
+            if (it == adapters.end()) { CoUninitialize(); return 1; }
+            luid = it->luid;
+        }
+        auto gpu = GpuDevice::Create(adapter.empty() ? nullptr : &luid, err);
         if (!gpu) { wprintf(L"GpuDevice::Create failed: %s\n", err.c_str()); CoUninitialize(); return 1; }
         wprintf(L"adapter: %s\n", gpu->Info().name.c_str());
+        RecordingEncoder encoder;
+        encoder.software = software;
+        if (!encoderName.empty()) {
+            for (const auto& a : GpuDevice::EnumerateAdapters()) {
+                if (a.name.find(encoderName) != std::wstring::npos) {
+                    encoder.adapter = a.luid;
+                    break;
+                }
+            }
+            Check(encoder.adapter.LowPart || encoder.adapter.HighPart, "encoding adapter found");
+        }
         auto rec = FrameRecorder::Create(*gpu, err);
         Check(rec != nullptr, "FrameRecorder::Create");
         if (!rec) { CoUninitialize(); return 1; }
@@ -310,6 +350,93 @@ int main() {
         for (const auto& e : fs::directory_iterator(run2)) { (void)e; ++count2; }
         Check(count2 == 3, "Capture after completion writes nothing (1 png + index.csv + info.txt)");
         Check(!rec->PollFinished(again), "no spurious PollFinished");
+
+        // Timed sessions must finish even when the output stops changing.
+        for (auto mode : {RecordingMode::Frames, RecordingMode::Video, RecordingMode::Mp4}) {
+            const auto dir = run1 / (mode == RecordingMode::Mp4 ? L"mp4" : mode == RecordingMode::Video ? L"video" : L"frames");
+            const int seconds = mode == RecordingMode::Video ? 2 : 1;
+            const auto started = GetTickCount64();
+            Check(rec->Begin(dir.wstring(), 0, L"timed", mode, seconds, encoder), "begin timed recording");
+            RecordedFrameInfo i;
+            i.kind = RecordedKind::Input;
+            rec->Capture(tB.Get(), {}, i);
+            i.kind = RecordedKind::Real;
+            rec->Capture(tA.Get(), {}, i);
+            gpu->Context()->Flush();  // Stand in for Present on this offscreen device.
+            for (int poll = 0; poll < 10; ++poll) {
+                Sleep(10);
+                rec->PollFinished(again);
+            }
+            i.kind = RecordedKind::Generated;
+            i.phase = 0.5f;
+            rec->Capture(tC.Get(), {}, i);
+            Check(rec->Active(), "timed capture ignores frame count");
+            Check(WaitFinished(*rec, finishedDir) && fs::path(finishedDir) == dir, "timed capture finishes");
+            Check(GetTickCount64() - started >= seconds * 1000ULL - 10 && GetTickCount64() - started < seconds * 1000ULL + 2000,
+                  "captures for the selected duration");
+            Check(ReadLines(dir / L"index.csv").size() == 3, "only two outputs recorded");
+            if (mode == RecordingMode::Frames) {
+                Pixels got;
+                Check(ReadPng(wic.Get(), dir / L"out_0001_real.png", got) && EqualIgnoringAlpha(got, pA), "timed real PNG");
+                Check(ReadPng(wic.Get(), dir / L"out_0002_gen_t0.50.png", got) && EqualIgnoringAlpha(got, pC), "timed generated PNG");
+            } else if (mode == RecordingMode::Mp4) {
+                const auto path = dir / L"output.mp4";
+                Check(fs::exists(path) && fs::file_size(path) > 100, "compressed MP4 written");
+            } else {
+                const auto path = dir / L"output.mov";
+                Check(fs::exists(path) && fs::file_size(path) < 2ULL * 1283 * 717 * 4, "movie smaller than raw BGRA");
+            }
+        }
+
+        // Compare capture-thread cost under paced 1080p submissions. No timing
+        // threshold: driver scheduling and codec availability vary by machine.
+        auto hd = Upload(dev, MakePattern(1, 1920, 1080), DXGI_FORMAT_B8G8R8A8_UNORM);
+        auto alternate = motion ? Upload(dev, MakePattern(3, 1920, 1080), DXGI_FORMAT_B8G8R8A8_UNORM) : hd;
+        for (auto mode : {RecordingMode::Video, RecordingMode::Mp4}) {
+            const int seconds = motion && mode == RecordingMode::Mp4 ? 5 : 1;
+            const auto dir = run1 / (mode == RecordingMode::Mp4 ? L"paced_mp4" : L"paced_mov");
+            const double cpu = ProcessCpuMs();
+            Check(rec->Begin(dir.wstring(), 0, L"paced", mode, seconds, encoder), "begin paced capture");
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
+            double cost = 0;
+            int calls = 0;
+            RecordedFrameInfo info;
+            info.kind = RecordedKind::Real;
+            while (rec->Active() && Clock::now() - start < std::chrono::seconds(seconds)) {
+                const auto before = Clock::now();
+                const bool changed = motion && mode == RecordingMode::Mp4 && (calls / 6) % 2;
+                info.realIndex = static_cast<uint64_t>(calls);
+                rec->Capture(changed ? alternate.Get() : hd.Get(), {}, info);
+                rec->PollFinished(again);
+                cost += std::chrono::duration<double, std::milli>(Clock::now() - before).count();
+                gpu->Context()->Flush();
+                ++calls;
+                std::this_thread::sleep_until(start + std::chrono::microseconds(calls * 1000000 / 60));
+            }
+            Check(WaitFinished(*rec, finishedDir) && fs::path(finishedDir) == dir, "paced capture finalized");
+            const double elapsedCpu = ProcessCpuMs() - cpu;
+            const auto rows = ReadLines(dir / L"index.csv");
+            const auto details = ReadLines(dir / L"info.txt");
+            if (!mp4Encoder.empty()) {
+                const auto expected = mode == RecordingMode::Mp4 ? "encoder: " + mp4Encoder : "encoder: software";
+                Check(std::find(details.begin(), details.end(), expected) != details.end(), "requested encoder or lossless fallback active");
+            }
+            if ((requireNv || (!mp4Encoder.empty() && mode == RecordingMode::Mp4)) && !encoderName.empty()) {
+                const auto utf8 = std::filesystem::path(encoderName).u8string();
+                const std::string needle(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+                Check(std::any_of(details.begin(), details.end(), [&](const auto& row) {
+                    return row.starts_with("encoding_gpu: ") && row.find(needle) != std::string::npos;
+                }), "selected encoding GPU used");
+            }
+            if (requireNv || software || requireFallback) {
+                const auto expected = (software || requireFallback) ? "encoder: software" : "encoder: NVIDIA NVENC H.264";
+                Check(std::find(details.begin(), details.end(), expected) != details.end(), "requested encoder active");
+            }
+            printf("1080p %s: %d calls, %.2f ms capture thread, %.2f ms process CPU, %zu frames\n",
+                   mode == RecordingMode::Mp4 ? "MP4" : "MOV", calls, cost, elapsedCpu, rows.empty() ? 0 : rows.size() - 1);
+            Check(rows.size() > 1 && (mode != RecordingMode::Mp4 || rows.size() <= static_cast<size_t>(seconds * 30 + 2)), "paced sample count");
+        }
 
         // Destructor drains and joins.
         rec.reset();

@@ -152,6 +152,8 @@ AppSettings LoadSettings() {
             g.name = ReadString(path, section, (p + L"Name").c_str());
             return g;
         };
+        s.recordingGpu = read(L"Gpu", L"Recording");
+        s.softwareRecording = ReadInt(path, L"Gpu", L"RecordingSoftware", 0) != 0;
         if (ReadInt(path, L"Gpu", L"PerStage", 0) != 0) {
             static const wchar_t* const kPrefix[StageGpuCount] = {L"Neural", L"FrameGen", L"Upscaling", L"Relief",
                                                                   L"AntiAliasing"};
@@ -171,6 +173,9 @@ AppSettings LoadSettings() {
     s.confineCursor = ReadInt(path, L"Scaling", L"ConfineCursor", 1) != 0;
     s.closeToTray = ReadInt(path, L"App", L"CloseToTray", 0) != 0;
     s.neuralSetupCollapsed = ReadInt(path, L"Neural", L"SetupCollapsed", 0) != 0;
+    s.recordSeconds = std::clamp(ReadInt(path, L"App", L"RecordSeconds", 10), 1, kMaxRecordingSeconds);
+    s.recordingFormat = std::clamp(ReadInt(path, L"App", L"RecordingFormat",
+        ReadInt(path, L"App", L"RecordVideo", 0) != 0 ? 1 : 0), 0, 2);
     s.visualEffects = ReadInt(path, L"App", L"VisualEffects", 1) != 0;
     s.theme = ReadString(path, L"App", L"Theme");
     if (s.theme.empty()) s.theme = L"dark";
@@ -276,6 +281,10 @@ bool SaveSettings(const AppSettings& s) {
     bool ok = true;
     ok &= WriteInt(path, L"Source", L"UseForeground", s.useForeground ? 1 : 0);
     ok &= WriteString(path, L"Output", L"MonitorDevice", s.monitorDevice);
+    ok &= WriteInt(path, L"Gpu", L"RecordingSoftware", s.softwareRecording ? 1 : 0);
+    ok &= WriteInt(path, L"Gpu", L"RecordingVendorId", s.recordingGpu.vendorId);
+    ok &= WriteInt(path, L"Gpu", L"RecordingDeviceId", s.recordingGpu.deviceId);
+    ok &= WriteString(path, L"Gpu", L"RecordingName", s.recordingGpu.name);
     ok &= WriteInt(path, L"Gpu", L"PerStage", 1);
     {
         static const wchar_t* const kPrefix[StageGpuCount] = {L"Neural", L"FrameGen", L"Upscaling", L"Relief",
@@ -296,6 +305,8 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"Scaling", L"ConfineCursor", s.confineCursor ? 1 : 0);
     ok &= WriteInt(path, L"App", L"CloseToTray", s.closeToTray ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"SetupCollapsed", s.neuralSetupCollapsed ? 1 : 0);
+    ok &= WriteInt(path, L"App", L"RecordSeconds", s.recordSeconds);
+    ok &= WriteInt(path, L"App", L"RecordingFormat", s.recordingFormat);
     ok &= WriteInt(path, L"App", L"VisualEffects", s.visualEffects ? 1 : 0);
     ok &= WriteString(path, L"App", L"Theme", s.theme);
     ok &= WriteInt(path, L"Scaling", L"ShowFrameCounter", s.showFrameCounter ? 1 : 0);

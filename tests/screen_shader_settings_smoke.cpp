@@ -29,6 +29,9 @@ int wmain(int argc, wchar_t** argv) {
     vignette.pattern = 73;
     const ScreenShaderStack stack{vignette, expected};
     if (verify) {
+        const auto saved = LoadSettings();
+        if (saved.recordingGpu.vendorId != 0x10de || saved.recordingGpu.deviceId != 0x2507 ||
+            saved.recordingGpu.name != L"Recording test GPU" || saved.softwareRecording) return 1;
         if (LoadSettings().screenShaders != stack || LoadSettings().reliefMode != 3) return 1;
         std::puts("A new process read the saved shader stack in order.");
         return 0;
@@ -67,6 +70,10 @@ int wmain(int argc, wchar_t** argv) {
     if (LoadSettings().screenShaders != ScreenShaderStack{migrated}) return 1;
 
     auto settings = LoadSettings();
+    settings.softwareRecording = true;
+    if (!SaveSettings(settings) || !LoadSettings().softwareRecording) return 1;
+    settings.softwareRecording = false;
+    settings.recordingGpu = {0x10de, 0x2507, L"Recording test GPU"};
     settings.screenShaders = {vignette, expected, vignette, {}};
     if (!SaveSettings(settings) || LoadSettings().screenShaders != stack) return 1;
     settings.screenShaders.clear();

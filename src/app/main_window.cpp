@@ -924,6 +924,12 @@ void MainWindow::WireHandlers() {
     view_.defaultActionPage = PageHome;
     ui_.start->onChange = [this] { ToggleFromButton(); };
     ui_.refresh->onChange = [this] { PopulateWindows(); };
+    ui_.recordSeconds->onChange = [this] { SaveNow(); };
+    ui_.recordingGpu->onChange = [this] { SaveNow(); };
+    ui_.recordingFormat->onChange = [this] {
+        ui_.recordingGpu->SetEnabled(!recording_ && ui_.recordingFormat->Selected() > 0);
+        SaveNow();
+    };
     ui_.record->onChange = [this] { StartRecording(); };
     ui_.costRun->onChange = [this] { StartCost(); };
     ui_.costStop->onChange = [this] {
@@ -1214,6 +1220,9 @@ void MainWindow::PopulateAdapters() {
         intelPresent_ |= a.vendor == Vendor::Intel;
     }
 
+    ui_.recordingGpu->Clear();
+    ui_.recordingGpu->AddItem(L"Auto (output GPU)", 0);
+    ui_.recordingGpu->AddItem(L"Software (CPU)", -1);
     for (ui::ComboBox* combo : ui_.stageGpu) {
         combo->Clear();
         combo->AddItem(L"Auto", 0); // the GPU that drives the output monitor (explained on the page)
@@ -1227,6 +1236,15 @@ void MainWindow::PopulateAdapters() {
             text += std::format(L" ({:.1f} GB)", static_cast<double>(a.dedicatedVideoMemory) / (1024.0 * 1024.0 * 1024.0));
         } else {
             text += L" (shared memory)";
+        }
+        if (!a.isSoftware) {
+            const auto data = static_cast<long long>(i + 1);
+            if (a.vendorId == 0x10de) ui_.recordingGpu->AddItem(a.name, data);
+            // Navi 24 (RX 6500 XT / 6400) has no hardware H.264 encoder.
+            if (a.vendorId == 0x1002 && a.deviceId != 0x743f)
+                ui_.recordingGpu->AddItem(a.name + L" (AMF)", data);
+            if (a.vendorId == 0x8086)
+                ui_.recordingGpu->AddItem(a.name + L" (Quick Sync)", data);
         }
         for (ui::ComboBox* combo : ui_.stageGpu) combo->AddItem(text, static_cast<long long>(i + 1));
     }
@@ -1958,6 +1976,20 @@ void MainWindow::ApplySettingsToUi() {
     ui_.cursor->SetChecked(settings_.showCursor);
     ui_.confine->SetChecked(settings_.confineCursor);
     ui_.closeToTray->SetChecked(settings_.closeToTray);
+    ui_.recordSeconds->SetValue(settings_.recordSeconds);
+    ui_.recordingFormat->SetSelected(settings_.recordingFormat);
+    int encoderSel = settings_.softwareRecording ? 1 : 0;
+    if (!settings_.softwareRecording && !settings_.recordingGpu.IsAuto()) {
+        const auto& pref = settings_.recordingGpu;
+        for (int i = 2; i < ui_.recordingGpu->Count(); ++i) {
+            const auto& a = adapters_[static_cast<size_t>(ui_.recordingGpu->ItemData(i) - 1)];
+            if (a.vendorId == pref.vendorId && a.deviceId == pref.deviceId && a.name == pref.name) {
+                encoderSel = i;
+                break;
+            }
+        }
+    }
+    ui_.recordingGpu->SetSelected(encoderSel);
     ui_.visualEffects->SetChecked(settings_.visualEffects);
     ui_.counter->SetChecked(settings_.showFrameCounter);
     ui_.upscaling->SetChecked(settings_.upscaling);
@@ -2077,6 +2109,15 @@ AppSettings MainWindow::CaptureSettings() const {
     s.showCursor = ui_.cursor->checked();
     s.confineCursor = ui_.confine->checked();
     s.closeToTray = ui_.closeToTray->checked();
+    s.recordSeconds = ui_.recordSeconds->value();
+    s.recordingFormat = ui_.recordingFormat->Selected();
+    const auto encoder = ui_.recordingGpu->ItemData(ui_.recordingGpu->Selected());
+    s.softwareRecording = encoder == -1;
+    s.recordingGpu = {};
+    if (encoder > 0 && static_cast<size_t>(encoder) <= adapters_.size()) {
+        const auto& a = adapters_[static_cast<size_t>(encoder - 1)];
+        s.recordingGpu = {a.vendorId, a.deviceId, a.name};
+    }
     s.visualEffects = ui_.visualEffects->checked();
     s.theme = themeKey_;
     s.showFrameCounter = ui_.counter->checked();
@@ -2440,12 +2481,20 @@ void MainWindow::StartRecording() {
     const std::wstring dir = std::format(L"{}\\{:04}{:02}{:02}_{:02}{:02}{:02}", root, t.wYear, t.wMonth, t.wDay, t.wHour,
                                          t.wMinute, t.wSecond);
     CreateDirectoriesRecursive(root);
-    if (engine_.RecordFrames(120, dir)) {
+    const int format = ui_.recordingFormat->Selected();
+    const auto mode = format == 2 ? RecordingMode::Mp4 : format == 1 ? RecordingMode::Video : RecordingMode::Frames;
+    const int seconds = ui_.recordSeconds->value();
+    RecordingEncoder encoder;
+    const auto choice = ui_.recordingGpu->ItemData(ui_.recordingGpu->Selected());
+    encoder.software = choice == -1;
+    if (choice > 0 && static_cast<size_t>(choice) <= adapters_.size())
+        encoder.adapter = adapters_[static_cast<size_t>(choice - 1)].luid;
+    if (engine_.RecordFrames(0, dir, mode, seconds, encoder)) {
         recording_ = true;
         recordingPendingUntil_ = GetTickCount64() + 1500;
         messageHoldUntil_ = 0;
         MSR_LOG_INFO(L"Diagnostic recording started: {}", dir);
-        SetMessage(L"Recording 120 frames...");
+        SetMessage(std::format(L"Recording output for {} s...", seconds));
     } else {
         MSR_LOG_WARN(L"Engine refused to start a recording");
         SetMessage(L"Could not start recording.", Severity::Error);
@@ -2751,6 +2800,8 @@ void MainWindow::ShowStats(const EngineStats& st) {
     }
     const bool nowRecording = st.recording || GetTickCount64() < recordingPendingUntil_;
     if (nowRecording != recording_) {
+        if (!nowRecording && st.recordingFailed)
+            SetMessage(L"Recording failed. Check disk space and the MoonSR log.", Severity::Error);
         recording_ = nowRecording;
         UpdateControlStates();
     }
@@ -2870,7 +2921,10 @@ void MainWindow::UpdateControlStates() {
     UpdateNeuralState();
     UpdateAlsrUi();
     UpdateCostUi();
-    ui_.record->SetText(recording_ ? L"Recording..." : L"Record 120 frames for diagnostics");
+    ui_.record->SetText(recording_ ? L"Recording..." : L"Start recording");
+    ui_.recordSeconds->SetEnabled(!recording_);
+    ui_.recordingFormat->SetEnabled(!recording_);
+    ui_.recordingGpu->SetEnabled(!recording_ && ui_.recordingFormat->Selected() > 0);
     ui_.record->SetEnabled(running && !recording_);
     view_.SetNavStatus(running ? L"Scaling" : (counting ? L"Starting" : L"Idle"), running);
     view_.Invalidate();

@@ -8,8 +8,8 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**[v1.5.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.1)** — The **Sharpness** slider
-now adjusts the finished [MoonSR v3](#using-moonsr-v3) image without changing how V3 reconstructs detail.
+**[v1.5.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.2)** adds timed recording
+of the final MoonSR output and lets you choose a separate GPU for video encoding.
 
 ## Getting started
 
@@ -27,6 +27,20 @@ game window** under **Upscaling**.
 
 **Screenshots and recording** — Capture the display to include MoonSR effects. Capturing just the game
 window records the original image.
+
+Under **Settings → Recording**, choose individual PNG frames (default), a lossless MOV,
+or a smaller, lossy H.264 MP4. Both video formats are silent. MP4 samples up to 30 fps, skips samples
+when the encoder falls behind, and pads odd dimensions to even pixels. **Encoding GPU** can follow the output
+GPU (Auto), use software, or use a separate GPU. MP4 supports NVIDIA NVENC, AMD AMF and Intel Quick
+Sync (oneVPL with a D3D11 hardware runtime reporting the selected adapter LUID). Lossless MOV uses NVENC
+on supported NVIDIA cards and CPU PNG compression on AMD or Intel. The RX 6500 XT has no H.264 encoder.
+For example, choose the integrated Radeon for MP4 and keep scaling on the RTX 5060. Frames still pass
+through system memory. The selection applies to the next recording, including hotkey recordings. If hardware encoding cannot start,
+MoonSR uses Windows Media Foundation for MP4 or PNG compression for MOV. Check the recording’s
+`info.txt` for the encoder. Lossless H.264 requires a player that supports High 4:4:4 Predictive.
+Set the duration from 1 to 600 seconds (default 10), then click **Start recording**
+or press **Ctrl+Alt+R** while scaling. File size depends on image detail, resolution and frame rate.
+Recording can slow playback. Use **Open recordings folder** to find the files and timing index.
 
 ### Using MoonSR v3
 
@@ -96,6 +110,12 @@ Each version links to its full GitHub release notes and installer. Dates use UTC
 [1.5](#15-series) · [1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
 
 ### 1.5 series
+
+#### [v1.5.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.2) — Frame recording (2026-12-17)
+
+- Record 1–600 seconds of final output as PNG frames, lossless MOV or H.264 MP4.
+- Choose a separate encoding GPU for MP4 with NVENC, AMF or Quick Sync, or use NVENC for lossless MOV.
+- Save recording preferences for the Settings button and Ctrl+Alt+R.
 
 #### [v1.5.1](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.1) — Sharpness hotfix (2026-12-15)
 

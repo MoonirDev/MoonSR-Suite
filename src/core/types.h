@@ -10,6 +10,14 @@
 
 namespace moonsr {
 
+inline constexpr int kMaxRecordingSeconds = 600;
+struct RecordingEncoder {
+    LUID adapter{};  // Zero follows the output device.
+    bool software = false;
+};
+
+enum class RecordingMode { Diagnostic, Frames, Video, Mp4 };
+
 struct Size {
     uint32_t width = 0;
     uint32_t height = 0;

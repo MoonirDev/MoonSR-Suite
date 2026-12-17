@@ -26,6 +26,8 @@ struct AppSettings {
     // Output: monitors are matched by device name. Empty = Auto.
     std::wstring monitorDevice;
     // GPU per stage (the old single processing GPU is migrated into every stage when reading an old settings.ini).
+    GpuPref recordingGpu;
+    bool softwareRecording = false;
     GpuPref stageGpu[StageGpuCount];
     // Scaling
     bool upscaling = true;    // false = upscaling off: the image is shown 1:1 (frame generation can still run)
@@ -38,6 +40,8 @@ struct AppSettings {
     std::wstring theme = L"dark";   // [App] Theme: light | dark | retro or the file stem of an imported theme
     bool closeToTray = false;       // window close hides to the notification area instead of exiting
     bool neuralSetupCollapsed = false;  // Neural rendering page: setup details hidden (only offered once everything is ready)
+    int recordSeconds = 10;
+    int recordingFormat = 0;  // PNG, MOV, MP4
     bool visualEffects = true;      // [App] VisualEffects: transparency, glow and animations of the window
     bool showFrameCounter = false; // "<game fps>/<displayed fps>" in the top-left corner of the output
     // Frame generation
