@@ -89,6 +89,7 @@ public:
     }
 
     FramePairInfo PairInfo() const override { return inner_->PairInfo(); }
+    bool LosslessFallback() const override { return inner_->LosslessFallback(); }
     FrameGenAcceleration Acceleration() const override { return pushed_ ? inner_->Acceleration() : FrameGenAcceleration::None; }
 
     ID3D11Texture2D* RealFrame(uint32_t index) const override {

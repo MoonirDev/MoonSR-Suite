@@ -124,6 +124,7 @@ struct EngineConfig {
 enum class EngineState : uint32_t { Idle, Starting, Running, Recovering, Failed };
 
 struct EngineStats {
+    bool losslessFallback = false;
     EngineState state = EngineState::Idle;
     Size inputSize;             // captured game image size
     Size outputSize;            // output monitor resolution

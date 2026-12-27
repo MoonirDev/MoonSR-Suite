@@ -10,7 +10,15 @@ MoonSR's own code is MIT-licensed (see [LICENSE](LICENSE)). The parts below keep
 | `addons/moonsr_nr_bridge/neural_rendering/` | Subset of the Neural Rendering addon by FriedSnowman ([ls-addon-manager](https://github.com/FriedSnowman/ls-addon-manager), `addons/NeuralRendering`); includes `third_party/optiscaler/dlssnr.hlsl` from [OptiScaler_DLSSNR](https://github.com/Dagherbou/OptiScaler_DLSSNR) at `9737616` and a modified extraction of its forwarder (`src/model_forwarder.cpp`). Details in its [NOTICE](addons/moonsr_nr_bridge/neural_rendering/NOTICE.md). | GPL-3.0-only, [LICENSE](addons/moonsr_nr_bridge/neural_rendering/LICENSE); [OptiScaler GPL-3.0](addons/moonsr_nr_bridge/neural_rendering/licenses/OptiScaler-GPL-3.0.txt), [RenoDX attribution](addons/moonsr_nr_bridge/neural_rendering/licenses/RenoDX_ATTRIBUTION.txt) |
 
 Anyone distributing `MoonSR_NrBridge.dll` must also offer its corresponding source (the `addons/moonsr_nr_bridge/`
-folder and the build files), as GPL-3.0 requires. Distributing MoonSR without the bridge involves only the MIT terms.
+folder and the build files), as GPL-3.0 requires.
+
+## Lossless Scaling integration
+
+`MoonSR_Lossless.dll` is a separate GPL-3.0-only add-on. Include its corresponding source and build files
+when distributing the binary. Its [notice](addons/moonsr_lossless/NOTICE.md) identifies the LSFG4-VK graph,
+XStreamingDesktop and lsfg-vk references, and NVIDIA Image Scaling configuration code.
+See the [GPL text](addons/moonsr_lossless/LICENSE) and [MIT notices](addons/moonsr_lossless/third_party/).
+Lossless Scaling resources come from the user's own installation and are excluded from MoonSR packages.
 
 ## MIT
 

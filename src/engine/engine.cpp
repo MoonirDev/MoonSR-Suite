@@ -2114,6 +2114,8 @@ struct Engine::Impl {
                 if (haveAppliedOrder && alsr) alsr->Reset();
                 if (alsrMotion) alsrMotion->Reset();
                 lastUpscaleFirst = upscaleFirst;
+                if (pendingIndex >= pendingCount && lastUpscaleSettings.scaler >= ScalerKind::LosslessLS1 &&
+                    (!settings.enabled || settings.scaler < ScalerKind::LosslessLS1)) scale->ReleaseLossless();
                 lastUpscaleSettings = settings;
                 haveAppliedOrder = true;
             }
@@ -2352,6 +2354,7 @@ struct Engine::Impl {
                     if (!p.real) stats.generatedPresented++;
                 }
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
+                                  : settings.scaler >= ScalerKind::LosslessLS1 && scale && scale->LosslessFallback() ? L"Lanczos-3 (Lossless Scaling unavailable)"
                                   : nativeV3 ? L"MoonSR v3 (native 1:1)"
                                   : (IsTemporalScaler(settings.scaler) && !pendingAlsr && !pendingAlsrAfterNeural && !(useAlsr && pendingPreScaled)) ? L"Lanczos-3 (temporal upscaler not active)"
                                   : ScalePass::ScalerName(settings.scaler);
@@ -2809,6 +2812,7 @@ struct Engine::Impl {
                 stats.framesDropped += frame.droppedBefore;
                 if (ps == PresentStatus::Ok) stats.framesPresented++;
                 stats.scalerName = !settings.enabled ? L"Off (shown 1:1)"
+                                  : settings.scaler >= ScalerKind::LosslessLS1 && scale && scale->LosslessFallback() ? L"Lanczos-3 (Lossless Scaling unavailable)"
                                   : nativeV3 ? L"MoonSR v3 (native 1:1)"
                                   : (IsTemporalScaler(settings.scaler) && !directAlsr) ? L"Lanczos-3 (temporal upscaler not active)"
                                   : ScalePass::ScalerName(settings.scaler);
@@ -2838,6 +2842,7 @@ struct Engine::Impl {
                 const double gameFpsNow = rateFps > 0.0 ? rateFps : periodSlowMs > 0.0 ? 1000.0 / periodSlowMs : stats.capturedFps;
                 EvaluateAutoLoad(gameFpsNow);
                 stats.frameGenMode = autoMode ? FrameGenMode::Auto : FrameGenMode::Fixed;
+                stats.losslessFallback = fg && fg->LosslessFallback();
                 stats.frameGenRatio = windowAcquired ? static_cast<double>(windowPresented) / windowAcquired : 1.0;
                 if (autoMode) {
                     const bool autoOn = fg && autoRequestedFps > 0;
@@ -3016,6 +3021,8 @@ struct Engine::Impl {
                             L"A steady frame cap in the game helps.", stats.frameGenCoverage * 100.0);
                     }
                 }
+                if (stats.losslessFallback)
+                    stats.frameGenNote = L"LSFG unavailable at this size or on this GPU. Using MoonFG.";
                 if (QpcToMs(QpcNow() - lastStatsLogQpc) >= 5000.0) {
                     lastStatsLogQpc = QpcNow();
                     MSR_LOG_INFO(L"Stats: in {}x{} captured {:.1f} fps, displayed {:.1f} fps, generated {:.1f} fps, FG requested x{} "

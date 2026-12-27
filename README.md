@@ -8,8 +8,8 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**[v1.5.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.2)** adds timed recording
-of the final MoonSR output and lets you choose a separate GPU for video encoding.
+**[v1.5.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.3)** adds optional
+[Lossless Scaling integration](#lossless-scaling-experimental) for frame generation and upscaling.
 
 ## Getting started
 
@@ -86,6 +86,22 @@ MoonSR estimates motion and relative depth from captured images. It has no acces
 depth buffer, or camera jitter. Displayed FPS includes generated frames, so it doesn't measure input responsiveness.
 See [benchmarks](documentation/BENCHMARKS.md) for test hardware, settings, and results.
 
+### Lossless Scaling (experimental)
+
+Install [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/). With scaling stopped,
+choose **Settings → Application → Lossless Scaling → Integrate**. Discovery is off by default.
+MoonSR remembers your choice. Choose **Disconnect** to remove these options and stop future discovery.
+Close the standalone app to avoid a conflict with the scaling hotkey. MoonSR reads compatible shaders from
+your local installation and runs them inside its own capture and presentation pipeline.
+
+1. Choose **Frame generation → Model** for LSFG 1, 2, 2 Performance, 3.1, 3.1 Performance or 4.
+2. Choose **Upscaling → Scaler** for the **LS •** options, including LS1, Anime4K, FSR and NIS.
+3. In **Load order**, move the two stages and assign each its own GPU as usual. Either choice works
+   independently, so you can pair LSFG with a MoonSR scaler or use LS1 without frame generation.
+
+Existing defaults remain unchanged. If choices are missing, check the installation and restart MoonSR.
+See [compatibility and setup](addons/moonsr_lossless/NOTICE.md) for supported resources, limits and fallbacks.
+
 ### Neural rendering
 
 - **MoonNR** is the default when you enable neural rendering. Choose Balanced, Quality, or Performance
@@ -110,6 +126,13 @@ Each version links to its full GitHub release notes and installer. Dates use UTC
 [1.5](#15-series) · [1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
 
 ### 1.5 series
+
+#### [v1.5.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.3) — Optional Lossless Scaling integration (2026-12-27)
+
+- Choose **Settings → Application → Lossless Scaling → Integrate** to use compatible local models.
+  Discovery is off by default. **Disconnect** removes the options.
+- Select LSFG and upscalers independently with the existing load order and per-stage GPU controls.
+- The built-in frame generation model is now called **MoonFG**.
 
 #### [v1.5.2](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.2) — Frame recording (2026-12-17)
 
@@ -337,8 +360,9 @@ Binaries are written to `build\main\bin`:
 
 MoonSR is released under the [MIT licence](LICENSE).
 
-The exception is the neural rendering bridge (`addons/moonsr_nr_bridge/`, including the `neural_rendering/`
-sources it compiles). It contains OptiScaler code and is therefore **GPL-3.0-only**. It builds as the separate `MoonSR_NrBridge.dll`, which MoonSR loads at run time.
+The neural rendering bridge (`MoonSR_NrBridge.dll`, including OptiScaler code) and the optional
+Lossless Scaling integration (`MoonSR_Lossless.dll`) are separate **GPL-3.0-only** add-ons loaded at run time.
+MoonSR does not distribute Lossless Scaling or its models.
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every third-party component and its licence.
 
 MoonSR includes and downloads no NVIDIA, AMD or Intel runtime, model or weights. DLSS is a trademark of NVIDIA

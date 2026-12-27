@@ -1,3 +1,4 @@
+#include "gpu/lossless.h"
 #include "upscale/scale_pass.h"
 
 #include "core/log.h"
@@ -45,6 +46,7 @@ struct ScalerEntry {
     ScalerKind kind;
     const wchar_t* name;
     ShaderBlob ps;
+    ls::Model model = ls::None;
 };
 
 #define MSR_BLOB(x) ShaderBlob{x, sizeof(x)}
@@ -57,6 +59,22 @@ const std::array<ScalerEntry, static_cast<size_t>(ScalerKind::Count)> kScalers =
     {ScalerKind::MoonSRSpatial, L"MoonSR Spatial", MSR_BLOB(g_ps_moonsr_spatial)},
     {ScalerKind::MoonALSR, L"MoonSR v2", {}},
     {ScalerKind::MoonSRV3, L"MoonSR v3", {}},
+    {ScalerKind::LosslessLS1, L"LS • LS1 Balanced", {}, ls::LS1},
+    {ScalerKind::LosslessLS1Fast, L"LS • LS1 Performance", {}, ls::LS1Fast},
+    {ScalerKind::LosslessAnimeS, L"LS • Anime4K S", {}, ls::AnimeS},
+    {ScalerKind::LosslessAnimeM, L"LS • Anime4K M", {}, ls::AnimeM},
+    {ScalerKind::LosslessAnimeL, L"LS • Anime4K L", {}, ls::AnimeL},
+    {ScalerKind::LosslessAnimeVL, L"LS • Anime4K VL", {}, ls::AnimeVL},
+    {ScalerKind::LosslessAnimeUL, L"LS • Anime4K UL", {}, ls::AnimeUL},
+    {ScalerKind::LosslessFsr, L"LS • FSR", {}, ls::Fsr},
+    {ScalerKind::LosslessFsrFast, L"LS • FSR Optimized", {}, ls::FsrFast},
+    {ScalerKind::LosslessNis, L"LS • NIS", {}, ls::Nis},
+    {ScalerKind::LosslessBicubic, L"LS • Bicubic CAS", {}, ls::Bicubic},
+    {ScalerKind::LosslessSgsr, L"LS • SGSR", {}, ls::Sgsr},
+    {ScalerKind::LosslessSharp, L"LS • Sharp Bilinear", {}, ls::Sharp},
+    {ScalerKind::LosslessXbr, L"LS • xBR", {}, ls::Xbr},
+    {ScalerKind::LosslessNearest, L"LS • Nearest", {}, ls::Nearest},
+    {ScalerKind::LosslessInteger, L"LS • Integer", {}, ls::Nearest},
 }};
 
 const ScalerEntry& Entry(ScalerKind kind) {
@@ -132,7 +150,8 @@ public:
         if (!srcSrv) return false;
 
         const Size srcSize{static_cast<uint32_t>(srcRect.Width()), static_cast<uint32_t>(srcRect.Height())};
-        const RectI dstRect = ComputeDestRect(srcSize, dstSize, settings.fit);
+        const RectI dstRect = ComputeDestRect(srcSize, dstSize,
+            settings.scaler == ScalerKind::LosslessInteger ? FitMode::Integer : settings.fit);
         if (outDestRect) *outDestRect = dstRect;
         const Size dstRectSize{static_cast<uint32_t>(dstRect.Width()), static_cast<uint32_t>(dstRect.Height())};
 
@@ -149,6 +168,45 @@ public:
 
         const bool sharpen = psSharpen_ && settings.sharpness > 0.0f && settings.scaler != ScalerKind::Nearest;
         if (sharpen && !EnsureIntermediate(dstRectSize, srcDesc.Format)) return false;
+
+        ID3D11PixelShader* reconstruct = ps_[scaler].Get();
+        Size reconstructSize{srcDesc.Width, srcDesc.Height};
+        RectI reconstructRect = srcRect;
+        const auto model = Entry(settings.scaler).model;
+        if (model != ls::None) {
+            lsFallback_ = true;
+            // Supply a tight SRV. Network neighbourhood reads must not see the window border.
+            if (srcSize != reconstructSize) {
+                if (!crop_ || srcSize != cropSize_ || cropFormat_ != srcDesc.Format) {
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = srcSize.width;
+                    td.Height = srcSize.height;
+                    td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    td.Format = srcDesc.Format;
+                    ComPtr<ID3D11Texture2D> tex;
+                    ComPtr<ID3D11ShaderResourceView> view;
+                    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &tex)) ||
+                        FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &view))) return false;
+                    crop_ = tex;
+                    cropView_ = view;
+                    cropSize_ = srcSize;
+                    cropFormat_ = td.Format;
+                }
+                const D3D11_BOX box{UINT(srcRect.left), UINT(srcRect.top), 0, UINT(srcRect.right), UINT(srcRect.bottom), 1};
+                ctx_->CopySubresourceRegion(crop_.Get(), 0, 0, 0, 0, src, 0, &box);
+                srcSrv = cropView_.Get();
+                reconstructSize = srcSize;
+                reconstructRect = {0, 0, srcRect.Width(), srcRect.Height()};
+            }
+            if (auto view = lossless_.Run(dev_, {model, srcSize, dstRectSize}, srcSrv)) {
+                lsFallback_ = false;
+                srcSrv = view;
+                reconstruct = ps_[static_cast<size_t>(ScalerKind::Nearest)].Get();
+                reconstructSize = dstRectSize;
+                reconstructRect = {0, 0, dstRect.Width(), dstRect.Height()};
+            }
+        }
 
         const float black[4] = {0, 0, 0, 1};
         ctx_->ClearRenderTargetView(dst, black);
@@ -167,12 +225,12 @@ public:
         if (sharpen) {
             // Stage 1: scale into the intermediate at destination-rect resolution.
             const RectI full{0, 0, dstRect.Width(), dstRect.Height()};
-            ok = Draw(ps_[scaler].Get(), srcSrv, Size{srcDesc.Width, srcDesc.Height}, srcRect, intermediateRtv_.Get(),
+            ok = Draw(reconstruct, srcSrv, reconstructSize, reconstructRect, intermediateRtv_.Get(),
                       full, settings.sharpness);
             // Stage 2: sharpen from the intermediate into the destination rectangle (1:1).
             ok = ok && Draw(psSharpen_.Get(), intermediateSrv_.Get(), dstRectSize, full, dst, dstRect, settings.sharpness);
         } else {
-            ok = Draw(ps_[scaler].Get(), srcSrv, Size{srcDesc.Width, srcDesc.Height}, srcRect, dst, dstRect,
+            ok = Draw(reconstruct, srcSrv, reconstructSize, reconstructRect, dst, dstRect,
                       settings.sharpness);
         }
 
@@ -192,6 +250,19 @@ private:
         return false;
     }
 
+    ls::Effect lossless_;
+    bool lsFallback_ = false;
+    bool LosslessFallback() const override { return lsFallback_; }
+    void ReleaseLossless() override {
+        lossless_.Reset();
+        crop_.Reset();
+        cropView_.Reset();
+        lsFallback_ = false;
+    }
+    ComPtr<ID3D11Texture2D> crop_;
+    ComPtr<ID3D11ShaderResourceView> cropView_;
+    Size cropSize_{};
+    DXGI_FORMAT cropFormat_ = DXGI_FORMAT_UNKNOWN;
     bool Draw(ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv, Size srcTexSize, const RectI& srcRect,
               ID3D11RenderTargetView* rtv, const RectI& dstRect, float sharpness) {
         D3D11_MAPPED_SUBRESOURCE map;
@@ -306,7 +377,8 @@ std::unique_ptr<ScalePass> ScalePass::Create(GpuDevice& device, std::wstring& er
 
 std::vector<ScalerDesc> ScalePass::ListScalers() {
     std::vector<ScalerDesc> out;
-    for (const auto& e : kScalers) out.push_back({e.kind, e.name, e.ps.data != nullptr});
+    for (const auto& e : kScalers)
+        out.push_back({e.kind, e.name, e.ps.data != nullptr || ls::Available(e.model)});
     return out;
 }
 

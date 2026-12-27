@@ -30,6 +30,10 @@ int wmain(int argc, wchar_t** argv) {
     const ScreenShaderStack stack{vignette, expected};
     if (verify) {
         const auto saved = LoadSettings();
+        if (!saved.losslessEnabled) return 1;
+        if (saved.frameGenModel != 4 || saved.lsfg2Multiplier != 3 || saved.scalerName != L"LS • LS1 Balanced" ||
+            saved.pipelineOrder != L"aa,upscaling,framegen,neural,relief" ||
+            saved.stageGpu[StageGpuFrameGen].name != L"Interpolation GPU") return 1;
         if (saved.recordingGpu.vendorId != 0x10de || saved.recordingGpu.deviceId != 0x2507 ||
             saved.recordingGpu.name != L"Recording test GPU" || saved.softwareRecording) return 1;
         if (LoadSettings().screenShaders != stack || LoadSettings().reliefMode != 3) return 1;
@@ -70,6 +74,14 @@ int wmain(int argc, wchar_t** argv) {
     if (LoadSettings().screenShaders != ScreenShaderStack{migrated}) return 1;
 
     auto settings = LoadSettings();
+    if (settings.frameGenModel != 0 || settings.lsfg2Multiplier != 2) return 1;
+    if (settings.losslessEnabled) return 1;
+    settings.losslessEnabled = true;
+    settings.frameGenModel = 4;
+    settings.lsfg2Multiplier = 3;
+    settings.scalerName = L"LS • LS1 Balanced";
+    settings.pipelineOrder = L"aa,upscaling,framegen,neural,relief";
+    settings.stageGpu[StageGpuFrameGen] = {0x10de, 0x2507, L"Interpolation GPU"};
     settings.softwareRecording = true;
     if (!SaveSettings(settings) || !LoadSettings().softwareRecording) return 1;
     settings.softwareRecording = false;

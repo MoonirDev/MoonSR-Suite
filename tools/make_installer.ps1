@@ -45,11 +45,11 @@ $iscc = Find-Iscc $IsccPath
 # Build.
 $bd = Join-Path $root $BuildDir
 if (-not $SkipBuild) {
-    # MoonSR depends on the bridge, host and forwarder targets, so building MoonSR builds all four shipped binaries.
+    # MoonSR depends on the bridge, host and forwarder targets, so building MoonSR builds all shipped binaries.
     & (Join-Path $PSScriptRoot "build.ps1") -BuildDir $BuildDir -Config $Config -Target MoonSR
 }
 $bin = Join-Path $bd "bin"
-$required = "MoonSR.exe", "MoonSR_NrHost.exe", "MoonSR_NrBridge.dll", "NeuralRendering_nvngx.dll"
+$required = "MoonSR.exe", "MoonSR_NrHost.exe", "MoonSR_NrBridge.dll", "MoonSR_Lossless.dll", "NeuralRendering_nvngx.dll"
 foreach ($f in $required) { if (-not (Test-Path (Join-Path $bin $f))) { throw "Missing build output: $bin\$f" } }
 
 # Package.

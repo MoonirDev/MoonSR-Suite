@@ -94,10 +94,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#BuildBin}\MoonSR.exe";                    DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildBin}\MoonSR_NrHost.exe";             DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildBin}\MoonSR_NrBridge.dll";           DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildBin}\MoonSR_Lossless.dll";           DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildBin}\NeuralRendering_nvngx.dll";     DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE";                                DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md";                 DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md";                              DestDir: "{app}"; Flags: ignoreversion
+Source: "..\addons\moonsr_lossless\NOTICE.md";                                        DestDir: "{app}\licenses"; DestName: "Lossless-NOTICE.md"; Flags: ignoreversion
+Source: "..\addons\moonsr_lossless\third_party\LICENSE*";                            DestDir: "{app}\licenses"; Flags: ignoreversion
 ; GPL-3.0 text that applies to MoonSR_NrBridge.dll (and the third-party notices that go with it).
 Source: "..\src\diag\third_party\NVENC-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\src\diag\third_party\amf\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "AMD-AMF.txt"; Flags: ignoreversion

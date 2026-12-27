@@ -53,6 +53,7 @@ public:
 
     // Diagnostic output instead of the interpolated colour (for tools and tuning).
     virtual void SetDebugView(FrameGenDebugView view) = 0;
+    virtual bool LosslessFallback() const { return false; }
 };
 
 } // namespace moonsr

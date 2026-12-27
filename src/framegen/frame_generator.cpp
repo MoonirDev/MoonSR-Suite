@@ -53,6 +53,7 @@
 #include "g_ps_fg_interpolate.h"
 #include "g_cs_fg_pixsel.h"
 #include "g_ps_fg_aa.h"
+#include "g_ps_lossless.h"
 #include "g_cs_fg_packmotion.h"
 #include "g_cs_fg_unpackstats.h"
 
@@ -1065,7 +1066,10 @@ public:
         return true;
     }
 
-    void SetSettings(const FrameGenSettings& settings) override { motion_.SetSettings(settings); }
+    void SetSettings(const FrameGenSettings& settings) override {
+        if (settings.model != motion_.settings_.model) { lossless_.Reset(); lsFallback_ = false; }
+        motion_.SetSettings(settings);
+    }
     bool PushFrame(ID3D11Texture2D* src, const RectI& rect, int64_t qpc) override {
         return motion_.PushFrame(src, rect, qpc);
     }
@@ -1073,7 +1077,12 @@ public:
         return motion_.PushFrameWithMotion(src, rect, qpc, motion);
     }
     ID3D11ShaderResourceView* RealFrameSrv(uint32_t index) const override { return motion_.RealFrameSrv(index); }
-    void Reset() override { motion_.Reset(); }
+    void Reset() override {
+        motion_.Reset();
+        lossless_.InvalidateHistory();
+        lastPair_ = 0;
+        lsFallback_ = false;
+    }
     FramePairInfo PairInfo() const override { return motion_.PairInfo(); }
     ID3D11Texture2D* RealFrame(uint32_t index) const override { return motion_.RealFrame(index); }
     Size FrameSize() const override { return motion_.FrameSize(); }
@@ -1089,6 +1098,51 @@ public:
 
     bool Interpolate(float t, ID3D11RenderTargetView* dst, ID3D11ShaderResourceView** selection) override {
         if (selection) *selection = nullptr;
+        const auto& s = motion_.settings_;
+        if (s.model == ls::None || debugView_ != FrameGenDebugView::None)
+            return InterpolateNative(t, dst, selection);
+        auto pair = PairInfo();
+        if (!dst || !pair.valid) return false;
+        const bool fresh = pair.currQpc != lastPair_;
+        if (fresh && pair.prevQpc != lastPair_) lossless_.InvalidateHistory();
+        lastPair_ = pair.currQpc;
+        auto image = lossless_.Run(dev_, {s.model, FrameSize(), FrameSize(), s.flowScale, s.hudProtection},
+                                   RealFrameSrv(0), RealFrameSrv(1), t, fresh);
+        lsFallback_ = !image;
+        if (!image) return InterpolateNative(t, dst, selection);
+        // Downstream parallax borrows only the motion selection, not a second colour synthesis.
+        if (selection && !InterpolateNative(t, dst, selection, true)) return false;
+        if (!psLossless_ && FAILED(dev_->CreatePixelShader(g_ps_lossless, sizeof(g_ps_lossless), nullptr, &psLossless_)))
+            return false;
+        auto field = MotionField();
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx_->Map(cbInterp_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        memcpy(mapped.pData, &field.sceneCutIndex, sizeof(UINT));
+        ctx_->Unmap(cbInterp_.Get(), 0);
+        const bool useHud = s.hudProtection && (s.model == ls::FG1 || ls::IsSecond(s.model));
+        ID3D11ShaderResourceView* views[] = {image, RealFrameSrv(t < .5f ? 1 : 0), field.stats,
+                                            useHud ? field.staticMask : nullptr};
+        D3D11_VIEWPORT vp{0, 0, float(FrameSize().width), float(FrameSize().height), 0, 1};
+        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx_->IASetInputLayout(nullptr);
+        ctx_->VSSetShader(vs_.Get(), nullptr, 0);
+        ctx_->RSSetViewports(1, &vp);
+        ctx_->RSSetState(raster_.Get());
+        ctx_->OMSetBlendState(nullptr, nullptr, ~0u);
+        ctx_->OMSetDepthStencilState(nullptr, 0);
+        ctx_->OMSetRenderTargets(1, &dst, nullptr);
+        ctx_->PSSetShader(psLossless_.Get(), nullptr, 0);
+        ctx_->PSSetConstantBuffers(0, 1, cbInterp_.GetAddressOf());
+        ctx_->PSSetShaderResources(0, 4, views);
+        ctx_->Draw(3, 0);
+        ID3D11ShaderResourceView* clear[4]{};
+        ctx_->PSSetShaderResources(0, 4, clear);
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+        return true;
+    }
+
+    bool InterpolateNative(float t, ID3D11RenderTargetView* dst, ID3D11ShaderResourceView** selection,
+                           bool selectionOnly = false) {
         const auto flow = motion_.MotionField();
         if (!dst || !flow.valid || !EnsureTargets(flow.cells)) return false;
         t = std::clamp(t, 0.0f, 1.0f);
@@ -1137,6 +1191,11 @@ public:
               {tfield_.srv.Get(), field, motion_.pyr_[prev][0].srv.Get(), motion_.pyr_[motion_.cur_][0].srv.Get(), motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
                motion_.pyr_[motion_.cur_][motion_.meanLevel_].srv.Get(), flow.staticMask},
               {sel_.uav.Get(), selAux_.uav.Get()}, DivUp(selSize_.width, 8), DivUp(selSize_.height, 8), 1);
+
+        if (selectionOnly) {
+            *selection = sel_.srv.Get();
+            return true;
+        }
 
         ID3D11ShaderResourceView* srvs[8] = {motion_.frames_[prev].srv.Get(), motion_.frames_[motion_.cur_].srv.Get(), sel_.srv.Get(), selAux_.srv.Get(),
                                              flow.staticMask, flow.stats, motion_.pyr_[prev][motion_.meanLevel_].srv.Get(),
@@ -1205,6 +1264,11 @@ private:
     }
 
     MotionEstimatorImpl motion_;
+    ls::Effect lossless_;
+    bool lsFallback_ = false;
+    bool LosslessFallback() const override { return lsFallback_; }
+    int64_t lastPair_ = 0;
+    ComPtr<ID3D11PixelShader> psLossless_;
     ID3D11Device1* dev_ = nullptr;
     ID3D11DeviceContext1* ctx_ = nullptr;
     ComPtr<ID3D11ComputeShader> csSplat_, csResolve_, csPixsel_;

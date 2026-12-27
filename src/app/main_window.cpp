@@ -244,6 +244,7 @@ TestOptions ParseTestOptions() {
         else if (a == L"--test-fg") t.frameGen = std::clamp(_wtoi(next().c_str()), 1, 20);
         else if (a == L"--test-fg-bar") t.fgBarVendor = wcstoul(next().c_str(), nullptr, 16); // bar as for a GPU of this PCI vendor
         else if (a == L"--test-fg-mode") t.frameGenMode = next() == L"auto" ? 1 : 0;
+        else if (a == L"--test-fg-model") t.frameGenModel = _wtoi(next().c_str());
         else if (a == L"--test-fg-target") t.frameGenTarget = std::clamp(_wtoi(next().c_str()), 1, 100000);
         else if (a == L"--test-focus") t.focus = next();
         else if (a == L"--test-upscaling") t.upscaling = next() == L"off" ? 0 : 1;
@@ -990,6 +991,15 @@ void MainWindow::WireHandlers() {
             LoadBenchmarkResult(benchmarkHistory_[static_cast<size_t>(index)]);
     };
     ui_.themePicker->onChange = [this] { OnThemeChosen(); };
+    ui_.losslessButton->onChange = [this] {
+        const auto scaler = CurrentScaleSettings().scaler;
+        settings_.losslessEnabled = !settings_.losslessEnabled;
+        PopulateScalers();
+        for (size_t i = 0; i < scalers_.size(); ++i)
+            if (scalers_[i].kind == scaler) ui_.scaler->SetSelected(static_cast<int>(i));
+        OnFrameGenMode();
+        SaveNow();
+    };
     ui_.resetNotices->onChange = [this] {
         ui::InfoBar::ResetDismissals();
         view_.RequestLayout();
@@ -1113,7 +1123,9 @@ void MainWindow::WireHandlers() {
     ui_.fgHardware->onChange = [this] { OnLiveChange(); };
     ui_.frameGen->onChange = [this] { OnFrameGenToggled(); };
     ui_.fgMode->onChange = [this] { OnFrameGenMode(); };
+    ui_.fgModel->onChange = [this] { OnFrameGenMode(); SaveNow(); };
     ui_.fgMultiplier->onChange = [this] { OnFrameGenValue(); };
+    ui_.lsfg2Multiplier->onChange = [this] { OnFrameGenValue(); };
     ui_.fgTarget->onChange = [this] { OnFrameGenValue(); };
     for (ui::Control* control : std::initializer_list<ui::Control*>{ui_.relief, ui_.reliefMode, ui_.reliefStrength,
              ui_.reliefParallax, ui_.reliefDetail, ui_.reliefSplit})
@@ -1252,6 +1264,12 @@ void MainWindow::PopulateAdapters() {
 }
 
 void MainWindow::PopulateScalers() {
+    ls::SetEnabled(settings_.losslessEnabled);
+    ui_.fgModel->Clear();
+    ui_.fgModel->AddItem(ls::Name(ls::None), ls::None);
+    for (auto m : {ls::FG4, ls::FG3, ls::FG3Fast, ls::FG2, ls::FG2Fast, ls::FG1})
+        if (ls::Available(m)) ui_.fgModel->AddItem(ls::Name(m), m);
+    ui_.fgModel->SetSelected(0);
     scalers_.clear();
     for (const ScalerDesc& d : Engine::ListScalers()) {
         if (d.available) scalers_.push_back(d);
@@ -1259,6 +1277,13 @@ void MainWindow::PopulateScalers() {
     ui_.scaler->Clear();
     for (size_t i = 0; i < scalers_.size(); ++i) ui_.scaler->AddItem(scalers_[i].name, static_cast<long long>(i));
     if (scalers_.empty()) ui_.scaler->AddItem(L"(none available)", -1);
+    int count = 0;
+    for (const auto& d : scalers_) if (d.kind >= ScalerKind::LosslessLS1) ++count;
+    const int fg = ui_.fgModel->Count() - 1;
+    ui_.losslessButton->text = settings_.losslessEnabled ? L"Disconnect" : L"Integrate";
+    ui_.losslessRow->desc = !settings_.losslessEnabled ? L"Add local LSFG and upscaling models."
+        : fg || count ? std::format(L"Connected. {} LSFG models and {} upscalers available.", fg, count)
+        : L"No models found. Check Steam and restart.";
     ui_.scaler->SetSelected(0);
 }
 
@@ -2047,8 +2072,11 @@ void MainWindow::ApplySettingsToUi() {
     ui_.sharpness->SetValue(settings_.sharpnessPercent);
 
     ui_.frameGen->SetChecked(settings_.frameGenEnabled);
+    for (int i = 0; i < ui_.fgModel->Count(); ++i)
+        if (ui_.fgModel->ItemData(i) == settings_.frameGenModel) ui_.fgModel->SetSelected(i);
     ui_.fgMode->SetSelected(std::clamp(settings_.frameGenMode, 0, 1));
     ui_.fgMultiplier->SetValue(std::clamp(settings_.frameGenLastMultiplier, 2, 20));
+    ui_.lsfg2Multiplier->SetValue(settings_.lsfg2Multiplier);
     ui_.fgTarget->SetValue(std::clamp(settings_.frameGenTargetFps, 30, 1000));
     UpdateFrameGenUi();
     ui_.fgFlow->SetValue(std::clamp(settings_.frameGenFlowPercent, 25, 100));
@@ -2127,8 +2155,10 @@ AppSettings MainWindow::CaptureSettings() const {
     {
         const FrameGenConfig fg = CurrentFrameGen();
         s.frameGenEnabled = ui_.frameGen->checked();
-        s.frameGenMode = static_cast<int>(fg.mode);
-        s.frameGenMultiplier = ui_.frameGen->checked() && fg.mode == FrameGenMode::Fixed ? ui_.fgMultiplier->value() : 1;
+        s.frameGenModel = int(fg.settings.model);
+        s.lsfg2Multiplier = ui_.lsfg2Multiplier->value();
+        s.frameGenMode = ui_.fgMode->Selected();
+        s.frameGenMultiplier = static_cast<int>(fg.multiplier);
         s.frameGenLastMultiplier = ui_.fgMultiplier->value();
         s.frameGenTargetFps = ui_.fgTarget->value();
         s.frameGenFlowPercent = ui_.fgFlow->value();
@@ -2275,9 +2305,20 @@ void MainWindow::OnFrameGenValue() {
 }
 
 void MainWindow::UpdateFrameGenUi() {
-    const bool autoMode = ui_.fgMode->Selected() == 1;
-    ui_.fgMultiplierRow->visible = !autoMode;
-    ui_.fgMultiplier->SetVisible(!autoMode);
+    const auto model = CurrentFrameGen().settings.model;
+    const bool discrete = model == ls::FG1 || ls::IsSecond(model);
+    ui_.lsfg2Row->visible = ls::IsSecond(model);
+    ui_.lsfg2Multiplier->SetVisible(ls::IsSecond(model));
+    ui_.fgModeRow->visible = !discrete;
+    ui_.fgMode->SetVisible(!discrete);
+    ui_.fgModelRow->desc = !settings_.losslessEnabled ? L"Add LSFG in Settings."
+        : ui_.fgModel->Count() == 1 ? L"No compatible LSFG models found. Install Lossless Scaling on Steam and restart MoonSR."
+        : model == ls::FG1 ? L"Fixed 2× interpolation at full resolution."
+        : model != ls::None ? L"Uses installed Lossless Scaling shaders on the frame generation GPU."
+        : L"MoonFG or installed LSFG";
+    const bool autoMode = !discrete && ui_.fgMode->Selected() == 1;
+    ui_.fgMultiplierRow->visible = !autoMode && !discrete;
+    ui_.fgMultiplier->SetVisible(!autoMode && !discrete);
     ui_.fgTargetRow->visible = autoMode;
     ui_.fgTarget->SetVisible(autoMode);
 
@@ -2577,6 +2618,7 @@ ScaleSettings MainWindow::CurrentScaleSettings() const {
         if (idx >= 0 && static_cast<size_t>(idx) < scalers_.size()) s.scaler = scalers_[static_cast<size_t>(idx)].kind;
     }
     s.fit = static_cast<FitMode>(std::clamp(ui_.fit->Selected(), 0, 2));
+    if (s.scaler == ScalerKind::LosslessInteger) s.fit = FitMode::Integer;
     s.sharpness = static_cast<float>(ui_.sharpness->value()) / 100.0f;
     return s;
 }
@@ -2590,6 +2632,12 @@ FrameGenConfig MainWindow::CurrentFrameGen() const {
     fg.settings.quality = FrameGenQuality::Performance;
     fg.settings.flowScale = static_cast<float>(ui_.fgFlow->value()) / 100.0f;
     fg.settings.hudProtection = ui_.fgHud->checked();
+    fg.settings.model = static_cast<ls::Model>(ui_.fgModel->ItemData(ui_.fgModel->Selected()));
+    if (fg.settings.model == ls::FG1 || ls::IsSecond(fg.settings.model)) {
+        fg.mode = FrameGenMode::Fixed;
+        fg.multiplier = !on ? 1u : ls::IsSecond(fg.settings.model) ? UINT(ui_.lsfg2Multiplier->value()) : 2u;
+        fg.targetFps = 0;
+    }
     fg.settings.hardwareAcceleration = ui_.fgHardware->checked();
     return fg;
 }
@@ -2789,6 +2837,10 @@ void MainWindow::ShowStats(const EngineStats& st) {
     } else {
         fgValue = effective > 1 ? std::format(L"{}X", effective) : std::wstring(L"Off");
     }
+    if (fgReq.settings.model != ls::None && effective > 1) {
+        auto label = st.losslessFallback ? L"MoonFG fallback" : ls::Name(fgReq.settings.model);
+        fgNote = fgNote.empty() ? label : std::wstring(label) + L" • " + fgNote;
+    }
     ui_.tFrameGen->SetValue(fgValue, fgNote);
 
     // Recording state and completion notice.
@@ -2901,17 +2953,22 @@ void MainWindow::UpdateControlStates() {
     ui_.cursor->SetEnabled(idle);
     ui_.confine->SetEnabled(idle);
     ui_.gpuNote->SetVisible(running);
+    ui_.losslessButton->SetEnabled(!running);
 
     // Dependent groups follow their master switch.
     const bool up = ui_.upscaling->checked();
     ui_.scaler->SetEnabled(up);
-    ui_.fit->SetEnabled(up);
+    ui_.fit->SetEnabled(up && CurrentScaleSettings().scaler != ScalerKind::LosslessInteger);
     ui_.sharpness->SetEnabled(up);
     const bool fg = ui_.frameGen->checked();
-    ui_.fgMode->SetEnabled(fg);
+    const auto model = CurrentFrameGen().settings.model;
+    const bool discrete = model == ls::FG1 || ls::IsSecond(model);
+    ui_.lsfg2Multiplier->SetEnabled(fg);
+    ui_.fgModel->SetEnabled(fg && ui_.fgModel->Count() > 1);
+    ui_.fgMode->SetEnabled(fg && !discrete);
     ui_.fgMultiplier->SetEnabled(fg);
     ui_.fgTarget->SetEnabled(fg);
-    ui_.fgFlow->SetEnabled(fg);
+    ui_.fgFlow->SetEnabled(fg && model != ls::FG1);
     ui_.fgHud->SetEnabled(fg);
     ui_.fgHardware->SetEnabled(fg);
 
@@ -2936,6 +2993,8 @@ void MainWindow::UpdateControlStates() {
 
 void MainWindow::ApplyTestOptionsEarly() {
     if (!test_.active) return;
+    for (int i = 0; i < ui_.fgModel->Count(); ++i)
+        if (ui_.fgModel->ItemData(i) == test_.frameGenModel) ui_.fgModel->SetSelected(i);
     if (!test_.source.empty()) {
         ui_.useForeground->SetChecked(false);
         for (size_t i = 0; i < windows_.size(); ++i) {
@@ -2950,6 +3009,7 @@ void MainWindow::ApplyTestOptionsEarly() {
             ui_.frameGen->SetChecked(false);
         } else {
             ui_.fgMultiplier->SetValue(test_.frameGen);
+            ui_.lsfg2Multiplier->SetValue(std::min(test_.frameGen, 4));
             ui_.frameGen->SetChecked(true);
         }
     }
@@ -3102,6 +3162,11 @@ void MainWindow::WriteTestStatus() {
                     ui_.message->message(), ui_.frameGen->checked() ? 1 : 0, ui_.fgMode->Selected(), ui_.fgMultiplier->value(),
                     ui_.fgTarget->value(), CurrentFrameGen().multiplier, CurrentFrameGen().targetFps,
                     static_cast<uint32_t>(shader.preset), shader.manualGrid.width, shader.manualGrid.height, screenShaders_.size());
+    if (test_.frameGenModel >= 0) {
+        const auto st = engine_.GetStats();
+        text += std::format(L"fgModel={}\r\nfgFallback={}\r\nstageGpus={}\r\n",
+                            ls::Name(CurrentFrameGen().settings.model), st.losslessFallback, st.stageGpuText);
+    }
     if (EqualNoCase(test_.page, L"neural")) {
         const auto st = engine_.GetStats();
         const auto nr = CurrentNeuralSettings();
@@ -4105,7 +4170,12 @@ void MainWindow::UpdateAlsrUi() {
             case ScalerKind::MoonSRV3: d = L"Reconstructs fine detail using motion and previous frames. Sharpness applies after upscaling."; break;
             case ScalerKind::MoonALSR: d = L"Temporal: rebuilds detail from several frames using estimated motion. Best on steady "
                                            L"camera movement (about 0.6 ms at 1080p on an RTX 5060, plus motion estimation)."; break;
-            default: break;
+            case ScalerKind::LosslessNis: d = L"Lossless Scaling NIS supports 1× to 2×. Other ratios use Lanczos-3."; break;
+            case ScalerKind::LosslessInteger: d = L"Lossless Scaling nearest sampling at whole multiples. Overrides Fit mode."; break;
+            default:
+                if (scalers_[static_cast<size_t>(idx)].kind >= ScalerKind::LosslessLS1)
+                    d = L"Installed Lossless Scaling model. Uses the upscaling GPU and load order.";
+                break;
             }
         }
         if (ui_.scalerRow->desc != d) {
@@ -4385,6 +4455,17 @@ void MainWindow::SetOrderUi(const PipelineOrder& order) {
 
 // Badges (whether each stage is on in its own page) and the plain-words explanation of the current order.
 void MainWindow::RefreshOrderUi() {
+    const auto scaler = CurrentScaleSettings().scaler;
+    const auto model = CurrentFrameGen().settings.model;
+    for (auto& row : ui_.orderList->entries) {
+        const auto stage = static_cast<PipelineStage>(row.id);
+        if (stage == PipelineStage::FrameGeneration)
+            row.desc = model == ls::None ? Engine::StageDescription(stage) :
+                std::format(L"{} · Generates frames at the resolution received from the preceding stage.", ls::Name(model));
+        if (stage == PipelineStage::Upscaling)
+            row.desc = scaler < ScalerKind::LosslessLS1 ? Engine::StageDescription(stage) :
+                std::format(L"{} · Scales frames on the selected GPU.", ScalePass::ScalerName(scaler));
+    }
     auto badge = [&](PipelineStage st, bool on) {
         ui_.orderList->SetBadge(static_cast<int>(st), on ? L"On" : L"Off", on, L"");
     };

@@ -3,6 +3,7 @@
 
 #include "core/types.h"
 #include "gpu/gpu_device.h"
+#include "gpu/lossless.h"
 
 #include <memory>
 #include <string>
@@ -55,6 +56,7 @@ struct FrameGenSettings {
     bool fastSearch = false;
     // Run part of the motion analysis on the GPU's matrix hardware when it has any and that works; shaders otherwise.
     bool hardwareAcceleration = false;
+    ls::Model model = ls::None;  // Only the generator consumes this, never the shared motion estimator.
     bool operator==(const FrameGenSettings&) const = default;
 };
 

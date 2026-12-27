@@ -22,6 +22,22 @@ enum class ScalerKind : uint32_t {
     MoonALSR,      // "MoonSR v2" in the UI: image-based temporal reconstruction (internal name Moon ALSR). Not a
                    // ScalePass shader: the engine runs AlsrUpscaler for it; ScalePass itself falls back to Lanczos-3.
     MoonSRV3, // Temporal reconstruction handled by AlsrUpscaler.
+    LosslessLS1,
+    LosslessLS1Fast,
+    LosslessAnimeS,
+    LosslessAnimeM,
+    LosslessAnimeL,
+    LosslessAnimeVL,
+    LosslessAnimeUL,
+    LosslessFsr,
+    LosslessFsrFast,
+    LosslessNis,
+    LosslessBicubic,
+    LosslessSgsr,
+    LosslessSharp,
+    LosslessXbr,
+    LosslessNearest,
+    LosslessInteger,
     Count
 };
 
@@ -66,6 +82,8 @@ public:
     // Drops cached views of source textures. Call when the capture source is recreated.
     virtual void ResetSourceCache() = 0;
 
+    virtual bool LosslessFallback() const = 0;
+    virtual void ReleaseLossless() = 0;
     static std::vector<ScalerDesc> ListScalers();
     static const wchar_t* ScalerName(ScalerKind kind);
     static RectI ComputeDestRect(Size src, Size dst, FitMode fit);

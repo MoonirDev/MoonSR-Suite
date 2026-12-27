@@ -142,6 +142,9 @@ AppSettings LoadSettings() {
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return s;
 
     s.useForeground = ReadInt(path, L"Source", L"UseForeground", 1) != 0;
+    s.frameGenModel = ReadSignedInt(path, L"FrameGen", L"Model", 0, true);
+    if (s.frameGenModel < 0 || s.frameGenModel > 6) s.frameGenModel = 0;
+    s.lsfg2Multiplier = std::clamp(ReadSignedInt(path, L"FrameGen", L"LSFG2Multiplier", 2, true), 2, 4);
     s.monitorDevice = ReadString(path, L"Output", L"MonitorDevice");
     {
         auto read = [&](const wchar_t* section, const wchar_t* prefix) {
@@ -170,6 +173,7 @@ AppSettings LoadSettings() {
     s.sharpnessPercent = std::clamp(ReadInt(path, L"Scaling", L"Sharpness", 0), 0, 100);
     s.vsync = ReadInt(path, L"Scaling", L"VSync", 0) != 0;
     s.showCursor = ReadInt(path, L"Scaling", L"ShowCursor", 1) != 0;
+    s.losslessEnabled = ReadInt(path, L"App", L"LosslessEnabled", 0) == 1;
     s.confineCursor = ReadInt(path, L"Scaling", L"ConfineCursor", 1) != 0;
     s.closeToTray = ReadInt(path, L"App", L"CloseToTray", 0) != 0;
     s.neuralSetupCollapsed = ReadInt(path, L"Neural", L"SetupCollapsed", 0) != 0;
@@ -280,6 +284,8 @@ bool SaveSettings(const AppSettings& s) {
 
     bool ok = true;
     ok &= WriteInt(path, L"Source", L"UseForeground", s.useForeground ? 1 : 0);
+    ok &= WriteInt(path, L"FrameGen", L"Model", s.frameGenModel);
+    ok &= WriteInt(path, L"FrameGen", L"LSFG2Multiplier", s.lsfg2Multiplier);
     ok &= WriteString(path, L"Output", L"MonitorDevice", s.monitorDevice);
     ok &= WriteInt(path, L"Gpu", L"RecordingSoftware", s.softwareRecording ? 1 : 0);
     ok &= WriteInt(path, L"Gpu", L"RecordingVendorId", s.recordingGpu.vendorId);
@@ -302,6 +308,7 @@ bool SaveSettings(const AppSettings& s) {
     ok &= WriteInt(path, L"Scaling", L"Sharpness", s.sharpnessPercent);
     ok &= WriteInt(path, L"Scaling", L"VSync", s.vsync ? 1 : 0);
     ok &= WriteInt(path, L"Scaling", L"ShowCursor", s.showCursor ? 1 : 0);
+    ok &= WriteInt(path, L"App", L"LosslessEnabled", s.losslessEnabled ? 1 : 0);
     ok &= WriteInt(path, L"Scaling", L"ConfineCursor", s.confineCursor ? 1 : 0);
     ok &= WriteInt(path, L"App", L"CloseToTray", s.closeToTray ? 1 : 0);
     ok &= WriteInt(path, L"Neural", L"SetupCollapsed", s.neuralSetupCollapsed ? 1 : 0);

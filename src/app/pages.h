@@ -34,6 +34,8 @@ struct AppUi {
     ui::ToggleSwitch *vsync = nullptr, *cursor = nullptr, *confine = nullptr, *counter = nullptr;
     ui::ToggleSwitch* closeToTray = nullptr;  // Settings page, "Application" section
     ui::ToggleSwitch* visualEffects = nullptr;
+    ui::Button* losslessButton = nullptr;
+    ui::Row* losslessRow = nullptr;
     ui::Button* resetNotices = nullptr;
     ui::Row* visualEffectsRow = nullptr;
     // MoonSR temporal upscaler (Upscaling page; shown while the scaler is MoonSR)
@@ -43,6 +45,10 @@ struct AppUi {
     // Frame generation
     ui::ToggleSwitch *frameGen = nullptr, *fgHud = nullptr;
     ui::ComboBox* fgMode = nullptr;      // Fixed / Auto
+    ui::ComboBox* fgModel = nullptr;
+    ui::Row* fgModelRow = nullptr;
+    ui::Row *lsfg2Row = nullptr, *fgModeRow = nullptr;
+    ui::Slider* lsfg2Multiplier = nullptr;
     ui::Slider* fgMultiplier = nullptr;  // Fixed: 2x..20x
     ui::NumberBox* fgTarget = nullptr;   // Auto: desired frames per second
     ui::InfoBar* fgTargetHelp = nullptr; // Auto: help line + display refresh hint

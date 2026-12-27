@@ -21,6 +21,9 @@ enum StageGpuIndex { StageGpuNeural = 0, StageGpuFrameGen = 1, StageGpuUpscaling
                      StageGpuAntiAliasing = 4, StageGpuCount = 5 };
 
 struct AppSettings {
+    bool losslessEnabled = false;
+    int frameGenModel = 0; // Stable ls::Model ID, independent of which models are installed.
+    int lsfg2Multiplier = 2;
     // Source
     bool useForeground = true;
     // Output: monitors are matched by device name. Empty = Auto.

@@ -21,3 +21,5 @@ target_link_libraries(moonsr_shared_motion_smoke PRIVATE moonsr_engine)
 
 add_executable(relief_pom_reference relief_pom_reference.cpp)
 target_link_libraries(relief_pom_reference PRIVATE moonsr_engine d3dcompiler)
+add_executable(moonsr_lossless_smoke lossless_smoke.cpp)
+target_link_libraries(moonsr_lossless_smoke PRIVATE moonsr_engine)

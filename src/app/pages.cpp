@@ -187,6 +187,7 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.counter = p->Make<ToggleSwitch>();
         u.frameGen = p->Make<ToggleSwitch>();
         u.fgMode = p->Make<ComboBox>();
+        u.fgModel = p->Make<ComboBox>();
         u.fgMultiplier = p->Make<Slider>();
         u.fgMultiplier->Setup(2, 20, 1, L"x");
         u.fgTarget = p->Make<ui::NumberBox>();
@@ -210,10 +211,14 @@ void BuildPages(ui::View& view, AppUi& u) {
         ui::Card& c = p->AddCard();
         p->AddRow(c, kIconFrames, L"Frame generation", L"Inserts generated frames between the game's real frames",
                   {{u.frameGen, kToggleW}});
-        p->AddRow(c, kIconFrames, L"Mode", L"Fixed uses a set multiplier. Auto aims for a frame rate you choose",
+        u.fgModelRow = &p->AddRow(c, kIconModel, L"Model", L"", {{u.fgModel, 240.0f}});
+        u.fgModeRow = &p->AddRow(c, kIconFrames, L"Mode", L"Fixed uses a set multiplier. Auto aims for a frame rate you choose",
                   {{u.fgMode, 200.0f}});
         u.fgMultiplierRow = &p->AddRow(c, kIconMult, L"Multiplier", L"Displayed frames per real frame",
                                        {{u.fgMultiplier, 300.0f}});
+        u.lsfg2Multiplier = p->Make<Slider>();
+        u.lsfg2Multiplier->Setup(2, 4, 1, L"x");
+        u.lsfg2Row = &p->AddRow(c, kIconMult, L"Multiplier", L"LSFG 2 supports 2×, 3× and 4×", {{u.lsfg2Multiplier, 300.0f}});
         u.fgTargetRow = &p->AddRow(c, kIconMult, L"Target frame rate", L"Displayed frames per second to aim for",
                                    {{u.fgTarget, 160.0f}});
         p->AddRow(c, kIconFlow, L"Flow scale", L"Resolution of the motion analysis", {{u.fgFlow, 300.0f}});
@@ -854,6 +859,8 @@ void BuildPages(ui::View& view, AppUi& u) {
         u.visualEffectsRow = &p->AddRow(app, kIconEffects, L"Visual effects",
                                         L"Transparency, glow and animations. Turn off for a plain look or on slower PCs.",
                                         {{u.visualEffects, kToggleW}});
+        u.losslessButton = p->Make<ui::Button>();
+        u.losslessRow = &p->AddRow(app, kIconModel, L"Lossless Scaling", L"", {{u.losslessButton, 160.0f}});
         p->AddRow(app, kIconReset, L"Restore dismissed notices",
                   L"Show closed notices and warnings again.",
                   {{u.resetNotices, 160.0f}});

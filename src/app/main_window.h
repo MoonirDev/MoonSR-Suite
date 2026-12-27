@@ -31,6 +31,7 @@ struct TestOptions {
     std::wstring source;             // --test-source: select the window whose title contains this
     int frameGen = 0;                // --test-fg 1..20 (0 = not given; 1 = off)
     int frameGenMode = -1;           // --test-fg-mode fixed|auto (0 / 1)
+    int frameGenModel = -1;
     int frameGenTarget = 0;          // --test-fg-target N (turns frame generation on in Auto mode)
     std::wstring focus;              // --test-focus fgmode|fgmultiplier|fgtarget: keyboard focus on that control at start-up
     int upscaling = -1;              // --test-upscaling on|off
