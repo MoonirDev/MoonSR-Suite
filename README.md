@@ -8,8 +8,8 @@ without injecting code into the game. Lossless Scaling inspired the project.
 [Getting started](#getting-started) · [Features](#features) · [Changelog](#changelog) ·
 [Build from source](#build-from-source) · [Known issues](documentation/KNOWN_ISSUES.md)
 
-**[v1.5.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.3)** adds optional
-[Lossless Scaling integration](#lossless-scaling-experimental) for frame generation and upscaling.
+**[v1.5.4](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.4)** adds live GPU timings,
+frame transfer measurements and total latency to **Load order**.
 
 ## Getting started
 
@@ -82,6 +82,19 @@ and can cause dropped frames under load. Display shaders always run last on the 
 resolution. For emulators, capture the video area and enter the native resolution if the emulator already
 scaled the picture.
 
+While scaling, **Load order** refreshes the timing display about twice a second. The frame strips are
+illustrations. Solid frames come from the game and dashed frames are generated. Frame generation shows
+preparation per game frame and synthesis per generated frame separately. Smart parallax includes analysis
+and application. A dash means there is no completed measurement.
+
+Amber rows show actual frame transfers, including returns to the main GPU. Copy times use calibrated
+GPU timestamps from the first source copy stripe through the last destination stripe. **CPU staging**
+measures time in the staging call. **GPU wait** measures the receiving GPU's wait when copy clocks are
+unavailable. Separate motion metadata and guide uploads are excluded.
+**Total latency** measures game frame capture to the return of Present, including frame generation delay.
+GPU work can overlap, so adding the individual times gives a different number. Game rendering and display
+scan-out are outside this measurement.
+
 MoonSR estimates motion and relative depth from captured images. It has no access to the game's motion vectors,
 depth buffer, or camera jitter. Displayed FPS includes generated frames, so it doesn't measure input responsiveness.
 See [benchmarks](documentation/BENCHMARKS.md) for test hardware, settings, and results.
@@ -126,6 +139,12 @@ Each version links to its full GitHub release notes and installer. Dates use UTC
 [1.5](#15-series) · [1.4](#14-series) · [1.3](#13-series) · [1.2](#12-series) · [1.1](#11-series) · [1.0](#10-series)
 
 ### 1.5 series
+
+#### [v1.5.4](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.4) — Live load order timings (2027-01-01)
+
+- Follow game and generated frames from capture to display with resolution and frame rate indicators.
+- See GPU processing times by stage and directional transfers between GPUs.
+- Check total capture-to-Present latency, including the frame generation delay.
 
 #### [v1.5.3](https://github.com/MoonirDev/MoonSR-Suite/releases/tag/v1.5.3) — Optional Lossless Scaling integration (2026-12-27)
 

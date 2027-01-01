@@ -2,6 +2,7 @@
 add_library(moonsr_engine STATIC
     engine.cpp
     engine.h
+    pipeline_timing.h
     shared_motion.cpp
     shared_motion.h
     cost_benchmark.cpp

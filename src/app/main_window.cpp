@@ -2874,6 +2874,7 @@ void MainWindow::ShowStats(const EngineStats& st) {
     ui_.orderNow->SetVisible(true);
     ui_.orderNote->Set(Severity::Warning, st.pipelineOrderNote);
     ui_.orderNote->SetVisible(!st.pipelineOrderNote.empty());
+    RefreshOrderTimings(&st);
     // On RTX 20/30/40 the standard model cannot run: say why in plain words instead of the engine's generic note.
     const std::wstring fp16Problem = (!st.neuralRenderingActive && ui_.neural->checked()) ? Fp16Problem() : std::wstring();
     const bool nrActive = st.neuralRenderingActive && !st.neuralAdapterName.empty();
@@ -2922,6 +2923,7 @@ void MainWindow::ShowStats(const EngineStats& st) {
 }
 
 void MainWindow::ClearStats(const wchar_t* stateText) {
+    RefreshOrderTimings(nullptr);
     for (ui::Tile* t : {ui_.tGame, ui_.tDisplayed, ui_.tGenerated, ui_.tFrameGen, ui_.tFgDelay, ui_.tLatency, ui_.tInput,
                         ui_.tOutput})
         t->SetValue(L"-");
@@ -3166,6 +3168,15 @@ void MainWindow::WriteTestStatus() {
         const auto st = engine_.GetStats();
         text += std::format(L"fgModel={}\r\nfgFallback={}\r\nstageGpus={}\r\n",
                             ls::Name(CurrentFrameGen().settings.model), st.losslessFallback, st.stageGpuText);
+    }
+    if (EqualNoCase(test_.page, L"loadorder")) {
+        const auto st = engine_.GetStats();
+        text += std::format(L"totalLatencyMs={:.4f}\r\nshaderGpuMs={:.4f}\r\n", st.latencyMs, st.shaderGpuMs);
+        for (const auto& row : ui_.orderList->entries) {
+            const auto& sample = st.stageTimings[static_cast<size_t>(row.id)];
+            text += std::format(L"stage{0}Ms={1:.4f}\r\nstage{0}PrepareMs={2:.4f}\r\nstage{0}In={3}\r\nstage{0}Out={4}\r\n",
+                                row.id, sample.gpuMs, sample.prepareMs, row.upload, row.download);
+        }
     }
     if (EqualNoCase(test_.page, L"neural")) {
         const auto st = engine_.GetStats();
@@ -4536,7 +4547,87 @@ void MainWindow::RefreshOrderUi() {
         t += L"\n\nNo processing stages are enabled.";
     }
     ui_.orderExplain->SetText(t);
+    if (engineActive_) {
+        const auto stats = engine_.GetStats();
+        RefreshOrderTimings(&stats);
+    } else RefreshOrderTimings(nullptr);
     view_.Invalidate();
+}
+
+void MainWindow::RefreshOrderTimings(const EngineStats* stats) {
+    using Kind = FrameTransferTiming::Kind;
+    auto time = [](double ms) -> std::wstring {
+        if (ms < 0) return L"—";
+        return ms < 0.01 ? L"<0.01 ms" : std::format(L"{:.2f} ms", ms);
+    };
+    auto gpu = [&](LUID luid) -> std::wstring {
+        for (const auto& adapter : adapters_) {
+            if (!LuidEqual(adapter.luid, luid)) continue;
+            auto name = adapter.name;
+            for (const std::wstring_view prefix : {L"NVIDIA GeForce ", L"NVIDIA ", L"AMD Radeon "})
+                if (name.starts_with(prefix)) name.erase(0, prefix.size());
+            return name;
+        }
+        return L"GPU";
+    };
+    auto duration = [&](FrameTransferTiming sample) {
+        const wchar_t* label = sample.kind == Kind::Staging ? L"CPU staging " :
+                               sample.kind == Kind::Wait ? L"GPU wait " : L"";
+        return label + time(sample.ms);
+    };
+    auto& list = *ui_.orderList;
+    const float oldHeight = list.PreferredHeight();
+    const bool live = stats && stats->state == EngineState::Running && stats->presentedFps > 0;
+    const auto main = live ? gpu(stats->stageTimings[static_cast<size_t>(PipelineStage::Upscaling)].adapter) : L"";
+    auto stream = [](Size size, double rate) {
+        return std::format(L"{} × {}  ·  {:.0f} fps", size.width, size.height, rate);
+    };
+    ui_.orderCapture->SetText(live ? gpu(stats->captureAdapterLuid) + L"  ·  " + stream(stats->inputSize, stats->capturedFps)
+                                   : L"Game frames");
+    ui_.orderDisplay->SetText(live ? main + L"  ·  " + stream(stats->outputSize, stats->presentedFps) : L"Final output");
+    bool scaled = false, generated = false;
+    for (auto& e : list.entries) {
+        e.upload.clear();
+        e.download.clear();
+        e.duration.clear();
+        if (!e.badgeOn) {
+            e.frames = L"Skipped";
+            continue;
+        }
+        const auto stage = static_cast<PipelineStage>(e.id);
+        const bool fg = stage == PipelineStage::FrameGeneration;
+        if (stage == PipelineStage::Upscaling) scaled = true;
+        if (fg) generated = !live || stats->generatedFps > 0;
+        e.generated = generated;
+        e.scaled = scaled;
+        e.frames = generated ? L"Game + generated" : L"Game frames";
+        if (live) {
+            const Size size = scaled ? stats->outputSize : stats->inputSize;
+            const double rate = generated ? stats->presentedFps : stats->capturedFps;
+            if (!size.Empty()) e.frames = stream(size, rate);
+        } else e.frames += scaled ? L"  ·  Output size" : L"  ·  Game size";
+        const auto timing = live ? stats->stageTimings[static_cast<size_t>(e.id)] : StageTiming{};
+        e.duration = time(timing.gpuMs);
+        if (fg && live)
+            e.duration = L"Prep " + time(timing.prepareMs) + L"   Generate " + e.duration;
+        if (timing.input.kind != Kind::None || timing.analysis.kind != Kind::None) {
+            e.upload = main + L" → " + gpu(timing.adapter) + L"   ·   ";
+            if (timing.analysis.kind != Kind::None) e.upload += L"Analysis " + duration(timing.analysis) + L"   ";
+            if (timing.input.kind != Kind::None)
+                e.upload += (fg ? L"Game frame " : L"Input ") + duration(timing.input);
+        }
+        if (timing.output.kind != Kind::None)
+            e.download = gpu(timing.adapter) + L" → " + main +
+                         (fg ? L"   ·   Generated frame " : L"   ·   Output ") + duration(timing.output);
+    }
+    if (list.PreferredHeight() != oldHeight) view_.RequestLayout();
+    list.Invalidate();
+    ui_.orderShaderTime->SetText(screenShaders_.empty() ? L"" : time(live ? stats->shaderGpuMs : -1));
+    const bool measured = live && stats->latencyMs > 0;
+    ui_.orderLatency->SetValue(measured ? time(stats->latencyMs) : L"—",
+        !stats ? L"Start scaling to measure latency" : !measured ? L"Waiting for frames" :
+        stats->frameGenDelayMs > 0 ? L"Includes frame generation delay of " + time(stats->frameGenDelayMs) :
+        L"Excludes game rendering and display scan-out");
 }
 
 void MainWindow::OnOrderChanged() {

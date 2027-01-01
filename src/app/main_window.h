@@ -212,6 +212,7 @@ private:
     PipelineOrder CurrentOrder() const;
     void SetOrderUi(const PipelineOrder& order);
     void RefreshOrderUi();
+    void RefreshOrderTimings(const EngineStats* stats);
     void OnOrderChanged();
 
     // Benchmark page, Performance section

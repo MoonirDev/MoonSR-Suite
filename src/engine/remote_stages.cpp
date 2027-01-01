@@ -1,5 +1,6 @@
 // Owner: lead
 #include "engine/remote_stages.h"
+#include "engine/pipeline_timing.h"
 
 #include "core/log.h"
 #include "engine/gpu_priority.h"
@@ -25,6 +26,8 @@
 namespace moonsr {
 namespace {
 using Microsoft::WRL::ComPtr;
+using Hop = PipelineTiming::Hop;
+using Pass = PipelineTiming::Pass;
 
 // The default: everything on the remote GPU, every generated frame crosses back.
 class RemoteFrameGeneratorFull final : public FrameGenerator {
@@ -66,11 +69,14 @@ public:
         if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return Fail(L"frame generation input is not BGRA8");
         if (size != size_ && !EnsureLocal(size)) return false;
         std::wstring error;
-        ID3D11Texture2D* remoteFrame = up_->Transfer(src, srcRect, error);
+        auto* remoteFrame = PipelineTiming::Copy(PipelineStage::FrameGeneration, Hop::Input, remote_,
+                                                 up_.get(), src, srcRect, error);
         if (!remoteFrame) return Fail(error);
         const RectI full{0, 0, srcRect.Width(), srcRect.Height()};
+        PipelineTiming::Span prepare(remote_, Pass::Prepare);
         const bool pushed = motion ? inner_->PushFrameWithMotion(remoteFrame, full, qpc, *motion)
                                    : inner_->PushFrame(remoteFrame, full, qpc);
+        prepare.End();
         if (!pushed) return false;
         // Keep the real frame on the main device too: RealFrame() must not cross back.
         newest_ ^= 1u;
@@ -103,10 +109,13 @@ public:
         if (selection) *selection = nullptr;
         if (!dst || size_.Empty()) return false;
         if ((!gen_ || genSize_ != size_) && !EnsureGenerated()) return false;
+        PipelineTiming::Span generate(remote_, Pass::Generate);
         if (!inner_->Interpolate(t, genRtv_.Get())) return false;
+        generate.End();
         std::wstring error;
-        ID3D11Texture2D* back = down_->Transfer(gen_.Get(), RectI{0, 0, static_cast<int32_t>(size_.width),
-                                                                   static_cast<int32_t>(size_.height)}, error);
+        const RectI full{0, 0, static_cast<int32_t>(size_.width), static_cast<int32_t>(size_.height)};
+        auto* back = PipelineTiming::Copy(PipelineStage::FrameGeneration, Hop::Output, main_,
+                                          down_.get(), gen_.Get(), full, error);
         if (!back) return Fail(error);
         ComPtr<ID3D11Resource> target;
         dst->GetResource(&target);
@@ -358,7 +367,8 @@ public:
         enhanced = nullptr;
         enhancedRect = {};
         const bool localInput = OnDevice(texture, remote_);
-        ID3D11Texture2D* remoteInput = localInput ? texture : up_->Transfer(texture, rect, error);
+        auto* remoteInput = localInput ? texture : PipelineTiming::Copy(PipelineStage::NeuralRendering,
+            Hop::Input, remote_, up_.get(), texture, rect, error);
         if (!remoteInput) return false;
         ID3D11Texture2D* remoteGuide = nullptr;
         if (flowGuide) {
@@ -372,9 +382,12 @@ public:
         ID3D11Texture2D* remoteOut = nullptr;
         RectI remoteRect;
         const RectI inputRect = localInput ? rect : RectI{0, 0, rect.Width(), rect.Height()};
+        PipelineTiming::Span timer(remote_, Pass::Neural);
         if (!inner_->ProcessWithGuide(remoteInput, inputRect, remoteGuide, captureQpc,
                                       sequence, reset, picture, remoteOut, remoteRect, error)) return false;
-        ID3D11Texture2D* back = down_->Transfer(remoteOut, remoteRect, error);
+        timer.End();
+        auto* back = PipelineTiming::Copy(PipelineStage::NeuralRendering, Hop::Output, main_,
+                                          down_.get(), remoteOut, remoteRect, error);
         if (!back) return false;
         enhanced = back;
         enhancedRect = {0, 0, remoteRect.Width(), remoteRect.Height()};
@@ -625,7 +638,8 @@ public:
         texture->GetDesc(&sd);
         if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return Fail(error, L"the frame is not BGRA8");
         const bool localInput = sameGpu_ || OnDevice(texture, remote_);
-        ID3D11Texture2D* remoteInput = localInput ? texture : up_->Transfer(texture, rect, error);
+        auto* remoteInput = localInput ? texture : PipelineTiming::Copy(PipelineStage::NeuralRendering,
+            Hop::Input, remote_, up_.get(), texture, rect, error);
         if (!remoteInput) return false;
         const D3D11_BOX box = localInput ? D3D11_BOX{static_cast<UINT>(rect.left), static_cast<UINT>(rect.top), 0,
                                                    static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom), 1}
@@ -674,6 +688,9 @@ public:
                 return MarkBroken();
             request.newTextures = 1;
         }
+        // The local engine already times same-adapter work. On a remote
+        // adapter bracket the helper's shared-fence dependency, excluding copies.
+        PipelineTiming::Span timer(remote_, Pass::Neural, !sameGpu_);
         HRESULT hr = context4_->Signal(toHost_.Get(), ++fenceValue_);
         if (FAILED(hr)) return Fail(error, L"signal the helper's fence: " + HrToString(hr));
         remote_.Context()->Flush();
@@ -709,7 +726,9 @@ public:
             static_cast<uint32_t>(reply.height) > size.height)
             return Fail(error, L"the helper returned an unexpected frame size");
         const RectI result{0, 0, reply.width, reply.height};
-        ID3D11Texture2D* back = sameGpu_ ? output_.Get() : down_->Transfer(output_.Get(), result, error);
+        timer.End();
+        auto* back = sameGpu_ ? output_.Get() : PipelineTiming::Copy(PipelineStage::NeuralRendering,
+            Hop::Output, main_, down_.get(), output_.Get(), result, error);
         if (!back) return false;
         enhanced = back;
         enhancedRect = result;

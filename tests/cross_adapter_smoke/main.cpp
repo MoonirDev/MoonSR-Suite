@@ -135,6 +135,8 @@ void SetForceCpu(bool on) { SetEnvironmentVariableW(L"MOONSR_XADAPTER_FORCE_CPU"
 
 // Correctness for one link on one ordered pair. The same link is used for both formats (a format change mid-run).
 bool RunCorrectness(GpuDevice& src, GpuDevice& dst, CrossAdapterLink& link) {
+    const bool timed = link.EnableTiming();
+    if (link.TakeTransferMs() >= 0) return false;
     constexpr uint32_t kW = 1920, kH = 1080;
     const RectI phases[] = {{37, 21, 37 + 1501, 21 + 903}, {0, 0, 1920, 1080}, {100, 50, 100 + 640, 50 + 360}};
     constexpr int kPerPhase = 4;
@@ -193,6 +195,9 @@ bool RunCorrectness(GpuDevice& src, GpuDevice& dst, CrossAdapterLink& link) {
                           FmtName(f), ok ? L"PASS" : L"FAIL", verified, ok ? L"" : L"  -- " + why));
         allOk = allOk && ok;
     }
+    const double ms = link.TakeTransferMs();
+    Print(std::format(L"    transfer sample {:.4f} ms (-1 if unsupported)\n", ms));
+    if ((timed && !(ms > 0)) || link.TakeTransferMs() >= 0) return false;
     return allOk;
 }
 

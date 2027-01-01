@@ -1,4 +1,5 @@
 #include "engine/engine.h"
+#include "engine/pipeline_timing.h"
 #include "engine/frame_pacing.h"
 #include "engine/gpu_priority.h"
 #include "engine/remote_stages.h"
@@ -35,6 +36,8 @@
 namespace moonsr {
 
 namespace {
+using Pass = PipelineTiming::Pass;
+using Hop = PipelineTiming::Hop;
 constexpr uint32_t kAcquireTimeoutMs = 16;
 constexpr uint32_t kAcquireTimeoutCursorMs = 4; // shorter wait so a software cursor keeps moving over a static image
 constexpr int kMaxRecoveryAttempts = 5;      // init attempts within one recovery
@@ -374,8 +377,10 @@ struct Engine::Impl {
         }
         ID3D11Texture2D* result = nullptr; RectI resultRect;
         const int64_t start = QpcNow();
+        PipelineTiming::Span timer(*device, Pass::Neural, !nrDevice);
         if (!neural->ProcessWithGuide(tex, rect, guide, qpc, ++neuralOutputSequence, neuralReset,
                                       picture, result, resultRect, error)) return false;
+        timer.End();
         // Pipeline-thread time spent in the bridge (submission, plus any wait the runtime does): logged with the stats.
         const double ms = QpcToMs(QpcNow() - start);
         neuralCallMsAvg = neuralCallMsAvg <= 0.0 ? ms : neuralCallMsAvg * 0.9 + ms * 0.1;
@@ -601,7 +606,8 @@ struct Engine::Impl {
         RectI rect = frame.contentRect;
         if (reliefCaptureUpload) {
             std::wstring error;
-            input = reliefCaptureUpload->Transfer(input, rect, error);
+            input = PipelineTiming::Copy(PipelineStage::Relief, Hop::Analysis, *reliefDevice,
+                                         reliefCaptureUpload.get(), input, rect, error);
             if (!input) {
                 LogReliefCopyFailure(error);
                 ResetReliefHistory();
@@ -653,7 +659,8 @@ struct Engine::Impl {
         const RectI full{0, 0, rect.Width(), rect.Height()};
         RectI sourceRect = rect;
         if (reliefUpload) {
-            source = reliefUpload->Transfer(input, rect, error);
+            source = PipelineTiming::Copy(PipelineStage::Relief, Hop::Input, *reliefDevice,
+                                          reliefUpload.get(), input, rect, error);
             if (!source) {
                 LogReliefCopyFailure(error);
                 return nullptr;
@@ -671,7 +678,8 @@ struct Engine::Impl {
             return nullptr;
         reliefCopyProblem = false;
         if (!reliefDownload) return reliefOutput.Get();
-        ID3D11Texture2D* result = reliefDownload->Transfer(reliefOutput.Get(), full, error);
+        auto* result = PipelineTiming::Copy(PipelineStage::Relief, Hop::Output, *device,
+                                            reliefDownload.get(), reliefOutput.Get(), full, error);
         if (!result) LogReliefCopyFailure(error);
         return result;
     }
@@ -844,7 +852,8 @@ struct Engine::Impl {
         const RectI full{0, 0, rect.Width(), rect.Height()};
         RectI sourceRect = rect;
         if (aaUpload) {
-            source = aaUpload->Transfer(input, rect, error);
+            source = PipelineTiming::Copy(PipelineStage::AntiAliasing, Hop::Input, *aaDevice,
+                                          aaUpload.get(), input, rect, error);
             if (!source) {
                 LogAaCopyFailure(error);
                 return nullptr;
@@ -889,7 +898,8 @@ struct Engine::Impl {
         if (aaRealFrame && motion.seedHistory) lastAaFrameQpc = aaFrameQpc;
         aaCopyProblem = false;
         if (!aaDownload) return aaOutput.Get();
-        ID3D11Texture2D* result = aaDownload->Transfer(aaOutput.Get(), full, error);
+        auto* result = PipelineTiming::Copy(PipelineStage::AntiAliasing, Hop::Output, *device,
+                                            aaDownload.get(), aaOutput.Get(), full, error);
         if (!result) LogAaCopyFailure(error);
         return result;
     }
@@ -1015,6 +1025,7 @@ struct Engine::Impl {
             depth.uvScale[0] = view.uvScale[0];
             depth.uvScale[1] = view.uvScale[1];
         }
+        PipelineTiming::Span timer(*device, Pass::Upscale);
         return alsr->Render(motion, alsrOutRtv.Get(), size, alsrSettings, nullptr, nullptr, &depth);
     }
 
@@ -1102,6 +1113,7 @@ struct Engine::Impl {
     }
 
     void Teardown() {
+        PipelineTiming::Reset();
         confine.Stop();
         // Order matters: users of the device go first. Destroying the cursor overlay restores the system cursor.
         presentIntervalCount = presentIntervalNext = 0;
@@ -1517,11 +1529,18 @@ struct Engine::Impl {
         return m;
     }
 
+    bool RenderUpscale(ID3D11Texture2D* tex, const RectI& rect, ID3D11RenderTargetView* target, Size size,
+                       const ScaleSettings& settings, RectI* destRect, bool alreadyScaled = false) {
+        PipelineTiming::Span timer(*device, Pass::Upscale, settings.enabled && !alreadyScaled);
+        return scale->Render(tex, rect, target, size, settings, destRect);
+    }
+
     // Scales `tex` into the kept scene (software cursor active) or straight into the back buffer. No present.
-    bool RenderOnly(ID3D11Texture2D* tex, const RectI& rect, const ScaleSettings& settings, RectI& destRect, bool& toScene) {
+    bool RenderOnly(ID3D11Texture2D* tex, const RectI& rect, const ScaleSettings& settings, RectI& destRect, bool& toScene,
+                    bool alreadyScaled) {
         toScene = WantScene() && EnsureScene();
         ID3D11RenderTargetView* target = toScene ? sceneRtv.Get() : presenter->BackBufferRtv();
-        const bool ok = scale->Render(tex, rect, target, presenter->BackBufferSize(), settings, &destRect);
+        const bool ok = RenderUpscale(tex, rect, target, presenter->BackBufferSize(), settings, &destRect, alreadyScaled);
         if (ok && toScene) {
             sceneValid = true;
             sceneDestRect = destRect;
@@ -1698,10 +1717,10 @@ struct Engine::Impl {
 
     // Scales `tex` to the output (through the kept scene when the software cursor is active) and presents.
     PresentStatus RenderAndPresent(ID3D11Texture2D* tex, const RectI& rect, const ScaleSettings& settings,
-                                   const CursorState& cursorState, RectI& destRect, bool& rendered) {
+                                   const CursorState& cursorState, RectI& destRect, bool& rendered, bool alreadyScaled) {
         const bool useScene = WantScene() && EnsureScene();
         ID3D11RenderTargetView* target = useScene ? sceneRtv.Get() : presenter->BackBufferRtv();
-        rendered = scale->Render(tex, rect, target, presenter->BackBufferSize(), settings, &destRect);
+        rendered = RenderUpscale(tex, rect, target, presenter->BackBufferSize(), settings, &destRect, alreadyScaled);
         if (!rendered) return PresentStatus::Occluded; // "nothing presented"
         if (useScene) {
             sceneValid = true;
@@ -1785,6 +1804,7 @@ struct Engine::Impl {
             bool shaded = false;
             if (!applied) {
                 auto* srv = composed == scene.Get() && sceneSrv ? sceneSrv.Get() : screenShader->ViewFor(composed);
+                PipelineTiming::Span timer(*device, Pass::Shaders);
                 shaded = screenShader->DrawStack(srv, bb, sceneSize, sceneDestRect, sceneCaptureGrid, appliedScreenShader);
                 applied = shaded;
             }
@@ -1872,6 +1892,7 @@ struct Engine::Impl {
     }
 
     void Run(std::promise<std::wstring>& started, std::wstring& exitError, EngineState& exitState) {
+        PipelineTiming timing;
         std::wstring error;
         if (!Init(error)) {
             if (error.empty()) error = L"Pipeline initialisation failed.";
@@ -2046,6 +2067,7 @@ struct Engine::Impl {
             order = Engine::NormalizeOrder(order);
             if (pendingIndex >= pendingCount && (!haveAppliedOrder || order != appliedOrder)) {
                 if (haveAppliedOrder) {
+                    PipelineTiming::Reset();
                     if (fg) { fg->Reset(); fgHasHistory = false; }
                     if (alsr) alsr->Reset();
                     if (alsrMotion) alsrMotion->Reset();
@@ -2192,13 +2214,16 @@ struct Engine::Impl {
                     ID3D11ShaderResourceView* selection = nullptr;
                     const bool shareSelection = reliefAfterActiveFrameGen && reliefAnalysed && reliefUsesFrameGenFlow &&
                                                 appliedRelief.tier >= ReliefTier::Parallax;
+                    PipelineTiming::Span generate(*device, Pass::Generate, !fgIsRemote);
                     tex = (EnsureFgOut(fs) && fg->Interpolate(p.t, fgOutRtv.Get(),
                                                              shareSelection ? &selection : nullptr)) ? fgOut.Get() : nullptr;
+                    generate.End();
                     reliefFrameSelection = selection;
                     // Generated frames get ALSR's single-frame reconstruction so they match the real frames' look.
                     if (tex && pendingAlsr && alsr && alsrGen) {
                         RectI rect{0, 0, static_cast<int32_t>(fs.width), static_cast<int32_t>(fs.height)};
                         ApplyFiltersBefore(aaBeforeUp, reliefBeforeUp, aaBeforeRelief, aaDone, reliefDone, tex, rect, phase);
+                        PipelineTiming::Span timer(*device, Pass::Upscale);
                         if (alsr->RenderSingle(tex, alsrGenRtv.Get(), alsrSize, alsrSettings)) {
                             tex = alsrGen.Get();
                             texSize = alsrSize;
@@ -2213,6 +2238,7 @@ struct Engine::Impl {
                         if (!motion || !RenderAlsr(*motion, alsrSize, alsrSettings)) return false;
                         tex = alsrOut.Get();
                     } else {
+                        PipelineTiming::Span timer(*device, Pass::Upscale);
                         if (!alsr->RenderSingle(tex, alsrGenRtv.Get(), alsrSize, alsrSettings)) return false;
                         tex = alsrGen.Get();
                     }
@@ -2235,7 +2261,7 @@ struct Engine::Impl {
                             const RectI dr = ScalePass::ComputeDestRect(texSize, presenter->BackBufferSize(), settings.fit);
                             const Size ds{static_cast<uint32_t>(dr.Width()), static_cast<uint32_t>(dr.Height())};
                             ScaleSettings fill = settings; fill.fit = FitMode::Stretch;
-                            if (ds.Empty() || !EnsurePreScaled(ds) || !scale->Render(tex, currentRect, preScaledRtv.Get(), ds, fill, nullptr)) {
+                            if (ds.Empty() || !EnsurePreScaled(ds) || !RenderUpscale(tex, currentRect, preScaledRtv.Get(), ds, fill, nullptr)) {
                                 exitError = L"Could not upscale a frame before neural rendering."; exitState = EngineState::Failed; break;
                             }
                             tex = preScaled.Get(); texSize = ds; alreadyUpscaled = true;
@@ -2281,7 +2307,7 @@ struct Engine::Impl {
                         blit.scaler = ScalerKind::Nearest;
                         blit.sharpness = 0.0f;
                     }
-                    rendered = RenderOnly(tex, rect, blit, destRect, toScene);
+                    rendered = RenderOnly(tex, rect, blit, destRect, toScene, alreadyUpscaled);
                     if (rendered && toScene) {
                         if (screenShader) ComposeScene();
                         else PrepareSceneAa();
@@ -2510,7 +2536,7 @@ struct Engine::Impl {
                         } else {
                             ScaleSettings fill = settings; fill.fit = FitMode::Stretch;
                             capturePreScaled = !ds.Empty() && EnsurePreScaled(ds) &&
-                                scale->Render(pipelineTexture, pipelineRect, preScaledRtv.Get(), ds, fill, nullptr);
+                                RenderUpscale(pipelineTexture, pipelineRect, preScaledRtv.Get(), ds, fill, nullptr);
                             if (capturePreScaled) pipelineTexture = preScaled.Get();
                         }
                         if (!capturePreScaled) {
@@ -2569,7 +2595,7 @@ struct Engine::Impl {
                             preScaledNow = motion && RenderAlsr(*motion, ds, alsrSettings);
                         } else {
                             preScaledNow = !ds.Empty() && EnsurePreScaled(ds) &&
-                                           scale->Render(pipelineTexture, pipelineRect, preScaledRtv.Get(), ds, fill, nullptr);
+                                           RenderUpscale(pipelineTexture, pipelineRect, preScaledRtv.Get(), ds, fill, nullptr);
                         }
                     }
                     ID3D11Texture2D* fgInput = capturePreScaled ? pipelineTexture : preScaledNow ? (useAlsr ? alsrOut.Get() : preScaled.Get()) : pipelineTexture;
@@ -2588,7 +2614,9 @@ struct Engine::Impl {
                     const Size fgContent{static_cast<uint32_t>(fgRect.Width()), static_cast<uint32_t>(fgRect.Height())};
                     auto& generationDevice = fgIsRemote ? *fgDevice : *device;
                     const auto motion = sharedMotion->ForStage(generationDevice, fgContent, runtimeFgSettings.hudProtection);
+                    PipelineTiming::Span prepare(*device, Pass::Prepare, !fgIsRemote);
                     const bool pushed = fg->PushFrameWithMotion(fgInput, fgRect, frame.captureQpc, motion);
+                    prepare.End();
                     reliefUsesFrameGenFlow = pushed && motion.field.valid && fg->PairInfo().valid &&
                         !fgIsRemote && reliefDevice == device.get() && fgContent == sharedMotion->CaptureSize();
                     if (pushed) {
@@ -2775,7 +2803,7 @@ struct Engine::Impl {
                 ScaleSettings directSettings = settings;
                 if (capturePreScaled) { directSettings.enabled = true; directSettings.scaler = ScalerKind::Nearest; directSettings.sharpness = 0.0f; }
                 const PresentStatus ps =
-                    RenderAndPresent(pipelineTexture, pipelineRect, directSettings, cursorState, destRect, rendered);
+                    RenderAndPresent(pipelineTexture, pipelineRect, directSettings, cursorState, destRect, rendered, capturePreScaled);
                 // Release after Present so the OS cannot recycle the texture before our draw was submitted.
                 capture->ReleaseFrame();
                 const int64_t t1 = QpcNow();
@@ -2953,6 +2981,21 @@ struct Engine::Impl {
                     stats.aaNote = aaSettings.mode != AaMode::Off && aaFailed
                         ? L"Anti-aliasing could not start on this GPU (see the log)." : L"";
                 }
+                timing.Publish(stats);
+                auto setAdapter = [&](PipelineStage stage, GpuDevice* selected) {
+                    stats.stageTimings[static_cast<size_t>(stage)].adapter = (selected ? selected : device.get())->Info().luid;
+                };
+                setAdapter(PipelineStage::Upscaling, device.get());
+                setAdapter(PipelineStage::FrameGeneration, fgDevice);
+                setAdapter(PipelineStage::NeuralRendering, nrDevice);
+                setAdapter(PipelineStage::AntiAliasing, aaDevice);
+                setAdapter(PipelineStage::Relief, reliefDevice);
+                if (stats.aaActive && stats.aaGpuMs > 0 && windowPresented)
+                    stats.stageTimings[static_cast<size_t>(PipelineStage::AntiAliasing)].gpuMs = stats.aaGpuMs;
+                // Smart parallax still analyses and draws while its content
+                // gate fades the effect to zero (e.g. on a flat HUD).
+                if (relief && !reliefCopyProblem && stats.reliefGpuMs > 0 && windowPresented)
+                    stats.stageTimings[static_cast<size_t>(PipelineStage::Relief)].gpuMs = stats.reliefGpuMs;
                 stats.frameGenCoverage = windowReal ? static_cast<double>(windowRealWithGen) / windowReal : 0.0;
                 stats.frameGenNote.clear();
                 if (autoMode && autoRequestedFps > 0) {

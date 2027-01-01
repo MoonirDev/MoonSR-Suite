@@ -293,11 +293,14 @@ public:
         std::wstring name, desc;
         std::wstring badge;  // state ("On" / "Off")
         bool badgeOn = false;
+        bool generated = false, scaled = false;
+        std::wstring frames, duration, upload, download;
         std::wstring note;   // optional second badge (warning colour), e.g. "Not active yet"
         ComboBox* combo = nullptr;  // optional per-stage combo box (owned by the page); the list positions and draws it
                                     // in this row, so it moves with the stage when the order changes
     };
-    static constexpr float kRowH = 72.0f;
+    static constexpr float kRowH = 100.0f;
+    static constexpr float kCopyH = 26.0f;
     static constexpr float kComboGap = 12.0f;
 
     std::vector<Entry> entries;  // current order, top to bottom
@@ -307,7 +310,7 @@ public:
     bool dragging() const { return dragging_; }
 
     void Draw(Canvas& c, const Palette& p) override;
-    float PreferredHeight() const override { return kRowH * static_cast<float>(entries.size()); }
+    float PreferredHeight() const override { return RowStart(entries.size()); }
     float HeightForWidth(const Gfx&, float) const override { return PreferredHeight(); }
     void OnPress(float x, float y) override;
     void OnDrag(float x, float y) override;
@@ -321,6 +324,9 @@ public:
 private:
     enum class Hit { None, Row, Up, Down };
     Hit HitAt(float x, float y, int* row) const;  // x, y local to the control
+    float RowStart(size_t index) const;
+    float RowTop(size_t index) const;
+    int RowAt(float y) const;
     Rect UpRect(int row) const;
     Rect DownRect(int row) const;
     int DropIndex() const;

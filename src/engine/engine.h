@@ -17,6 +17,7 @@
 #include "upscale/alsr_upscaler.h"
 #include "upscale/scale_pass.h"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -74,9 +75,8 @@ struct PipelineOrder {
 };
 
 // The GPU that runs each pipeline stage. A zero LUID means Auto: the adapter that drives the output monitor.
-// Capture runs on the GPU of the first stage in the load order; the finished image is presented by the monitor's GPU.
-// Wherever two consecutive steps run on different GPUs the engine copies the frame between them (one cross-GPU copy
-// per frame and hop, generated frames included). Applied when scaling starts; not changed live.
+// The upscaling device presents and normally captures. Remote stages copy their
+// results back to it. Direct neural capture can avoid an input copy.
 struct StageAdapters {
     LUID neuralRendering{}, frameGeneration{}, upscaling{}, relief{}, antiAliasing{};
     LUID& For(PipelineStage s) {
@@ -123,6 +123,20 @@ struct EngineConfig {
 
 enum class EngineState : uint32_t { Idle, Starting, Running, Recovering, Failed };
 
+// Negative durations mean no completed sample, distinct from a measured zero.
+struct FrameTransferTiming {
+    enum class Kind { None, Copy, Staging, Wait };
+    Kind kind = Kind::None;
+    double ms = -1.0;
+};
+
+struct StageTiming {
+    double gpuMs = -1.0;
+    double prepareMs = -1.0; // frame generation consumes real inputs and synthesizes outputs at different rates
+    FrameTransferTiming input, output, analysis;
+    LUID adapter{};
+};
+
 struct EngineStats {
     bool losslessFallback = false;
     EngineState state = EngineState::Idle;
@@ -135,6 +149,8 @@ struct EngineStats {
     // Average time from the moment the OS delivered the frame to us until Present() returned. This is MoonSR's
     // own processing delay only. It excludes game render time, DWM composition/capture delay and display scan-out.
     double latencyMs = 0.0;
+    std::array<StageTiming, 5> stageTimings{}; // indexed by PipelineStage
+    double shaderGpuMs = -1.0;
     double cpuFrameMs = 0.0;    // average pipeline-thread time spent per frame (render submit + present)
     double presentCallMs = 0.0, swapchainWaitMs = 0.0;
     double presentIntervalMedianMs = 0.0, presentIntervalP95Ms = 0.0;

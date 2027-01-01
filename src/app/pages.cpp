@@ -622,7 +622,7 @@ void BuildPages(ui::View& view, AppUi& u) {
     {
         ui::Page* p = view.AddPage(L"Load order", kIconOrderNav, L"Load order");
         u.orderInfo = p->Make<ui::InfoBar>();
-        u.orderInfo->Set(ui::InfoBar::Severity::Info, L"Stages run from top to bottom. Neural motion analysis uses the original captured frames.");
+        u.orderInfo->Set(ui::InfoBar::Severity::Info, L"Solid frames come from the game. Dashed frames are generated. Larger frames show upscaling.");
         u.orderNow = p->Make<ui::InfoBar>();
         u.orderNow->visible = false;
         u.orderNote = p->Make<ui::InfoBar>();
@@ -644,21 +644,29 @@ void BuildPages(ui::View& view, AppUi& u) {
                        L"Multipass DLSS 5 can capture on the neural rendering GPU to reduce transfers. "
                        L"GPU choices apply when scaling starts.");
         p->AddInfo(u.orderInfo);
-        p->AddInfo(u.gpuHelp);
-        p->AddInfo(u.orderNow);
         p->AddInfo(u.orderNote);
+        u.orderCapture = p->Make<ui::TextLabel>();
+        p->AddRow(p->AddCard(), kIconWindow, L"Game capture", L"", {{u.orderCapture, 260.0f}});
         p->AddFree(u.orderList, -1.0f, -1.0f);
         for (ui::ComboBox* gpu : u.stageGpu) {
             p->AddChild(gpu);  // the list positions and draws them next to their stage
         }
         u.orderShadersOpen = p->Make<ui::Button>();
         u.orderShadersOpen->SetText(L"Open Shaders");
+        u.orderShaderTime = p->Make<ui::TextLabel>();
         auto& finalStage = p->AddCard();
         u.orderShadersRow = &p->AddRow(finalStage, kIconPicture, L"Shaders", L"Final stage on the presentation GPU",
-                                       {{u.orderShadersOpen, 132.0f}});
+                                       {{u.orderShaderTime, 86.0f}, {u.orderShadersOpen, 132.0f}});
+        u.orderDisplay = p->Make<ui::TextLabel>();
+        p->AddRow(finalStage, kIconMonitor, L"Display", L"", {{u.orderDisplay, 260.0f}});
+        u.orderLatency = p->Make<ui::Tile>();
+        u.orderLatency->label = L"Total latency  ·  Game frame capture to Present";
+        p->AddFree(u.orderLatency, -1.0f, 84.0f);
+        p->AddInfo(u.gpuHelp);
         p->AddInfo(u.gpuNote);
         p->AddFree(u.orderReset, 0.0f, 32.0f);
         p->AddSection(L"What this order does");
+        p->AddInfo(u.orderNow);
         p->AddFree(u.orderExplain, -1.0f, -1.0f);
         p->AddSection(L"Addons");
         p->AddFree(u.addonsEmpty, -1.0f, -1.0f);

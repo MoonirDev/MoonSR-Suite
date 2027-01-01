@@ -44,6 +44,12 @@ public:
     // Short description of the transfer method in use, for logs and the status view, e.g. L"D3D12 cross-adapter
     // heap" or L"CPU staging".
     virtual const wchar_t* Method() const = 0;
+
+    // Opt in on the pipeline thread. Returns a fresh asynchronous copy-queue sample
+    // (or the blocking transfer duration for CPU staging). Negative means pending.
+    virtual bool EnableTiming() { return false; }
+    virtual double TakeTransferMs() { return -1.0; }
+    virtual bool CpuStaging() const { return false; }
 };
 
 } // namespace moonsr

@@ -53,6 +53,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <mutex>
 
 using Microsoft::WRL::ComPtr;
@@ -272,6 +273,56 @@ struct D3D12Side {
     ComPtr<ID3D12GraphicsCommandList> lists[kSlots][kMaxStripes];
 };
 
+// A marker travels on the actual COPY queue. The two adapters have unrelated
+// clocks, so convert each marker to QPC before taking their difference.
+struct CopyMarker {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12QueryHeap> heap;
+    ComPtr<ID3D12Resource> readback;
+    UINT64 frequency = 0;
+
+    bool Init(D3D12Side& side) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS3 caps{};
+        auto* dev = side.device.Get();
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &caps, sizeof(caps))) ||
+            !caps.CopyQueueTimestampQueriesSupported ||
+            FAILED(side.queue->GetTimestampFrequency(&frequency)) || !frequency) return false;
+        const D3D12_QUERY_HEAP_DESC hd{D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, 1, 0};
+        const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                         D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = sizeof(UINT64);
+        rd.Height = rd.SampleDesc.Count = 1;
+        rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateQueryHeap(&hd, IID_PPV_ARGS(&heap))) ||
+            FAILED(dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                nullptr, IID_PPV_ARGS(&readback))) ||
+            FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&allocator))) ||
+            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, allocator.Get(), nullptr,
+                                          IID_PPV_ARGS(&list)))) return false;
+        list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, readback.Get(), 0);
+        return SUCCEEDED(list->Close());
+    }
+
+    bool Read(D3D12Side& side, double& qpc) {
+        UINT64 gpuNow = 0, cpuNow = 0;
+        if (FAILED(side.queue->GetClockCalibration(&gpuNow, &cpuNow))) return false;
+        void* data = nullptr;
+        const D3D12_RANGE read{0, sizeof(UINT64)}, written{0, 0};
+        if (FAILED(readback->Map(0, &read, &data))) return false;
+        const auto ticks = *static_cast<const UINT64*>(data);
+        readback->Unmap(0, &written);
+        if (!ticks || ticks > gpuNow) return false;
+        qpc = static_cast<double>(cpuNow) - static_cast<double>(gpuNow - ticks) *
+              static_cast<double>(QpcFrequency()) / static_cast<double>(frequency);
+        return true;
+    }
+};
+
 // Stripe count override for tuning: MOONSR_XADAPTER_STRIPES=1..8 (0 or unset = automatic). Read once per link.
 uint32_t StripesFromEnvironment() {
     wchar_t buf[8]{};
@@ -328,6 +379,21 @@ class D3D12CrossAdapterPath {
 public:
     D3D12CrossAdapterPath(GpuDevice& src, GpuDevice& dst) : src_(src), dst_(dst) {}
     ~D3D12CrossAdapterPath() { WaitIdle(); }
+
+    bool EnableTiming() {
+        timing_ = begin_.Init(s_) && end_.Init(d_);
+        return timing_;
+    }
+
+    double TakeTransferMs() {
+        if (!pending_) return -1.0;
+        const auto completed = dstDone_->GetCompletedValue();
+        if (completed < pending_ || completed == UINT64_MAX) return -1.0;
+        pending_ = 0;
+        double start, finish;
+        if (!begin_.Read(s_, start) || !end_.Read(d_, finish) || finish < start) return -1.0;
+        return (finish - start) * 1000.0 / static_cast<double>(QpcFrequency());
+    }
     D3D12CrossAdapterPath(const D3D12CrossAdapterPath&) = delete;
     D3D12CrossAdapterPath& operator=(const D3D12CrossAdapterPath&) = delete;
 
@@ -430,9 +496,14 @@ public:
         // One list per stripe; srcX counts stripes so the destination can start on stripe k while the source copies
         // stripe k+1 (the two PCIe copies overlap instead of running back to back).
         const uint64_t xBase = xValue_;
+        // Sample at most 20 times/s. Never stall the CPU or reuse a marker
+        // before the destination fence covers the previous pair.
+        const bool sample = timing_ && !pending_ && QpcNow() >= nextSample_;
+        if (sample) nextSample_ = QpcNow() + QpcFrequency() / 20;
         for (uint32_t k = 0; k < stripes_; ++k) {
-            ID3D12CommandList* sl[] = {s_.lists[slot][k].Get()};
-            s_.queue->ExecuteCommandLists(1, sl);
+            ID3D12CommandList* sl[] = {begin_.list.Get(), s_.lists[slot][k].Get()};
+            if (sample && k == 0) s_.queue->ExecuteCommandLists(2, sl);
+            else s_.queue->ExecuteCommandLists(1, sl + 1);
             if (Failed(s_.queue->Signal(srcX_.Get(), ++xValue_), error, L"source queue Signal")) return Broken();
         }
         if (Failed(s_.queue->Signal(srcDone_.Get(), v), error, L"source queue Signal")) return Broken();
@@ -442,8 +513,8 @@ public:
             return Broken();
         for (uint32_t k = 0; k < stripes_; ++k) {
             if (Failed(d_.queue->Wait(srcXOnD_.Get(), xBase + k + 1), error, L"destination queue Wait")) return Broken();
-            ID3D12CommandList* dl[] = {d_.lists[slot][k].Get()};
-            d_.queue->ExecuteCommandLists(1, dl);
+            ID3D12CommandList* dl[] = {d_.lists[slot][k].Get(), end_.list.Get()};
+            d_.queue->ExecuteCommandLists(sample && k + 1 == stripes_ ? 2u : 1u, dl);
         }
         if (Failed(d_.queue->Signal(dstX_.Get(), v), error, L"destination queue Signal") ||
             Failed(d_.queue->Signal(dstDone_.Get(), v), error, L"destination queue Signal"))
@@ -452,6 +523,7 @@ public:
         // Destination D3D11: later commands wait (GPU-side) for the copy.
         if (Failed(dstCtx4_->Wait(dstDoneOn11_.Get(), v), error, L"destination ID3D11DeviceContext4::Wait"))
             return Broken();
+        if (sample) pending_ = v;
         return dstTex11_[slot].Get();
     }
 
@@ -727,6 +799,10 @@ private:
     ComPtr<ID3D11Device5> srcDev5_, dstDev5_;
     ComPtr<ID3D11DeviceContext4> srcCtx4_, dstCtx4_;
     D3D12Side s_, d_;
+    CopyMarker begin_, end_;
+    bool timing_ = false;
+    uint64_t pending_ = 0;
+    int64_t nextSample_ = 0;
 
     ComPtr<ID3D12Fence> fromSrc11_, srcDone_, srcX_, dstX_, dstDone_, fromDst11_;  // owned by the creating device
     ComPtr<ID3D11Fence> fromSrc11On11_, srcDoneOn11_, dstDoneOn11_, fromDst11On11_;
@@ -785,15 +861,28 @@ public:
                          static_cast<int>(desc.Format), rect.Width(), rect.Height(), error);
             gpu_.reset();
         }
-        return cpu_.Transfer(texture, box, desc.Format, error);
+        const auto start = timing_ ? QpcNow() : 0;
+        auto* out = cpu_.Transfer(texture, box, desc.Format, error);
+        cpuMs_ = timing_ && out ? QpcToMs(QpcNow() - start) : -1.0;
+        return out;
     }
 
+    bool EnableTiming() override {
+        if (!timing_ && gpu_) copyClock_ = gpu_->EnableTiming();
+        timing_ = true;
+        return !gpu_ || copyClock_;
+    }
+    double TakeTransferMs() override { return gpu_ ? gpu_->TakeTransferMs() : std::exchange(cpuMs_, -1.0); }
+    bool CpuStaging() const override { return !gpu_; }
     const wchar_t* Method() const override { return gpu_ ? L"D3D12 cross-adapter heap" : L"CPU staging"; }
 
 private:
     GpuDevice& src_;
     GpuDevice& dst_;
     CpuStagingPath cpu_;
+    bool copyClock_ = false;
+    bool timing_ = false;
+    double cpuMs_ = -1.0;
     std::unique_ptr<D3D12CrossAdapterPath> gpu_;
 };
 

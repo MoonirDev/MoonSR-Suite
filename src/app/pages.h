@@ -131,6 +131,9 @@ struct AppUi {
     ui::InfoBar *gpuHelp = nullptr, *gpuNote = nullptr;  // "GPU choices apply when scaling starts" while running
     ui::Button *orderReset = nullptr, *orderShadersOpen = nullptr;
     ui::Row* orderShadersRow = nullptr;
+    ui::TextLabel* orderShaderTime = nullptr;
+    ui::TextLabel *orderCapture = nullptr, *orderDisplay = nullptr;
+    ui::Tile* orderLatency = nullptr;
     ui::TextBlock *orderExplain = nullptr, *addonsEmpty = nullptr;
     // Settings: Themes section
     ui::ThemePicker* themePicker = nullptr;
